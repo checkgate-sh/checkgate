@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Core:** targeting rules are matched without a function call per rule
+  again. Since 0.2.0 the evaluator is shared by `evaluate_variant` and
+  `explain()`, and the compiler stopped inlining rule matching into it; it is
+  now always inlined, as in 0.1.31. Results are unchanged (#72).
 - **Server:** the evaluation playground can no longer take capacity from SDK
 
   traffic. It has its own unqueued concurrency limit
