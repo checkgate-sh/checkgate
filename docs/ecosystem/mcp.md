@@ -79,7 +79,8 @@ your email. Someone else must approve them.
 ## 2. Configure your MCP client
 
 The client starts the server with `npx`, so there is nothing to install beforehand. It needs
-Node.js 20 or later (CI tests it on 22). To run it from a checkout instead, use `node` with
+Node.js 20 or later (CI tests it on 20 and 22; 20 is past end of life, tested for compatibility
+only, so prefer 22). To run it from a checkout instead, use `node` with
 `integrations/mcp-server/bin/checkgate-mcp.js` as `command`/`args` after `npm ci` in that directory.
 
 **Claude Desktop** (`claude_desktop_config.json`):

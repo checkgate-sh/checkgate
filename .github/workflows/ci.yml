@@ -35,7 +35,9 @@ jobs:
 
       # Every discovered package (Cargo, npm, PyPI, pub.dev) carries the
       # workspace version, internal ranges accept it, lockfiles agree, and
-      # release.yml publishes each publishable package. Node built-ins only.
+      # release.yml publishes each publishable package; every publishable npm
+      # package's engines.node minimum is run by a job of this workflow.
+      # Node built-ins only.
       - name: Release versions are consistent
         run: node scripts/check-versions.mjs
 
@@ -580,6 +582,48 @@ jobs:
         run: node --test
 
   # ---------------------------------------------------------------------------
+  # Declared Node.js minimums — the `engines.node` floor of each package whose
+  # own job above runs only on 22: @checkgate/cli, @checkgate/edge and
+  # @checkgate/ssr (>=18) and @checkgate/mcp-server (>=20). Node.js 18 and 20
+  # are past end of life (2025-04-30 and 2026-04-30): this keeps the declared
+  # ranges honest (tested-compatible), it does not make them supported lines.
+  # scripts/check-versions.mjs fails when a declared minimum has no job.
+  # ---------------------------------------------------------------------------
+  node-minimums:
+    name: Declared Node.js minimums (18, 20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 18
+
+      - name: CLI tests (Node 18)
+        working-directory: cli
+        run: node --test
+
+      - name: Edge evaluator tests (Node 18)
+        working-directory: edge
+        run: node --test
+
+      - name: SSR helpers tests (Node 18)
+        working-directory: ssr
+        run: node --test
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+
+      - name: MCP server — install (lockfile, no install scripts), Node 20
+        working-directory: integrations/mcp-server
+        run: npm ci --ignore-scripts
+
+      - name: MCP server tests (Node 20)
+        working-directory: integrations/mcp-server
+        run: npm test
+
+  # ---------------------------------------------------------------------------
   # Node SDK — client-logic unit tests (the native core is mocked, so no native
   # build). The fault-injection suite uses the real `eventsource` transport,
   # the SDK's one runtime dependency.
@@ -606,7 +650,10 @@ jobs:
   # Node SDK with the REAL native engine (sdk-node above uses the stand-in):
   # the shared evaluation vectors, and the OpenFeature provider against the
   # real OpenFeature SDK and a real SSE stream. Every Node.js line in LTS
-  # (22 and 24 maintenance, 26 active); 20 reached end of life on 2026-04-30.
+  # (22 and 24 maintenance, 26 active), plus 20: the provider's declared
+  # `engines.node` minimum (>=20) and the floor of @checkgate/node's
+  # `eventsource` dependency. 20 reached end of life on 2026-04-30; it is
+  # tested for compatibility, not supported.
   # ---------------------------------------------------------------------------
   sdk-node-native:
     name: Node SDK (native) + OpenFeature provider (Node ${{ matrix.node }})
@@ -614,7 +661,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24, 26]
+        node: [20, 22, 24, 26]
     steps:
       - uses: actions/checkout@v5
 
@@ -682,8 +729,9 @@ jobs:
   # Node framework integrations — @checkgate/node-integrations (Express,
   # Fastify, NestJS) over the REAL @checkgate/node and its native addon, with
   # sdks/conformance/fault-server.mjs as the Checkgate server. Every Node.js
-  # line in LTS (22 and 24 maintenance, 26 active); 20 reached end of life on
-  # 2026-04-30.
+  # line in LTS (22 and 24 maintenance, 26 active), plus 22.12.0 exactly: the
+  # declared `engines.node` minimum (the first release that can require() the
+  # ES-module-only NestJS 12). 20 reached end of life on 2026-04-30.
   # ---------------------------------------------------------------------------
   node-integrations:
     name: Node integrations (Node ${{ matrix.node }})
@@ -692,7 +740,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24, 26]
+        node: ['22.12.0', 22, 24, 26]
     steps:
       - uses: actions/checkout@v5
 
