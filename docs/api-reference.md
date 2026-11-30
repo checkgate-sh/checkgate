@@ -89,7 +89,11 @@ Sets an `HttpOnly` `SameSite=Strict` session cookie valid for 7 days. The server
 }
 ```
 
-**Response** `429 Too Many Requests` — account locked after 5 failures in 10 minutes.
+**Response** `429 Too Many Requests` — this client is locked out of the account after
+`LOGIN_MAX_FAILURES_PER_CLIENT` (default 5) failures in 10 minutes, or the account is locked
+for every client after `LOGIN_MAX_FAILURES_PER_ACCOUNT` (default 50); see
+[Login lockout](./self-hosting.md#login-lockout). `attempts_remaining` counts the calling
+client's own failures only.
 
 ```json
 {
@@ -404,6 +408,12 @@ DELETE /api/projects/{project_id}/members/{user_id}
 ```
 
 **Response** `204 No Content`
+
+Since 0.2.1, the removed user's open `/stream` connections (session or personal access
+token) that cover the project close on every instance, through Redis; nobody else's streams
+are affected. If Redis does not deliver the signal, each stream also re-checks its user's
+access every `SSE_SESSION_RECHECK_SECS` (default 30) and closes then. A reconnect is
+authorized again: a user left with access to no environment gets `403`.
 
 ---
 
@@ -1794,8 +1804,10 @@ Admin only.
 - `url` — required, non-empty. It may not name a link-local address (`169.254.0.0/16`, where
   cloud metadata services answer, `fe80::/10`), `fd00:ec2::254` or the unspecified address
   (`0.0.0.0/8`, `::`); a hostname that resolves only to such addresses fails at delivery.
-  Loopback and private addresses are allowed for internal receivers; restrict the server's
-  egress at the network layer if it must not reach them.
+  Loopback and private addresses are allowed for internal receivers unless the server runs
+  with `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` (since 0.2.1), which refuses them too (see
+  [self-hosting](./self-hosting.md#webhook-and-integration-destinations)); restrict the
+  server's egress at the network layer as well.
 - `secret` — optional; used to sign delivery payloads. Never returned afterwards.
 - `enabled` — optional, defaults to `true`
 
@@ -1932,7 +1944,8 @@ Content-Type: application/json
 **Response** `200 OK` — the created integration.
 
 **Response** `422 Unprocessable Entity` — unknown `kind`, an empty or non-HTTPS URL (plain
-`http://` is accepted only for `localhost`, `127.0.0.1` and `::1`), a refused address (the same
+`http://` is accepted only for `localhost`, `127.0.0.1` and `::1`, and not at all when
+`WEBHOOK_ALLOW_PRIVATE_TARGETS=false`), a refused address (the same
 rule as for [webhook URLs](#create-a-webhook)), or an unsupported event name.
 
 ### Update an Integration
@@ -2144,7 +2157,8 @@ Servers before 0.1.31 sent the comment `: keep-alive-text` every 15 s instead.
 ### Errors
 
 `401` (unknown or revoked key) and `403` (key not allowed here) mean the key itself is
-rejected: retrying does not help, and the SDKs stop. `503` (instance draining, at
+rejected: retrying does not help, and the SDKs stop. A session or personal access token
+whose user can read no environment also gets `403` (since 0.2.1). `503` (instance draining, at
 `SSE_MAX_CONNECTIONS`, or bootstrap queue full) carries `Retry-After`; retry with backoff.
 
 ### Reconnection

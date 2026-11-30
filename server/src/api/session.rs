@@ -22,12 +22,118 @@ use crate::state::AppState;
 // Lockout policy
 // ---------------------------------------------------------------------------
 
-/// Maximum failed attempts within the window before the account is locked.
-const MAX_ATTEMPTS: i64 = 5;
 /// Lockout window in minutes. After this window attempts are forgotten.
 const WINDOW_MINUTES: i64 = 10;
-/// How long (minutes) the account stays locked after hitting MAX_ATTEMPTS.
+/// How long (minutes) a client (or the account) stays locked after reaching
+/// its limit, counted from the oldest failure in the window.
 const LOCKOUT_MINUTES: i64 = 15;
+
+/// Failed-login limits per window (see `docs/self-hosting.md`, "Login lockout").
+///
+/// - **Per client** (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5): failures for
+///   one email from one client address. Reaching it locks that client out of
+///   that account; other clients are unaffected. The client address is the
+///   one `TRUSTED_PROXIES` resolves (the TCP peer without it), so behind a
+///   proxy that is not trusted every client shares one address and this is
+///   the per-account limit of 0.2.0.
+/// - **Per account** (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50): failures
+///   for one email from all clients together, which bounds the passwords
+///   anyone can test against an account per window however many addresses
+///   they use. Reaching it locks the account for everyone — the remaining
+///   denial-of-service trade-off: an attacker with enough addresses can still
+///   lock a legitimate user out, just no longer from a single client.
+///
+/// Both are checked by the same insert-then-count step, so concurrent
+/// attempts cannot exceed either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginPolicy {
+    pub per_client: i64,
+    pub per_account: i64,
+}
+
+impl Default for LoginPolicy {
+    fn default() -> Self {
+        Self {
+            per_client: 5,
+            per_account: 50,
+        }
+    }
+}
+
+static LOGIN_POLICY: std::sync::OnceLock<LoginPolicy> = std::sync::OnceLock::new();
+
+impl LoginPolicy {
+    /// Reads and validates the policy; call once at startup.
+    pub fn init_from_env() -> Result<Self, String> {
+        let policy = Self::from_lookup(|n| std::env::var(n).ok())?;
+        Ok(*LOGIN_POLICY.get_or_init(|| policy))
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let defaults = Self::default();
+        let read = |name: &str, default: i64| -> Result<i64, String> {
+            match lookup(name) {
+                None => Ok(default),
+                Some(v) => match v.trim().parse::<i64>() {
+                    Ok(n) if (1..=10_000).contains(&n) => Ok(n),
+                    _ => Err(format!(
+                        "{name} must be an integer from 1 to 10000, got {v:?}"
+                    )),
+                },
+            }
+        };
+        let per_client = read("LOGIN_MAX_FAILURES_PER_CLIENT", defaults.per_client)?;
+        let per_account = read("LOGIN_MAX_FAILURES_PER_ACCOUNT", defaults.per_account)?;
+        if per_account < per_client {
+            return Err(format!(
+                "LOGIN_MAX_FAILURES_PER_ACCOUNT ({per_account}) must be at least \
+                 LOGIN_MAX_FAILURES_PER_CLIENT ({per_client})"
+            ));
+        }
+        Ok(Self {
+            per_client,
+            per_account,
+        })
+    }
+
+    fn current() -> Self {
+        LOGIN_POLICY.get().copied().unwrap_or_default()
+    }
+}
+
+/// Failures in the window for one email: from this client, and in total.
+#[derive(Clone, Copy, Debug, Default)]
+struct AttemptCounts {
+    client: i64,
+    account: i64,
+}
+
+impl AttemptCounts {
+    fn locked(self, policy: LoginPolicy) -> bool {
+        self.client >= policy.per_client || self.account >= policy.per_account
+    }
+
+    fn within(self, policy: LoginPolicy) -> bool {
+        self.client <= policy.per_client && self.account <= policy.per_account
+    }
+}
+
+const COUNT_ATTEMPTS_SQL: &str = "SELECT COUNT(*) FILTER (WHERE ip = $3), COUNT(*) FROM login_attempts \
+     WHERE email = $1 AND attempted_at > NOW() - ($2 || ' minutes')::interval";
+
+async fn count_attempts(
+    state: &AppState,
+    email: &str,
+    ip: &str,
+) -> Result<AttemptCounts, sqlx::Error> {
+    let (client, account): (i64, i64) = sqlx::query_as(COUNT_ATTEMPTS_SQL)
+        .bind(email)
+        .bind(WINDOW_MINUTES)
+        .bind(ip)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(AttemptCounts { client, account })
+}
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -184,39 +290,36 @@ async fn get_is_setup_complete(state: &AppState) -> bool {
 // Lockout helpers
 // ---------------------------------------------------------------------------
 
-/// Returns `Some(retry_after_seconds)` if the account is currently locked,
-/// `None` if the login attempt is allowed to proceed.
+/// Returns `Some(retry_after_seconds)` if this client is locked out of the
+/// account (or the whole account is locked), `None` if the attempt may
+/// proceed.
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "`oldest` is a timestamp read back from a NOW()-bounded window, so adding 15 minutes cannot approach the year-9999 overflow point"
 )]
-async fn check_lockout(state: &AppState, email: &str) -> Result<Option<i64>, StatusCode> {
-    // Count failures in the last WINDOW_MINUTES for this email.
-    let recent_failures: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM login_attempts \
-         WHERE email = $1 AND attempted_at > NOW() - ($2 || ' minutes')::interval",
-    )
-    .bind(email)
-    .bind(WINDOW_MINUTES)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| {
+async fn check_lockout(state: &AppState, email: &str, ip: &str) -> Result<Option<i64>, StatusCode> {
+    let policy = LoginPolicy::current();
+    let counts = count_attempts(state, email, ip).await.map_err(|e| {
         error!(error = %e, "DB error checking login attempts");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-
-    if recent_failures < MAX_ATTEMPTS {
+    if !counts.locked(policy) {
         return Ok(None);
     }
 
-    // Account is locked — calculate how many seconds remain.
+    // Locked — until the oldest failure of the exhausted scope leaves the
+    // window plus the lockout (the later one if both are exhausted).
+    let account_locked = counts.account >= policy.per_account;
     let oldest_in_window: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "SELECT attempted_at FROM login_attempts \
          WHERE email = $1 AND attempted_at > NOW() - ($2 || ' minutes')::interval \
+           AND ($4 OR ip = $3) \
          ORDER BY attempted_at ASC LIMIT 1",
     )
     .bind(email)
     .bind(WINDOW_MINUTES)
+    .bind(ip)
+    .bind(account_locked)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| {
@@ -242,10 +345,12 @@ async fn check_lockout(state: &AppState, email: &str) -> Result<Option<i64>, Sta
 /// number of concurrent attempts pass the check before the first failure was
 /// recorded, so a burst could test far more than `MAX_ATTEMPTS` passwords.
 /// Now each attempt inserts its row first and then counts: the k-th row to
-/// commit sees at least k rows, so at most `MAX_ATTEMPTS` attempts per window
-/// reach the password check. The row stays as the failure record if the
-/// password is wrong (or the attempt is refused), and is cleared with the rest
-/// on success.
+/// commit sees at least k rows — in its client's count and in the account's —
+/// so at most `LOGIN_MAX_FAILURES_PER_CLIENT` attempts per client and
+/// `LOGIN_MAX_FAILURES_PER_ACCOUNT` per account reach the password check per
+/// window. The row stays as the failure record if the password is wrong (or
+/// the attempt is refused), and is cleared with the client's others on
+/// success.
 async fn reserve_attempt(state: &AppState, email: &str, ip: &str) -> Result<bool, StatusCode> {
     sqlx::query("INSERT INTO login_attempts (email, ip) VALUES ($1, $2)")
         .bind(email)
@@ -256,19 +361,11 @@ async fn reserve_attempt(state: &AppState, email: &str, ip: &str) -> Result<bool
             error!(error = %e, "Failed to record login attempt");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM login_attempts \
-         WHERE email = $1 AND attempted_at > NOW() - ($2 || ' minutes')::interval",
-    )
-    .bind(email)
-    .bind(WINDOW_MINUTES)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| {
+    let counts = count_attempts(state, email, ip).await.map_err(|e| {
         error!(error = %e, "DB error checking login attempts");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    Ok(attempts <= MAX_ATTEMPTS)
+    Ok(counts.within(LoginPolicy::current()))
 }
 
 /// Purges attempt rows older than twice the window.
@@ -284,10 +381,14 @@ async fn prune_attempts(state: &AppState) {
     .await;
 }
 
-/// Clears all failed login attempts for the email on successful login.
-async fn clear_attempts(state: &AppState, email: &str) {
-    let _ = sqlx::query("DELETE FROM login_attempts WHERE email = $1")
+/// Clears this client's failed attempts for the email on a successful login.
+/// Other clients' failures stay: a successful login elsewhere must not hand
+/// an attacker a fresh allowance, and they still count toward the account
+/// limit until they leave the window.
+async fn clear_attempts(state: &AppState, email: &str, ip: &str) {
+    let _ = sqlx::query("DELETE FROM login_attempts WHERE email = $1 AND ip = $2")
         .bind(email)
+        .bind(ip)
         .execute(&state.db)
         .await;
 }
@@ -299,7 +400,7 @@ async fn clear_attempts(state: &AppState, email: &str) {
 /// Validate email + password, enforce lockout, issue session cookie.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "MAX_ATTEMPTS and `failures` are both i64; a negative difference is clamped by .max(0) rather than underflowing"
+    reason = "the policy limits and `failures` are i64 bounded by 10 000 and the window's row count; a negative difference is clamped by .max(0) rather than underflowing"
 )]
 pub async fn login(
     State(state): State<AppState>,
@@ -318,7 +419,7 @@ pub async fn login(
     }
 
     // ── Lockout check (before DB user lookup to avoid user enumeration) ───────
-    let lockout = check_lockout(&state, &email)
+    let lockout = check_lockout(&state, &email, &ip)
         .await
         .map_err(|s| (s, Json(serde_json::json!({ "error": "Internal error." }))))?;
 
@@ -343,7 +444,7 @@ pub async fn login(
         .await
         .map_err(|s| (s, Json(serde_json::json!({ "error": "Internal error." }))))?;
     if !within_limit {
-        let retry_after = check_lockout(&state, &email)
+        let retry_after = check_lockout(&state, &email, &ip)
             .await
             .ok()
             .flatten()
@@ -402,18 +503,20 @@ pub async fn login(
         // exists.
         prune_attempts(&state).await;
 
-        // Re-check lockout count to tell the user how many attempts remain.
-        let failures: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM login_attempts \
-             WHERE email = $1 AND attempted_at > NOW() - ($2 || ' minutes')::interval",
-        )
-        .bind(&email)
-        .bind(WINDOW_MINUTES)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-
-        let remaining = (MAX_ATTEMPTS - failures).max(0);
+        // Re-count to tell this client how many attempts it has left. Only
+        // its own failures are reported: other clients' activity on the
+        // account is not disclosed (reaching the account limit answers 429
+        // like any lockout).
+        let policy = LoginPolicy::current();
+        let counts = count_attempts(&state, &email, &ip)
+            .await
+            .unwrap_or_default();
+        let failures = counts.client;
+        let remaining = if counts.account >= policy.per_account {
+            0
+        } else {
+            (policy.per_client - failures).max(0)
+        };
 
         warn!(
             email = %email,
@@ -458,7 +561,7 @@ pub async fn login(
     let role: String = row.get("role");
 
     // Clear failure history on successful login.
-    clear_attempts(&state, &email).await;
+    clear_attempts(&state, &email, &ip).await;
 
     let workspace_name = get_workspace_name(&state).await;
     let is_setup_complete = get_is_setup_complete(&state).await;
@@ -751,5 +854,40 @@ mod argon2_tests {
             during_hash >= 3,
             "the runtime stalled while hashing ({during_hash} ticks)"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoginPolicy;
+
+    #[test]
+    fn login_policy_defaults_and_validation() {
+        let policy = LoginPolicy::from_lookup(|_| None).unwrap();
+        assert_eq!(policy, LoginPolicy::default());
+        assert_eq!((policy.per_client, policy.per_account), (5, 50));
+        let set = |client: &'static str, account: &'static str| {
+            LoginPolicy::from_lookup(move |n| match n {
+                "LOGIN_MAX_FAILURES_PER_CLIENT" => Some(client.into()),
+                "LOGIN_MAX_FAILURES_PER_ACCOUNT" => Some(account.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            set("3", "3").unwrap(),
+            LoginPolicy {
+                per_client: 3,
+                per_account: 3
+            }
+        );
+        for (client, account) in [
+            ("0", "50"),
+            ("5", "4"),
+            ("x", "50"),
+            ("5", "10001"),
+            ("-1", "5"),
+        ] {
+            assert!(set(client, account).is_err(), "{client}/{account}");
+        }
     }
 }

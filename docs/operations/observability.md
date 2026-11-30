@@ -58,7 +58,7 @@ to forward metrics to any OTel backend.
 | `checkgate_flag_publish_duration_seconds` | histogram | Time to publish one event, retry included. |
 | `checkgate_redis_connected` | gauge | `1` while the subscription is up and answering pings. |
 | `checkgate_redis_reconnections_total{reason}` | counter | Subscription losses: `closed`, `ping_timeout`, `connect_failed`. |
-| `checkgate_resync_requests_total{trigger}` | counter | Times clients were told to re-bootstrap: `subscriber_reconnect`, `remote`, `reconciliation`, `environment_removed`, `segment_read_failed` (a committed change could not be expanded with its segments, so its environment re-bootstraps instead), `key_revoked` (an SDK key was revoked, so its environment's open streams close and reconnect). |
+| `checkgate_resync_requests_total{trigger}` | counter | Times clients were told to re-bootstrap: `subscriber_reconnect`, `remote`, `reconciliation`, `environment_removed`, `segment_read_failed` (a committed change could not be expanded with its segments, so its environment re-bootstraps instead), `key_revoked` (an SDK key was revoked, so its environment's open streams close and reconnect), `member_removed` (a project member was removed, so that user's streams covering the project close on every instance; nobody else's). |
 | `checkgate_resync_failures_total` | counter | Failed attempts to broadcast a `RESYNC` through Redis. |
 | `checkgate_resync_pending` | gauge | `1` while a `RESYNC` broadcast is waiting for Redis. |
 | `checkgate_sync_reconciliations_total{outcome}` | counter | Reconciliation passes, `success`/`failure`. |
@@ -66,8 +66,8 @@ to forward metrics to any OTel backend.
 | `checkgate_sync_divergences_total` | counter | Environments found with committed changes never relayed — **lost notifications**. |
 | `checkgate_sync_tracked_flags` | gauge | Entries in the reconciliation index. |
 | `checkgate_sse_connections_total` | counter | Streams opened. |
-| `checkgate_sse_rejections_total{reason}` | counter | Streams refused: `capacity`, `bootstrap_busy`, `bootstrap_error`, `draining`. |
-| `checkgate_sse_disconnects_total{reason}` | counter | Streams ended: `client`, `lagged`, `resync`, `shutdown`. |
+| `checkgate_sse_rejections_total{reason}` | counter | Streams refused: `capacity`, `bootstrap_busy`, `bootstrap_error`, `draining`, `forbidden` (a session or token whose user can read no environment). |
+| `checkgate_sse_disconnects_total{reason}` | counter | Streams ended: `client`, `lagged`, `resync`, `shutdown`, `access_revoked` (the stream's user was removed from a project it covered, lost the admin role, or its session or token expired). |
 | `checkgate_sse_lagged_messages_total` | counter | Events skipped by clients that fell behind (each such client is disconnected). |
 | `checkgate_sse_active_connections` | gauge | Open streams on this instance. |
 | `checkgate_sse_bootstrap_duration_seconds` | histogram | Bootstrap read time, including waiting for a slot. |

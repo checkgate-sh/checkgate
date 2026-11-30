@@ -327,6 +327,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let trusted_proxies = Arc::new(trusted_proxies);
 
+    let egress = webhook_fire::EgressPolicy::init_from_env().map_err(|e| {
+        error!(error = %e, "Invalid WEBHOOK_ALLOW_PRIVATE_TARGETS");
+        e
+    })?;
+    if egress.allow_private {
+        info!(
+            "Webhook and integration destinations: loopback and private networks allowed (WEBHOOK_ALLOW_PRIVATE_TARGETS)"
+        );
+    } else {
+        info!(
+            "Webhook and integration destinations: loopback, private, CGNAT and ULA addresses refused (WEBHOOK_ALLOW_PRIVATE_TARGETS=false)"
+        );
+    }
+
+    let login_policy = api::session::LoginPolicy::init_from_env().map_err(|e| {
+        error!(error = %e, "Invalid login lockout configuration");
+        e
+    })?;
+    info!(
+        per_client = login_policy.per_client,
+        per_account = login_policy.per_account,
+        "Login lockout: failed attempts per 10 min window, per client address and per account"
+    );
+
     let rate_limit_config = RateLimitConfig::from_env().map_err(|e| {
         error!(error = %e, "Invalid rate limit configuration");
         e

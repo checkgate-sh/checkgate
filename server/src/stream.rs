@@ -46,7 +46,11 @@ pub struct SseLimits {
     bootstrap: Arc<Semaphore>,
     bootstrap_wait: Duration,
     heartbeat: Duration,
+    session_recheck: Duration,
 }
+
+/// Bounds of `SSE_SESSION_RECHECK_SECS`.
+const SESSION_RECHECK_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
 
 /// Bounds of `SSE_HEARTBEAT_INTERVAL_SECS`. Below 1 s the heartbeat is load,
 /// not liveness; above 300 s common proxies close the idle stream first.
@@ -87,6 +91,14 @@ impl SseLimits {
                 HEARTBEAT_SECS_RANGE.end()
             ));
         }
+        let recheck = read("SSE_SESSION_RECHECK_SECS", 30)?;
+        if !SESSION_RECHECK_SECS_RANGE.contains(&recheck) {
+            return Err(format!(
+                "SSE_SESSION_RECHECK_SECS must be between {} and {}, got {recheck}",
+                SESSION_RECHECK_SECS_RANGE.start(),
+                SESSION_RECHECK_SECS_RANGE.end()
+            ));
+        }
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         Ok(Self {
             max_connections: (max > 0).then(|| to_usize(max)),
@@ -96,6 +108,7 @@ impl SseLimits {
             )),
             bootstrap_wait: Duration::from_secs(wait),
             heartbeat: Duration::from_secs(heartbeat),
+            session_recheck: Duration::from_secs(recheck),
         })
     }
 
@@ -184,6 +197,91 @@ fn random_connection_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a session- or token-authenticated stream (a person, not an SDK key)
+/// was allowed to see when it opened. Streams authenticate once, so the
+/// stream itself must notice when that access ends:
+///
+/// - **Member removal** publishes an [`EventKind::RevokeMember`] through Redis
+///   (`api::projects::remove_member`); every instance closes that user's
+///   streams covering the project, and no one else's.
+/// - **Backstop:** Redis Pub/Sub is at-most-once, so every
+///   `SSE_SESSION_RECHECK_SECS` (default 30, jittered) the stream re-reads the
+///   user's role and memberships and closes if any project it covers is no
+///   longer readable, or if its session or token has expired. A lost signal
+///   therefore leaves access open for at most that interval. A database error
+///   keeps the stream (it grants nothing new) and is retried next interval.
+///
+/// The reconnect is authorized afresh: a user left with no readable
+/// environment gets `403`.
+struct StreamScope {
+    user_id: i64,
+    /// Workspace admins read every environment regardless of membership.
+    admin: bool,
+    projects: HashSet<String>,
+    /// Unix seconds; `i64::MAX` for a token that never expires.
+    expires_at: i64,
+}
+
+impl StreamScope {
+    fn revoked_by(&self, revocation: &crate::sync::Revocation) -> bool {
+        !self.admin
+            && self.user_id == revocation.user_id
+            && self.projects.contains(&revocation.project_id)
+    }
+
+    /// Whether the stream may stay open. `Err` = could not tell (keep it).
+    async fn still_authorized(&self, db: &sqlx::PgPool) -> Result<bool, ()> {
+        if self.expires_at <= unix_now() {
+            return Ok(false);
+        }
+        let projects: Vec<String> = self.projects.iter().cloned().collect();
+        let row: Option<(String, i64)> = tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_as(
+                "SELECT u.role, (SELECT count(*) FROM project_members pm \
+                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)) \
+                 FROM users u WHERE u.id = $1",
+            )
+            .bind(self.user_id)
+            .bind(&projects)
+            .fetch_optional(db),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        let Some((role, members)) = row else {
+            return Ok(false); // the user was deleted
+        };
+        if role == "admin" {
+            return Ok(true);
+        }
+        if self.admin {
+            // Demoted: the stream was scoped to every environment.
+            return Ok(false);
+        }
+        Ok(usize::try_from(members).unwrap_or(0) >= self.projects.len())
+    }
+}
+
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "seconds since the Unix epoch; wrapping i64 would require a clock set beyond the year 292 billion"
+)]
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "No access to any environment." })),
+    )
+        .into_response()
+}
+
 /// What the stream loop does next.
 enum Step {
     /// A change event's payload and its revision (absent from old publishers).
@@ -192,10 +290,6 @@ enum Step {
     End(DisconnectReason),
 }
 
-#[allow(
-    clippy::cast_possible_wrap,
-    reason = "seconds since the Unix epoch; wrapping i64 would require a clock set beyond the year 292 billion"
-)]
 #[allow(
     clippy::result_large_err,
     reason = "axum handler: the error is the response itself, built once per refused request"
@@ -225,6 +319,7 @@ pub async fn sse_handler(
     let environment_id = sdk_key.and_then(|key| key.environment_id.clone());
     let sdk_key_name = sdk_key.map(|key| key.name.clone());
     let claims = get_session_claims(&ctx);
+    let token_expires_at = crate::auth::credential_expires_at(&ctx);
 
     let started = Instant::now();
     let Some(permit) = state.sse_limits.bootstrap_permit().await else {
@@ -232,14 +327,32 @@ pub async fn sse_handler(
         warn!(client_ip = %client_ip, "SSE bootstrap queue full — refusing connection");
         return Err(unavailable("Server busy; retry shortly."));
     };
+    // Subscribe before reading what the caller may see. Subscribing first
+    // means no event committed after the snapshot is missed, and a member
+    // removal committed after the access read publishes its revocation after
+    // this point, so this stream receives it.
+    let rx = state.flag_tx.subscribe();
+    let mut scope: Option<StreamScope> = None;
     let env_ids: Vec<String> = if let Some(env_id) = &environment_id {
         vec![env_id.clone()]
     } else if let Some(claims) = &claims {
-        sqlx::query_scalar(
-            "SELECT e.id::text FROM environments e WHERE $2 = 'admin' OR EXISTS( \
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT e.id::text, e.project_id::text FROM environments e WHERE $2 = 'admin' OR EXISTS( \
              SELECT 1 FROM project_members pm WHERE pm.project_id = e.project_id AND pm.user_id = $1)",
         ).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
-            .map_err(|_| internal())?
+            .map_err(|_| internal())?;
+        let admin = claims.role == "admin";
+        if rows.is_empty() && !admin {
+            metrics.reject(RejectReason::forbidden);
+            return Err(forbidden());
+        }
+        scope = Some(StreamScope {
+            user_id: claims.user_id,
+            admin,
+            projects: rows.iter().map(|(_, project)| project.clone()).collect(),
+            expires_at: token_expires_at,
+        });
+        rows.into_iter().map(|(env, _)| env).collect()
     } else {
         // Only validated legacy SDK_KEY credentials have unscoped machine access.
         sqlx::query_scalar("SELECT id::text FROM environments")
@@ -249,8 +362,6 @@ pub async fn sse_handler(
     };
     let allowed_envs: HashSet<String> = env_ids.iter().cloned().collect();
     // Read bootstrap before opening the stream. A query failure must not signal an empty, ready store.
-    // Subscribing first means no event committed after the snapshot is missed.
-    let rx = state.flag_tx.subscribe();
     let mut bootstrap = Vec::new();
     let mut flag_count = 0usize;
     // Highest revision in the replay, for the SDK health page.
@@ -311,10 +422,7 @@ pub async fn sse_handler(
     // Register this connection for the SDK health dashboard.
     let connection_id = random_connection_id();
     let delivered = Arc::new(std::sync::atomic::AtomicI64::new(-1));
-    let connected_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let connected_at = unix_now();
 
     state.connected_clients.insert(
         connection_id.clone(),
@@ -353,6 +461,15 @@ pub async fn sse_handler(
     let spread = state.sync.config.resync_spread;
     let heartbeat = state.sse_limits.heartbeat;
     let heartbeat_ms = u64::try_from(heartbeat.as_millis()).unwrap_or(u64::MAX);
+    let db = state.db.clone();
+    // The first check lands at a random point of the first interval, so
+    // streams opened together do not query together.
+    let mut recheck = scope.as_ref().map(|_| {
+        let period = state.sse_limits.session_recheck;
+        let first = period.mul_f64(rand::rng().random_range(0.5..=1.0));
+        let now = tokio::time::Instant::now();
+        tokio::time::interval_at(now.checked_add(first).unwrap_or(now), period)
+    });
 
     let stream = async_stream::stream! {
         // Announce the resolved environment so SDK clients know where to report
@@ -393,6 +510,25 @@ pub async fn sse_handler(
                         None => std::future::pending().await,
                     }
                 } => Step::End(DisconnectReason::resync),
+                _ = async {
+                    match recheck.as_mut() {
+                        Some(interval) => interval.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => match scope.as_ref() {
+                    Some(s) => match s.still_authorized(&db).await {
+                        Ok(true) => Step::Wait,
+                        Ok(false) => {
+                            info!(user_id = s.user_id, "Stream access ended (membership, role or expiry recheck) — closing");
+                            Step::End(DisconnectReason::access_revoked)
+                        }
+                        Err(()) => {
+                            warn!(user_id = s.user_id, "Stream access recheck failed — keeping the stream, retrying next interval");
+                            Step::Wait
+                        }
+                    },
+                    None => Step::Wait,
+                },
                 msg = rx.recv() => match msg {
                     Ok(event) => match event.kind {
                         EventKind::Resync => {
@@ -402,6 +538,12 @@ pub async fn sse_handler(
                                 resync_at = Some(now.checked_add(crate::sync::resync_delay(spread)).unwrap_or(now));
                             }
                             Step::Wait
+                        }
+                        EventKind::RevokeMember
+                            if scope.as_ref().zip(event.revocation.as_ref()).is_some_and(|(s, r)| s.revoked_by(r)) =>
+                        {
+                            info!(user_id = ?event.revocation.as_ref().map(|r| r.user_id), "Member removed — closing their stream");
+                            Step::End(DisconnectReason::access_revoked)
                         }
                         EventKind::Upsert | EventKind::Delete
                             if event.env_id.as_ref().is_some_and(|e| allowed_envs.contains(e)) =>
