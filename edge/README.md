@@ -9,8 +9,9 @@ the self-hosted feature-flag platform: fetches a flag snapshot, caches it with a
 TTL and optional stale-while-revalidate, and evaluates locally with the
 Checkgate engine.
 
-**Current release: 0.2.0.** No API changes since 0.1.31; the package is
-versioned with the platform release. See the
+**Current release: 0.2.1.** Since 0.2.1, `refresh()` resolves with `refreshed: false`
+and keeps the last-known-good snapshot when a later body is invalid, instead of rejecting;
+no other API change since 0.1.31. The package is versioned with the platform release. See the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does

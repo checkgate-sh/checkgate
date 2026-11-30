@@ -32,7 +32,7 @@ The Dart API is the same as in 0.1.31, except that 0.2.1 adds `closeTimeout` and
 
 ```yaml
 dependencies:
-  checkgate_flutter: ^0.2.0
+  checkgate_flutter: ^0.2.1
 ```
 
 ```bash
@@ -180,7 +180,7 @@ library to the name in the table. For iOS, link the static library in whole
 [Flutter SDK guide](https://checkgate-sh.github.io/checkgate/sdks/flutter#linking-the-native-engine).
 
 Verification in a Flutter app is recorded for 0.1.31 only, as in the table.
-For 0.2.0, CI runs the Dart unit tests without the engine, and the shared SSE
+Since 0.2.0, CI runs the Dart unit tests without the engine, and the shared SSE
 fault-injection suite against the Dart client with the engine built as a
 Linux shared library and loaded by the Dart VM.
 

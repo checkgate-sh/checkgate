@@ -8,7 +8,7 @@ React Native SDK for [Checkgate](https://github.com/checkgate-sh/checkgate), the
 self-hosted feature-flag platform. Flags are evaluated on the device by the
 Checkgate Rust engine, called synchronously through JSI.
 
-**Current release: 0.2.0.** No API changes since 0.1.31; the package is
+**Current release: 0.2.1.** No API changes since 0.1.31; the package is
 versioned with the platform release. See the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
@@ -215,7 +215,7 @@ carry revisions; late or duplicate ones are ignored.
 
 ## Platform support
 
-| Platform | Status in 0.2.0 |
+| Platform | Status in 0.2.1 |
 |---|---|
 | Android (arm64-v8a, armeabi-v7a, x86, x86_64) | The packed npm package's Rust engine and JSI host are built and linked into `libcheckgate.so` in CI for every ABI. Not tested on a device or emulator. |
 | iOS (device and simulator) | **Not certified.** No iOS build runs in CI. |
