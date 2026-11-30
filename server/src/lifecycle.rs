@@ -73,6 +73,29 @@ impl DbProbe {
         db: &sqlx::PgPool,
         metrics: &std::sync::Arc<crate::metrics::Metrics>,
     ) -> bool {
+        let (db, metrics) = (db.clone(), std::sync::Arc::clone(metrics));
+        self.check_with(move || async move {
+            metrics.readiness_db_probes.inc();
+            matches!(
+                tokio::time::timeout(
+                    DEPENDENCY_CHECK_TIMEOUT,
+                    sqlx::query("SELECT 1").execute(&db)
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        })
+        .await
+    }
+
+    /// [`Self::check`] with the probe itself supplied by the caller: `run`
+    /// is started (in its own task) only when no cached result is fresh and
+    /// no probe is in flight.
+    async fn check_with<F, Fut>(self: &std::sync::Arc<Self>, run: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
         let probe = {
             let mut state = self.lock();
             if let Some((at, ok)) = state.last
@@ -85,21 +108,10 @@ impl DbProbe {
             } else {
                 let id = state.next_id;
                 state.next_id = state.next_id.wrapping_add(1);
-                let (this, db, metrics) = (
-                    std::sync::Arc::clone(self),
-                    db.clone(),
-                    std::sync::Arc::clone(metrics),
-                );
+                let this = std::sync::Arc::clone(self);
+                let fut = run();
                 let task = tokio::spawn(async move {
-                    metrics.readiness_db_probes.inc();
-                    let ok = matches!(
-                        tokio::time::timeout(
-                            DEPENDENCY_CHECK_TIMEOUT,
-                            sqlx::query("SELECT 1").execute(&db)
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    );
+                    let ok = fut.await;
                     let mut state = this.lock();
                     state.last = Some((Instant::now(), ok));
                     if state.in_flight.as_ref().is_some_and(|(i, _)| *i == id) {
@@ -276,6 +288,55 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding 8 (0.2.1): a probe task that panics must not leave
+    /// readiness stuck. It reports unready once (cached for
+    /// `READY_DB_CACHE`), then the next check probes again.
+    #[tokio::test]
+    async fn readiness_probe_recovers_after_the_probe_task_panics() {
+        let probe = std::sync::Arc::new(DbProbe::default());
+        let panicked = probe
+            .check_with(|| async {
+                panic!("probe task panicked (test)");
+            })
+            .await;
+        assert!(!panicked, "a panicked probe must report unready");
+        assert!(
+            probe.lock().in_flight.is_none(),
+            "a panicked probe must not stay in flight"
+        );
+        // Within the cache window the unready result is reused, not re-probed.
+        assert!(!probe.check_with(|| async { true }).await);
+        tokio::time::sleep(READY_DB_CACHE + Duration::from_millis(50)).await;
+        assert!(
+            probe.check_with(|| async { true }).await,
+            "readiness stayed stuck after a probe task panic"
+        );
+    }
+
+    /// Concurrent callers share one probe in flight.
+    #[tokio::test]
+    async fn concurrent_checks_share_one_probe() {
+        let probe = std::sync::Arc::new(DbProbe::default());
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut waiters = Vec::new();
+        for _ in 0..50 {
+            let (probe, runs) = (std::sync::Arc::clone(&probe), std::sync::Arc::clone(&runs));
+            waiters.push(tokio::spawn(async move {
+                probe
+                    .check_with(move || async move {
+                        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        true
+                    })
+                    .await
+            }));
+        }
+        for w in waiters {
+            assert!(w.await.unwrap());
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn config_defaults_and_validation() {
