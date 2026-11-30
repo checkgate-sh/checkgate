@@ -1,6 +1,6 @@
 {
   "name": "@checkgate/node-integrations",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Express, Fastify and NestJS integrations for @checkgate/node: request-bound flag evaluation and startup/shutdown lifecycle.",
   "main": "src/index.js",
   "types": "src/index.d.ts",

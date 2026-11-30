@@ -5,7 +5,7 @@ Feature flags for Python services. Flags are evaluated locally by
 code the server and the other Checkgate SDKs run, and kept current over
 Server-Sent Events with a polling fallback.
 
-Current version: **0.2.0**, the first release of the Python SDK
+Current version: **0.2.1**; the Python SDK was first released in 0.2.0
 ([changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)).
 
 ## What it does

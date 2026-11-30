@@ -146,7 +146,7 @@ cannot share stdout.
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "@checkgate/cli", "version": "0.2.0" },
+  "tool": { "name": "@checkgate/cli", "version": "0.2.1" },
   "command": "typegen",
   "mode": "check",
   "status": "out_of_date",

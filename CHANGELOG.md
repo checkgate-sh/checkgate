@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.2.1] - Unreleased
 
+Stabilization release: security hardening of the server, resource isolation,
+SDK reliability fixes, a Kubernetes operator fix and a core performance fix.
+No breaking API change and no database migration.
+
+### Upgrading from 0.2.0
+
+- **No database migration.** A 0.2.1 server runs on a 0.2.0 database, so
+  instances can be replaced one at a time (rolling upgrade), and rolling back
+  to 0.2.0 needs nothing but starting the 0.2.0 binary. Both were tested with
+  a mixed 0.2.0 + 0.2.1 fleet on one database: changes written on either
+  version reach streams on both, and 0.2.0 instances ignore the new
+  member-revocation signal (their streams keep 0.2.0 behaviour until
+  replaced).
+- **New settings, all optional, defaults keep 0.2.0 behaviour where noted:**
+  `SSE_SESSION_RECHECK_SECS` (30), `LOGIN_MAX_FAILURES_PER_CLIENT` (5),
+  `LOGIN_MAX_FAILURES_PER_ACCOUNT` (50), `WEBHOOK_ALLOW_PRIVATE_TARGETS`
+  (`true`, unchanged behaviour), `PLAYGROUND_MAX_CONCURRENT` (¼ of
+  `DB_MAX_CONNECTIONS`, 1–4). Invalid values stop the server at start with a
+  message naming the setting.
+- **Behaviour changes to be aware of:**
+  - Login lockout is per client address and account: behind a reverse proxy,
+    set `TRUSTED_PROXIES`, or every client shares one address (then it behaves
+    as in 0.2.0).
+  - `/stream` with a session or personal access token whose user can read no
+    environment answers `403` (it used to stream nothing).
+  - The evaluation playground can answer `503` with `Retry-After` when
+    `PLAYGROUND_MAX_CONCURRENT` evaluations are already running.
+  - Flutter: `close()` now returns `Future<void>` and waits up to
+    `closeTimeout` (5 s) for the final reports; existing `client.close();`
+    calls compile unchanged.
+  - Python examples: the gunicorn configuration is split into
+    `gunicorn_django.conf.py` and `gunicorn_flask.conf.py`.
+  - Kubernetes operator: **re-apply the CRD** (`config/crd`) before upgrading
+    the operator; its status has new fields.
+  - Docker: give the container 30 s to stop (`docker run --stop-timeout 30`,
+    Compose `stop_grace_period: 30s`).
+- **Supported runtimes:** unchanged from 0.2.0. CI now also runs every npm
+  package's declared minimum Node.js version (18 for cli/edge/ssr, 20 for the
+  MCP server, OpenFeature provider and Node SDK, 22.12 for the framework
+  integrations); Node.js 18 and 20 are end of life — tested for compatibility,
+  not supported.
+
+### Known limitations
+
+- **Weighted multivariate evaluation** in the Rust core remains about 3 %
+  slower than 0.1.31 (#73, inside the 10 % release threshold as in 0.2.0).
+  The cause is identified; the fixes tried moved the cost to prerequisite
+  evaluation, so none is included.
+- Performance results for this release have not yet been confirmed on the
+  dedicated benchmark host; no new performance figures are published.
+
 ### Changed
 
 - **CI runs every npm package's declared `engines.node` minimum** (#80). No

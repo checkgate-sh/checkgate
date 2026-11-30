@@ -1,6 +1,6 @@
 {
   "name": "@checkgate/mcp-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Model Context Protocol (MCP) server for Checkgate: lets AI agents read feature flags and propose changes that a human approves.",
   "type": "module",
   "bin": {

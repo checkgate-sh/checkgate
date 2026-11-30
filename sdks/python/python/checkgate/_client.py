@@ -55,7 +55,7 @@ from ._revisions import (
 from ._storage import Storage, cache_namespace
 from ._transport import DEFAULT_MAX_STREAM_BACKLOG_BYTES, Endpoint, PollRequest, Request, StreamRequest
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 log = logging.getLogger("checkgate")
 

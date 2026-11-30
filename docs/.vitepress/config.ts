@@ -109,6 +109,7 @@ const operationsSidebar: DefaultTheme.SidebarItem[] = [
   {
     text: "Upgrading",
     items: [
+      { text: "Upgrading to 0.2.1", link: "/operations/upgrading-to-0-2-1" },
       { text: "Upgrading to 0.2.0", link: "/operations/upgrading-to-0-2-0" },
       { text: "Upgrading to 0.1.31", link: "/operations/upgrading" },
     ],
