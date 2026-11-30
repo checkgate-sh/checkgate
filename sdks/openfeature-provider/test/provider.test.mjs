@@ -219,6 +219,96 @@ test('lifecycle: READY, STALE on a dropped stream, READY again, then offline eva
     }
 });
 
+/** Records the lifecycle events an OpenFeature client's handlers receive. */
+function recordLifecycle(client) {
+    const events = [];
+    for (const e of [ProviderEvents.Ready, ProviderEvents.Stale, ProviderEvents.Error]) {
+        client.addHandler(e, () => events.push(e));
+    }
+    return events;
+}
+const count = (events, e) => events.filter((x) => x === e).length;
+// Lets any late (timer- or microtask-deferred) emission land before asserting.
+const settle = () => new Promise((r) => setTimeout(r, 100));
+
+test('startup emits exactly one READY to handlers registered before setProviderAndWait (#82)', opts, async () => {
+    const env = await setUp({ flags: vectors.flags, start: false });
+    try {
+        const events = recordLifecycle(env.client);
+        await OpenFeature.setProviderAndWait(env.domain, env.provider);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Ready]);
+
+        // A stream loss and recovery: exactly one STALE, then exactly one READY.
+        events.length = 0;
+        env.server.mode = 'refuse';
+        env.server.severAll();
+        await until(() => env.client.providerStatus === ProviderStatus.STALE);
+        env.server.mode = 'pass';
+        await until(() => env.client.providerStatus === ProviderStatus.READY);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Stale, ProviderEvents.Ready]);
+    } finally {
+        await tearDown(env);
+    }
+});
+
+test('a provider with a shared, not yet connected client emits no READY of its own (#82)', opts, async () => {
+    const server = new FaultServer();
+    const url = await server.start();
+    server.upsert({ key: 'f', is_enabled: true, rollout_percentage: null, rules: [] });
+    const { CheckgateClient } = require('@checkgate/node');
+    const shared = new CheckgateClient({ serverUrl: url, sdkKey: 'sk_conformance', ...FAST });
+    const domain = `test-${++domainSeq}`;
+    try {
+        const events = recordLifecycle(OpenFeature.getClient(domain));
+        await OpenFeature.setProviderAndWait(domain, new CheckgateProvider({ client: shared }));
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Ready]);
+    } finally {
+        await OpenFeature.close();
+        shared.disconnect();
+        await server.stop();
+    }
+});
+
+test('shutdown and re-initialization: one READY per initialization (#82)', opts, async () => {
+    const env = await setUp({ flags: vectors.flags, start: false });
+    try {
+        const events = recordLifecycle(env.client);
+        await OpenFeature.setProviderAndWait(env.domain, env.provider);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Ready]);
+
+        // Replacing the provider closes it (its owned client disconnects) ...
+        events.length = 0;
+        const other = new CheckgateProvider({ serverUrl: env.server.url, sdkKey: 'sk_conformance', ...FAST });
+        await OpenFeature.setProviderAndWait(env.domain, other);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Ready], 'the replacement provider: one READY');
+        await until(() => env.server.streams.size === 1);
+
+        // ... and setting it again initializes it again: one READY.
+        events.length = 0;
+        await OpenFeature.setProviderAndWait(env.domain, env.provider);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Ready], 'the re-initialized provider: one READY');
+        assert.equal(await env.client.getBooleanValue('static-on', false, { targetingKey: 'u' }), true);
+
+        // Its lifecycle still works after the re-initialization.
+        events.length = 0;
+        env.server.mode = 'refuse';
+        env.server.severAll();
+        await until(() => env.client.providerStatus === ProviderStatus.STALE);
+        env.server.mode = 'pass';
+        await until(() => env.client.providerStatus === ProviderStatus.READY);
+        await settle();
+        assert.deepEqual(events, [ProviderEvents.Stale, ProviderEvents.Ready]);
+    } finally {
+        await tearDown(env);
+    }
+});
+
 test('a flag change emits one ConfigurationChanged with the flag key', opts, async () => {
     const env = await setUp({ flags: vectors.flags });
     try {
@@ -249,12 +339,17 @@ test('a rejected SDK key makes the provider FATAL', opts, async () => {
 test('initTimeoutMs: ERROR while unreachable, READY once the server answers', opts, async () => {
     const env = await setUp({ flags: vectors.flags, start: false, providerOptions: { initTimeoutMs: 300 } });
     try {
+        const events = recordLifecycle(env.client);
         env.server.mode = 'refuse';
         await assert.rejects(OpenFeature.setProviderAndWait(env.domain, env.provider));
         assert.equal(env.client.providerStatus, ProviderStatus.ERROR);
         env.server.mode = 'pass';
         await until(() => env.client.providerStatus === ProviderStatus.READY);
         assert.equal(await env.client.getBooleanValue('static-on', false, { targetingKey: 'u' }), true);
+        await settle();
+        // ERROR from the rejected initialize, then the provider's own READY: once.
+        assert.equal(count(events, ProviderEvents.Error), 1, String(events));
+        assert.equal(count(events, ProviderEvents.Ready), 1, String(events));
     } finally {
         await tearDown(env);
     }
@@ -268,6 +363,7 @@ test('initTimeoutMs with an offline cache: STALE on cached flags, READY once con
         providerOptions: { initTimeoutMs: 300, storage: { getItem: () => cache, setItem: () => {} } },
     });
     try {
+        const events = recordLifecycle(env.client);
         env.server.mode = 'refuse';
         await OpenFeature.setProviderAndWait(env.domain, env.provider);
         await until(() => env.client.providerStatus === ProviderStatus.STALE);
@@ -275,6 +371,9 @@ test('initTimeoutMs with an offline cache: STALE on cached flags, READY once con
         env.server.mode = 'pass';
         await until(() => env.client.providerStatus === ProviderStatus.READY);
         assert.equal(await env.client.getBooleanValue('live', false, { targetingKey: 'u' }), true);
+        await settle();
+        // READY (the SDK's, for the resolved initialize), STALE, READY (recovered).
+        assert.deepEqual(events, [ProviderEvents.Ready, ProviderEvents.Stale, ProviderEvents.Ready]);
     } finally {
         await tearDown(env);
     }
