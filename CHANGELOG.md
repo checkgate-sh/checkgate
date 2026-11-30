@@ -131,10 +131,20 @@ No breaking API change and no database migration.
   the flag already matched). The operator now writes nothing to a flag that
   matches its spec, reuses its own pending request when it would produce the
   spec (compared by effect, not JSON text), withdraws its own stale request
-  when the spec changes, and never approves or applies. `FeatureFlag` status
+  when the spec changes, and never approves or applies. It withdraws only
+  requests it can prove it proposed (their IDs are recorded in status): requests
+  made by hand or by another tool with the same Checkgate account are never
+  withdrawn, and a pending request that already makes the spec's change is
+  waited on instead of duplicated. A proposal whose reply is lost is recognised
+  on the next reconcile instead of being sent again. Two `FeatureFlag` objects
+  for the same environment and key no longer withdraw and re-propose each
+  other's requests: the one created first manages the flag and the other
+  reports a `Conflict` condition and changes nothing. `FeatureFlag` status
   gains `pendingChangeRequestId` (cleared once the request is approved,
-  rejected or withdrawn), `requestedBy`, and `rejectedChangeRequestId` (a
-  rejected spec is not proposed again until it changes). Re-apply the CRD
+  rejected or withdrawn), `pendingChangeRequestOwned`, `proposal`,
+  `requestedBy`, and `rejectedChangeRequestId` (a rejected spec is not proposed
+  again until it changes). Pending requests left by operator 0.2.0 are not
+  withdrawn automatically; reject or withdraw them in Checkgate. Re-apply the CRD
   (`config/crd/bases`) when upgrading. The Go client adds
   `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
   `ReplaceFlagOrPropose`.

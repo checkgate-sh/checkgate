@@ -59,10 +59,14 @@ api POST /api/auth/login "{\"email\":\"operator@op-e2e.test\",\"password\":\"$PA
 
 REVIEWER_TOKEN="$(api POST /api/tokens '{"name":"reviewer","scope":"read_write"}' | json "['token']")"
 OPERATOR_TOKEN="$(api POST /api/tokens '{"name":"operator","scope":"read_write"}' "$WORK/op.jar" | json "['token']")"
+# A second token of the operator's user: requests made with it are not the
+# operator's even though the server records the same requester.
+OPERATOR_TOKEN_2="$(api POST /api/tokens '{"name":"same-account","scope":"read_write"}' "$WORK/op.jar" | json "['token']")"
 
 cd "$HERE/../.."
 CHECKGATE_E2E_URL="$BASE" CHECKGATE_E2E_ENV="$ENV_ID" \
-  CHECKGATE_E2E_OPERATOR_TOKEN="$OPERATOR_TOKEN" CHECKGATE_E2E_REVIEWER_TOKEN="$REVIEWER_TOKEN" \
+  CHECKGATE_E2E_OPERATOR_TOKEN="$OPERATOR_TOKEN" CHECKGATE_E2E_OPERATOR_TOKEN_2="$OPERATOR_TOKEN_2" \
+  CHECKGATE_E2E_REVIEWER_TOKEN="$REVIEWER_TOKEN" \
   go test -count=1 -run TestRealServerApproval -v ./internal/controller/ || {
     echo "=== server log ==="; cat "$WORK/server.log"; exit 1;
   }

@@ -107,6 +107,7 @@ func newReconciler(s *runtime.Scheme, objs ...client.Object) *FeatureFlagReconci
 		WithScheme(s).
 		WithObjects(objs...).
 		WithStatusSubresource(&flagsv1alpha1.FeatureFlag{}).
+		WithIndex(&flagsv1alpha1.FeatureFlag{}, targetIndex, indexTarget).
 		Build()
 	return &FeatureFlagReconciler{
 		Client: c,

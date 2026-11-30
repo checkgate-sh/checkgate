@@ -2,11 +2,8 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +14,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	flagsv1alpha1 "github.com/checkgate-sh/checkgate-operator/api/v1alpha1"
@@ -54,13 +52,11 @@ type FeatureFlagReconciler struct {
 	NewClient func(baseURL, token string) (FlagAPI, error)
 	// ResyncInterval and PendingPollInterval override the requeue delays
 	// (defaults: 5 minutes once synced, 1 minute while a change request is
-	// pending).
+	// pending). ProposalGrace overrides how long a proposal whose reply was
+	// lost is waited for (default: the client timeout plus 15 seconds).
 	ResyncInterval      time.Duration
 	PendingPollInterval time.Duration
-
-	// identities caches, per server URL and token, the requester identity
-	// the server reported for the token's change requests. See requesterFor.
-	identities sync.Map
+	ProposalGrace       time.Duration
 }
 
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;create;update;patch;delete
@@ -77,21 +73,31 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	api, tokenID, err := r.buildClient(ctx, &ff)
+	api, err := r.buildClient(ctx, &ff)
 
-	// Handle deletion: withdraw the operator's pending change requests for
-	// the flag (an approved creation would bring it back), remove the flag
-	// from Checkgate, then drop the finalizer.
+	// Another FeatureFlag may manage the same Checkgate flag (conflicts.go).
+	manager, merr := r.managerOf(ctx, &ff)
+	if merr != nil {
+		return ctrl.Result{}, merr
+	}
+
+	// Handle deletion: withdraw the operator's own pending change request
+	// for the flag (an approved creation would bring it back), remove the
+	// flag from Checkgate, then drop the finalizer. A FeatureFlag that does
+	// not manage the flag only withdraws its own request.
 	if !ff.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&ff, finalizer) {
 			if err == nil {
-				if werr := r.withdrawAllOwn(ctx, api, &ff, tokenID); werr != nil {
+				ds, current := r.bestEffortDesired(ctx, api, &ff)
+				if werr := r.withdrawOwn(ctx, api, &ff, ds, current); werr != nil {
 					logger.Error(werr, "withdrawing pending change requests")
 					return ctrl.Result{}, werr
 				}
-				if derr := api.DeleteFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key); derr != nil && !checkgate.NotFound(derr) {
-					logger.Error(derr, "deleting flag in Checkgate")
-					return ctrl.Result{}, derr
+				if manager == nil {
+					if derr := api.DeleteFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key); derr != nil && !checkgate.NotFound(derr) {
+						logger.Error(derr, "deleting flag in Checkgate")
+						return ctrl.Result{}, derr
+					}
 				}
 			}
 			controllerutil.RemoveFinalizer(&ff, finalizer)
@@ -112,6 +118,21 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	if err != nil {
 		return r.markFailed(ctx, &ff, "ClientError", err)
+	}
+
+	if manager != nil {
+		// Not this object's flag: give back any request of its own, change
+		// nothing else.
+		if werr := r.withdrawOwn(ctx, api, &ff, nil, nil); werr != nil {
+			return r.markFailed(ctx, &ff, "WithdrawFailed", werr)
+		}
+		return r.markConflict(ctx, &ff, manager)
+	}
+	if meta.IsStatusConditionTrue(ff.Status.Conditions, conditionConflict) {
+		clearConflict(&ff)
+		if uerr := r.Status().Update(ctx, &ff); uerr != nil {
+			return ctrl.Result{}, uerr
+		}
 	}
 
 	desired, err := specToFlag(&ff.Spec)
@@ -140,22 +161,45 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return r.markFailed(ctx, &ff, "ReadFailed", err)
 		}
 		if synced {
-			// Any request of ours still pending for this flag is now a no-op or
-			// would move it away from the spec.
-			if werr := r.withdrawAllOwn(ctx, api, &ff, tokenID); werr != nil {
+			// A request of ours still pending for this flag is now a no-op or
+			// would move it away from the spec. Requests of others are theirs.
+			if werr := r.withdrawOwn(ctx, api, &ff, &ds, current); werr != nil {
 				return r.markFailed(ctx, &ff, "WithdrawFailed", werr)
 			}
 			return r.markSynced(ctx, &ff)
 		}
 	}
 
-	return r.proposeOrApply(ctx, api, &ff, tokenID, desired, current, ds)
+	return r.proposeOrApply(ctx, api, &ff, desired, current, ds)
 }
 
-// buildClient resolves the token Secret and constructs a Checkgate client. It
-// also returns an opaque identifier of the server URL and token (a hash; never
-// the token itself), which keys the requester-identity cache.
-func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, string, error) {
+// bestEffortDesired computes the desired state and the flag's current state
+// for recognising the request of an unconfirmed proposal during deletion; nil
+// when either cannot be determined (then no such request is claimed).
+func (r *FeatureFlagReconciler) bestEffortDesired(ctx context.Context, api FlagAPI, ff *flagsv1alpha1.FeatureFlag) (*desiredState, *checkgate.Flag) {
+	if ff.Status.Proposal == nil {
+		return nil, nil
+	}
+	desired, err := specToFlag(&ff.Spec)
+	if err != nil {
+		return nil, nil
+	}
+	current, err := api.GetFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key)
+	if checkgate.NotFound(err) {
+		current, err = nil, nil
+	}
+	if err != nil {
+		return nil, nil
+	}
+	ds, err := newDesiredState(desired, current)
+	if err != nil {
+		return nil, nil
+	}
+	return &ds, current
+}
+
+// buildClient resolves the token Secret and constructs a Checkgate client.
+func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, error) {
 	ref := ff.Spec.Server.TokenSecretRef
 	ns := ref.Namespace
 	if ns == "" {
@@ -168,11 +212,11 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 
 	var secret corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &secret); err != nil {
-		return nil, "", fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
+		return nil, fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
 	}
 	raw, ok := secret.Data[secretKey]
 	if !ok || len(raw) == 0 {
-		return nil, "", fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
+		return nil, fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
 	}
 
 	factory := r.NewClient
@@ -181,18 +225,15 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 			return checkgate.NewClient(baseURL, token, checkgate.WithUserAgent("checkgate-operator"))
 		}
 	}
-	api, err := factory(ff.Spec.Server.URL, string(raw))
-	if err != nil {
-		return nil, "", err
-	}
-	sum := sha256.Sum256([]byte(ff.Spec.Server.URL + "\x00" + string(raw)))
-	return api, hex.EncodeToString(sum[:]), nil
+	return factory(ff.Spec.Server.URL, string(raw))
 }
 
 func (r *FeatureFlagReconciler) markSynced(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (ctrl.Result, error) {
 	ff.Status.Synced = true
 	ff.Status.ObservedGeneration = ff.Generation
 	ff.Status.PendingChangeRequestID = 0
+	ff.Status.PendingChangeRequestOwned = false
+	ff.Status.Proposal = nil
 	ff.Status.RejectedChangeRequestID = 0
 	ff.Status.RejectedGeneration = 0
 	meta.SetStatusCondition(&ff.Status.Conditions, metav1.Condition{
@@ -269,9 +310,16 @@ func specToFlag(spec *flagsv1alpha1.FeatureFlagSpec) (*checkgate.Flag, error) {
 	return flag, nil
 }
 
-// SetupWithManager wires the reconciler into the manager.
+// SetupWithManager wires the reconciler into the manager: an index of
+// FeatureFlags by the Checkgate flag they manage, and a watch that re-queues
+// the other FeatureFlags of a flag whenever one of them changes or goes away
+// (conflicts.go).
 func (r *FeatureFlagReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &flagsv1alpha1.FeatureFlag{}, targetIndex, indexTarget); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&flagsv1alpha1.FeatureFlag{}).
+		Watches(&flagsv1alpha1.FeatureFlag{}, handler.EnqueueRequestsFromMapFunc(r.peersOf)).
 		Complete(r)
 }

@@ -46,7 +46,11 @@ An invalid value stops the server at start, with a message naming the setting.
   lost database within 3 seconds.
 - **Docker:** give the all-in-one container 30 seconds to stop (`docker run --stop-timeout 30`,
   Compose `stop_grace_period: 30s`).
-- **Kubernetes operator:** re-apply the CRD before upgrading the operator.
+- **Kubernetes operator:** re-apply the CRD before upgrading the operator
+  (`kubectl apply -f config/crd/bases/`); the 0.2.0 CRD drops the status fields 0.2.1 records.
+  Duplicate pending change requests left by operator 0.2.0 are not withdrawn automatically:
+  reject or withdraw them in Checkgate. Two `FeatureFlag` objects for the same environment and
+  key now resolve to one manager (the older); the other reports a `Conflict` condition.
 
 ## Upgrade
 

@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -26,12 +27,14 @@ import (
 //
 //	CHECKGATE_E2E_URL            server base URL
 //	CHECKGATE_E2E_ENV            environment ID (require_approval on)
-//	CHECKGATE_E2E_OPERATOR_TOKEN read_write token of the operator's user
-//	CHECKGATE_E2E_REVIEWER_TOKEN read_write token of a different editor/admin
+//	CHECKGATE_E2E_OPERATOR_TOKEN   read_write token of the operator's user
+//	CHECKGATE_E2E_OPERATOR_TOKEN_2 a second read_write token of the same user
+//	CHECKGATE_E2E_REVIEWER_TOKEN   read_write token of a different editor/admin
 func TestRealServerApproval(t *testing.T) {
 	url, env := os.Getenv("CHECKGATE_E2E_URL"), os.Getenv("CHECKGATE_E2E_ENV")
 	opTok, revTok := os.Getenv("CHECKGATE_E2E_OPERATOR_TOKEN"), os.Getenv("CHECKGATE_E2E_REVIEWER_TOKEN")
-	if url == "" || env == "" || opTok == "" || revTok == "" {
+	opTok2 := os.Getenv("CHECKGATE_E2E_OPERATOR_TOKEN_2")
+	if url == "" || env == "" || opTok == "" || revTok == "" || opTok2 == "" {
 		t.Skip("CHECKGATE_E2E_* not set; run test/e2e/run-real-server.sh")
 	}
 	ctx := context.Background()
@@ -82,7 +85,7 @@ func TestRealServerApproval(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
-		for _, k := range []string{key, key + "-new"} {
+		for _, k := range []string{key, key + "-new", key + "-dup"} {
 			for _, cr := range pendingFor(k) {
 				_ = reviewer.CancelChangeRequest(ctx, env, cr.ID)
 			}
@@ -107,21 +110,72 @@ func TestRealServerApproval(t *testing.T) {
 	ff.Spec.Rules = &apiextensionsv1.JSON{Raw: []byte(`[{"attribute":"plan","operator":"equals","values":["pro"]}]`)}
 	r := newReconciler(s, ff, secret)
 
+	// The operator's user, signed in with a second token (as a person or
+	// another tool sharing the account would be).
+	sameAccount, err := checkgate.NewClient(url, opTok2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedBy := func(key, requester string) []checkgate.ChangeRequest {
+		var out []checkgate.ChangeRequest
+		for _, cr := range pendingFor(key) {
+			if cr.RequestedBy == requester {
+				out = append(out, cr)
+			}
+		}
+		return out
+	}
+
 	// 1. Ten reconciles of one approval-gated update: one request.
 	reconcileN(t, r, 10)
 	first := onlyPending(key)
 	got := getFF(t, r)
-	if got.Status.PendingChangeRequestID != first.ID || got.Status.RequestedBy != first.RequestedBy {
+	if got.Status.PendingChangeRequestID != first.ID || !got.Status.PendingChangeRequestOwned || got.Status.RequestedBy != first.RequestedBy {
 		t.Fatalf("status %+v, request %+v", got.Status, first)
 	}
 	t.Logf("1 pending request %d by %s after 10 reconciles", first.ID, first.RequestedBy)
 
-	// 2. Spec change: the stale request is withdrawn, a new one proposed.
+	// 1b. A manual change proposed with the operator's own account (second
+	// token) is not the operator's: never withdrawn, here or below.
+	desc := "changed by hand with the operator's account"
+	_, manual, err := sameAccount.ReplaceFlagOrPropose(ctx, env, key, &checkgate.Flag{
+		Key: key, IsEnabled: false, Description: &desc,
+	})
+	if err != nil || manual == nil || manual.RequestedBy != first.RequestedBy {
+		t.Fatalf("manual proposal with the second token: %+v, %v", manual, err)
+	}
+	reconcileN(t, r, 3)
+	if len(pendingFor(key)) != 2 {
+		t.Fatalf("after a same-account manual request: pending %+v", pendingFor(key))
+	}
+	manualPending := func() bool {
+		for _, cr := range pendingFor(key) {
+			if cr.ID == manual.ID {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 2. Spec change: the stale request is withdrawn, a new one proposed;
+	// the manual request stays.
 	setSpec(t, r, func(s *flagsv1alpha1.FeatureFlagSpec) { s.RolloutPercentage = ptrInt(50) })
 	reconcileN(t, r, 3)
-	second := onlyPending(key)
-	if second.ID == first.ID || getFF(t, r).Status.PendingChangeRequestID != second.ID {
-		t.Fatalf("spec change: pending %+v, status %+v", second, getFF(t, r).Status)
+	if !manualPending() {
+		t.Fatal("spec change: the operator withdrew the manual same-account request")
+	}
+	var second checkgate.ChangeRequest
+	for _, cr := range ownedBy(key, first.RequestedBy) {
+		if cr.ID != manual.ID {
+			second = cr
+		}
+	}
+	if second.ID == 0 || second.ID == first.ID || getFF(t, r).Status.PendingChangeRequestID != second.ID || len(pendingFor(key)) != 2 {
+		t.Fatalf("spec change: pending %+v, status %+v", pendingFor(key), getFF(t, r).Status)
+	}
+	// The manual request leaves the scene through its author.
+	if err := sameAccount.CancelChangeRequest(ctx, env, manual.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	// 3. Approved: status cleared, flag matches, nothing proposed again.
@@ -147,8 +201,8 @@ func TestRealServerApproval(t *testing.T) {
 		t.Fatalf("after rejection: status %+v, pending %+v", got.Status, pendingFor(key))
 	}
 
-	// 5. Restart with the status lost: the request is rediscovered (one
-	// extra proposal, withdrawn at once, while the identity is unknown).
+	// 5. Restart with the status lost: the pending request is found and
+	// waited on; nothing is proposed again.
 	setSpec(t, r, func(s *flagsv1alpha1.FeatureFlagSpec) { s.RolloutPercentage = ptrInt(90) })
 	reconcileOnce(t, r)
 	fourth := onlyPending(key)
@@ -162,6 +216,33 @@ func TestRealServerApproval(t *testing.T) {
 	reconcileN(t, fresh, 5)
 	if p := onlyPending(key); p.ID != fourth.ID || getFF(t, fresh).Status.PendingChangeRequestID != fourth.ID {
 		t.Fatalf("after restart: pending %+v, status %+v", p, getFF(t, fresh).Status)
+	}
+
+	// 5b. A second FeatureFlag for the same flag (created later) reports a
+	// Conflict and changes nothing: no withdraw/re-propose churn.
+	dup := newFF(url, true)
+	dup.Name = "my-flag-dup"
+	dup.Spec = getFF(t, fresh).Spec
+	dup.Spec.RolloutPercentage = ptrInt(5)
+	dup.CreationTimestamp = metav1.NewTime(getFF(t, fresh).CreationTimestamp.Add(time.Minute))
+	if err := r.Create(ctx, dup); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := fresh.Reconcile(ctx, ctrlRequest("my-flag-dup")); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, fresh)
+	}
+	if p := onlyPending(key); p.ID != fourth.ID {
+		t.Fatalf("conflicting FeatureFlags: pending %+v", p)
+	}
+	var gotDup flagsv1alpha1.FeatureFlag
+	if err := r.Get(ctx, ffKey("my-flag-dup"), &gotDup); err != nil {
+		t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(gotDup.Status.Conditions, "Conflict"); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("my-flag-dup: %+v", gotDup.Status.Conditions)
 	}
 
 	// 6. Creating a flag: ten reconciles, one pending creation; approved, synced.
