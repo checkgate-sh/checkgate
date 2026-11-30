@@ -25,6 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Flutter: `connect()` no longer hangs after a failed engine load** (#87).
+
+  If the native engine could not be loaded (for example, it was not linked),
+  `connect()` threw synchronously and left the client marked as connecting, so
+  every later `connect()` returned a future that never completed. It now
+  completes with the load error, leaves the client as it was, and a later
+  `connect()` retries the load.
+- **Flutter: `close()` sends the final impressions and events before it
+  closes the HTTP client** (#87). It used to start those requests and close
+  the client at once, which could abort them. `close()` now returns a
+  `Future<void>` that completes once the reports are answered or the new
+  `closeTimeout` (default 5 s) has passed. It never fails and is safe to call
+  more than once. Code that calls `close()` without awaiting it still
+  compiles.
+
 - **Kubernetes operator: no duplicate change requests in environments that
 
   require approval** (#78). Every retry and resync used to propose the same
@@ -39,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`config/crd/bases`) when upgrading. The Go client adds
   `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
   `ReplaceFlagOrPropose`.
+
 
 - **Python SDK: the stream's event backlog is bounded** (#74). Events read
 
