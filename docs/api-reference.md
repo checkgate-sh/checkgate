@@ -709,6 +709,9 @@ appear when hashing was involved. `prerequisites` lists the flag's own prerequis
 
 **Response** `422 Unprocessable Entity` — invalid body; `{ "error": "…" }` says why.
 **Response** `404 Not Found` — no such flag in this environment.
+**Response** `503 Service Unavailable` with `Retry-After: 1` — this instance is already running
+`PLAYGROUND_MAX_CONCURRENT` playground evaluations (since 0.2.1); retry shortly. Requests are
+refused at once rather than queued.
 
 ---
 

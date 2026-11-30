@@ -73,7 +73,8 @@ to forward metrics to any OTel backend.
 | `checkgate_sse_bootstrap_duration_seconds` | histogram | Bootstrap read time, including waiting for a slot. |
 | `checkgate_snapshot_query_duration_seconds` | histogram | `/flags/snapshot` read time, including waiting for a slot. |
 | `checkgate_snapshot_requests_total` | counter | `/flags/snapshot` requests (SDK poll fallback), by `outcome` (`ok`, `busy`, `error`) and `format` (`v2`, `legacy`). |
-| `checkgate_playground_evaluations_total` | counter | [Evaluation playground](../guide/playground) requests, by `outcome` (`ok`, `not_found`, `invalid`, `error`). |
+| `checkgate_playground_evaluations_total` | counter | [Evaluation playground](../guide/playground) requests, by `outcome` (`ok`, `not_found`, `invalid`, `error`, `rejected` — refused at `PLAYGROUND_MAX_CONCURRENT`, `503`). |
+| `checkgate_playground_in_flight` | gauge | Playground evaluations running now; at `PLAYGROUND_MAX_CONCURRENT`, further requests are rejected. |
 | `checkgate_db_pool_connections` / `_idle_connections` / `_max_connections` | gauge | PostgreSQL pool. |
 | `checkgate_database_up` | gauge | `1` if the last database check (readiness or reconciliation) succeeded. |
 | `checkgate_ready` | gauge | `1` while ready (not draining). |

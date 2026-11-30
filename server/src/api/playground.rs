@@ -8,6 +8,16 @@
 //! `checkgate_core::evaluator::explain` — the code every SDK runs. So the
 //! answer is the one an SDK holding this revision gives for the same user.
 //!
+//! Only what the evaluation can read is loaded: the flag, its prerequisites
+//! (transitively, deeper than the core's depth guard) and the segments their
+//! rules reference, in one read-only snapshot. The answer is the same as
+//! with the whole environment loaded, at a cost that does not grow with the
+//! environment. At most `PLAYGROUND_MAX_CONCURRENT` evaluations run at once
+//! per instance, with their own limit, separate from the SDK bootstrap and
+//! snapshot limiter: beyond it the request is refused at once (`503` with
+//! `Retry-After`), never queued, so playground load cannot take database
+//! connections or CPU from SDK traffic.
+//!
 //! Nothing is written: no audit entry, no impression, no stored context. The
 //! request body (user key and attributes) is neither logged nor kept. Access
 //! is the environment's read access (project members and workspace admins;
@@ -29,8 +39,11 @@ use checkgate_core::evaluator::{
 use checkgate_core::store::FlagStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::Row as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use tracing::{error, instrument};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tracing::{error, instrument, warn};
 
 use super::flags::check_env_access;
 
@@ -42,6 +55,160 @@ pub(crate) const MAX_ATTRIBUTES: usize = 100;
 pub(crate) const MAX_ATTRIBUTE_NAME_BYTES: usize = 128;
 /// Longest attribute value (after conversion to a string), in bytes.
 pub(crate) const MAX_ATTRIBUTE_VALUE_BYTES: usize = 1024;
+
+/// Prerequisite levels loaded below the evaluated flag. Above the core's
+/// `MAX_PREREQUISITE_DEPTH` (10): flags past that depth are never evaluated,
+/// so loading them or not cannot change a result.
+const PREREQUISITE_LOAD_LEVELS: usize = 12;
+
+/// Concurrency limit for playground evaluations (`PLAYGROUND_MAX_CONCURRENT`).
+pub struct PlaygroundLimits {
+    permits: Arc<Semaphore>,
+    max: usize,
+}
+
+static LIMITS: std::sync::OnceLock<PlaygroundLimits> = std::sync::OnceLock::new();
+
+impl PlaygroundLimits {
+    /// Default: a quarter of `DB_MAX_CONNECTIONS`, between 1 and 4, so the
+    /// playground never holds more than that share of the pool.
+    fn default_for(db_max_connections: u32) -> usize {
+        usize::try_from(db_max_connections / 4)
+            .unwrap_or(1)
+            .clamp(1, 4)
+    }
+
+    /// Reads and validates the limit; call once at startup.
+    pub fn init_from_env(db_max_connections: u32) -> Result<usize, String> {
+        let max = Self::parse(
+            std::env::var("PLAYGROUND_MAX_CONCURRENT").ok().as_deref(),
+            db_max_connections,
+        )?;
+        let limits = LIMITS.get_or_init(|| PlaygroundLimits {
+            permits: Arc::new(Semaphore::new(max)),
+            max,
+        });
+        Ok(limits.max)
+    }
+
+    fn parse(value: Option<&str>, db_max_connections: u32) -> Result<usize, String> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(Self::default_for(db_max_connections)),
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if (1..=1024).contains(&n) => Ok(n),
+                _ => Err(format!(
+                    "PLAYGROUND_MAX_CONCURRENT must be an integer from 1 to 1024, got {v:?}"
+                )),
+            },
+        }
+    }
+
+    fn get() -> &'static PlaygroundLimits {
+        LIMITS.get_or_init(|| {
+            let max = Self::default_for(10);
+            PlaygroundLimits {
+                permits: Arc::new(Semaphore::new(max)),
+                max,
+            }
+        })
+    }
+}
+
+/// `503` + `Retry-After` for a saturated playground.
+fn busy() -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "The evaluation playground is busy on this instance; retry shortly.",
+            "retry_after_seconds": 1,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
+/// What one evaluation can read: flags (with revisions) and segments.
+struct Closure {
+    flags: Vec<(Flag, i64)>,
+    segment_map: HashMap<String, Vec<TargetingRule>>,
+}
+
+/// Loads `key`, its prerequisites to [`PREREQUISITE_LOAD_LEVELS`] and the
+/// segments their rules reference, from one REPEATABLE READ snapshot (so a
+/// flag's revision always matches the segments it is expanded with). A flag
+/// in the closure that does not decode fails the read, as on the snapshot
+/// path; flags outside it are not read at all.
+async fn load_closure(db: &sqlx::PgPool, env_id: &str, key: &str) -> Result<Closure, String> {
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut seen: HashSet<String> = HashSet::from([key.to_string()]);
+    let mut frontier = vec![key.to_string()];
+    let mut flags = Vec::new();
+    for _ in 0..=PREREQUISITE_LOAD_LEVELS {
+        if frontier.is_empty() {
+            break;
+        }
+        let rows = sqlx::query(
+            "SELECT key, data, revision FROM flags \
+             WHERE environment_id = $1::uuid AND key = ANY($2) ORDER BY key",
+        )
+        .bind(env_id)
+        .bind(&frontier)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut next = Vec::new();
+        for row in rows {
+            let row_key: String = row.try_get("key").map_err(|e| e.to_string())?;
+            let sqlx::types::Json(flag) = row
+                .try_get::<sqlx::types::Json<Flag>, _>("data")
+                .map_err(|e| format!("flag {row_key:?} does not decode: {e}"))?;
+            let revision: i64 = row.try_get("revision").map_err(|e| e.to_string())?;
+            for prerequisite in &flag.prerequisites {
+                if seen.insert(prerequisite.flag_key.clone()) {
+                    next.push(prerequisite.flag_key.clone());
+                }
+            }
+            flags.push((flag, revision));
+        }
+        frontier = next;
+    }
+    let segment_keys: Vec<String> = flags
+        .iter()
+        .flat_map(|(flag, _)| flag.rules.iter().filter_map(|r| r.segment_key.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut segment_map = HashMap::new();
+    if !segment_keys.is_empty() {
+        let rows = sqlx::query(
+            "SELECT key, rules FROM segments WHERE environment_id = $1::uuid AND key = ANY($2)",
+        )
+        .bind(env_id)
+        .bind(&segment_keys)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        for row in rows {
+            let key: String = row.try_get("key").map_err(|e| e.to_string())?;
+            // Undecodable segment rules are skipped, as on the snapshot path.
+            if let Ok(sqlx::types::Json(rules)) =
+                row.try_get::<sqlx::types::Json<Vec<TargetingRule>>, _>("rules")
+            {
+                segment_map.insert(key, rules);
+            }
+        }
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(Closure { flags, segment_map })
+}
 
 pub fn read_router() -> Router<AppState> {
     Router::new().route(
@@ -207,6 +374,8 @@ async fn evaluate_flag(
         StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE => {
             Some(PlaygroundOutcome::invalid)
         }
+        // Only the concurrency limit answers 503 here.
+        StatusCode::SERVICE_UNAVAILABLE => Some(PlaygroundOutcome::rejected),
         s if s.is_server_error() => Some(PlaygroundOutcome::error),
         // Refused before evaluating (401/403): not playground usage.
         _ => None,
@@ -215,6 +384,22 @@ async fn evaluate_flag(
         metrics.playground(outcome);
     }
     result
+}
+
+/// Counts an evaluation in `checkgate_playground_in_flight` while it runs.
+struct InFlight(Arc<crate::metrics::Metrics>);
+
+impl InFlight {
+    fn new(metrics: &Arc<crate::metrics::Metrics>) -> Self {
+        metrics.playground_in_flight.inc();
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.playground_in_flight.dec();
+    }
 }
 
 async fn evaluate(
@@ -249,20 +434,30 @@ async fn evaluate(
         Err(message) => return Ok(invalid(message)),
     };
 
-    let raw = crate::stream::read_raw_snapshot(&state, &path.env_id, true)
+    // Everything after this point reads the database: bounded, unqueued.
+    let limits = PlaygroundLimits::get();
+    let Ok(_permit) = Arc::clone(&limits.permits).try_acquire_owned() else {
+        warn!(
+            limit = limits.max,
+            "playground: at PLAYGROUND_MAX_CONCURRENT — refusing"
+        );
+        return Ok(busy());
+    };
+    let _in_flight = InFlight::new(&state.metrics);
+
+    let closure = load_closure(&state.db, &path.env_id, &path.key)
         .await
         .map_err(|e| {
-            error!(error = %e, "playground: failed to read the environment's flags");
+            error!(error = %e, "playground: failed to read the flag and its prerequisites");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
     let store = FlagStore::new();
     let mut target = None;
-    let mut revisions = HashMap::with_capacity(raw.flags.len());
-    for (index, flag) in raw.flags.into_iter().enumerate() {
-        let revision = raw.revisions.get(index).copied().unwrap_or_default();
+    let mut revisions = HashMap::with_capacity(closure.flags.len());
+    for (flag, revision) in closure.flags {
         revisions.insert(flag.key.clone(), revision);
-        let (expanded, origins) = expand_flag_with_origins(flag, &raw.segment_map);
+        let (expanded, origins) = expand_flag_with_origins(flag, &closure.segment_map);
         if expanded.key == path.key {
             target = Some((expanded.clone(), origins, revision));
         }
@@ -371,5 +566,16 @@ mod tests {
             .map(|i| (format!("a{i}"), json!("v")))
             .collect();
         assert!(validate_attributes(many).is_err());
+    }
+
+    #[test]
+    fn concurrency_limit_defaults_and_validation() {
+        assert_eq!(PlaygroundLimits::parse(None, 10), Ok(2));
+        assert_eq!(PlaygroundLimits::parse(None, 2), Ok(1));
+        assert_eq!(PlaygroundLimits::parse(None, 100), Ok(4));
+        assert_eq!(PlaygroundLimits::parse(Some("16"), 10), Ok(16));
+        for bad in ["0", "1025", "x", "-1"] {
+            assert!(PlaygroundLimits::parse(Some(bad), 10).is_err(), "{bad}");
+        }
     }
 }
