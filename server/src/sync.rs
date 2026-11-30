@@ -66,7 +66,19 @@ pub enum EventKind {
     Delete,
     /// Re-bootstrap the clients of `env_id`, or every client when `None`.
     Resync,
+    /// A user lost access to a project: close that user's session-authenticated
+    /// streams covering it ([`SyncEvent::revocation`]). SDK-key streams and
+    /// other users' streams are untouched. Instances older than 0.2.1 parse it
+    /// as [`EventKind::Other`] and ignore it.
+    RevokeMember,
     Other,
+}
+
+/// Who lost access to what, carried by an [`EventKind::RevokeMember`] event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revocation {
+    pub project_id: String,
+    pub user_id: i64,
 }
 
 /// A flag's revision as an SDK orders it: a delete at revision `r` supersedes
@@ -85,6 +97,8 @@ pub struct SyncEvent {
     pub env_id: Option<String>,
     pub key: Option<String>,
     pub revision: Option<i64>,
+    /// Set for [`EventKind::RevokeMember`] only.
+    pub revocation: Option<Revocation>,
     /// The JSON forwarded verbatim to SDKs as an `update` event.
     pub payload: String,
 }
@@ -103,7 +117,30 @@ impl SyncEvent {
             Some("UPSERT") => EventKind::Upsert,
             Some("DELETE") => EventKind::Delete,
             Some("RESYNC") => EventKind::Resync,
+            Some("REVOKE_MEMBER") => EventKind::RevokeMember,
             _ => EventKind::Other,
+        };
+        let revocation = match kind {
+            EventKind::RevokeMember => {
+                let user_id = value
+                    .as_ref()
+                    .and_then(|v| v.get("user_id"))
+                    .and_then(serde_json::Value::as_i64);
+                match (field("project_id"), user_id) {
+                    (Some(project_id), Some(user_id)) => Some(Revocation {
+                        project_id,
+                        user_id,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // A malformed revocation routes nowhere.
+        let kind = if kind == EventKind::RevokeMember && revocation.is_none() {
+            EventKind::Other
+        } else {
+            kind
         };
         let key = match kind {
             EventKind::Upsert => value
@@ -122,7 +159,29 @@ impl SyncEvent {
                 .as_ref()
                 .and_then(|v| v.get("revision"))
                 .and_then(serde_json::Value::as_i64),
+            revocation,
             payload,
+        }
+    }
+
+    /// Closes `user_id`'s session streams that cover `project_id`, on this
+    /// instance and (published through Redis) every other one.
+    pub fn revoke_member(project_id: String, user_id: i64) -> Self {
+        SyncEvent {
+            kind: EventKind::RevokeMember,
+            payload: serde_json::json!({
+                "type": "REVOKE_MEMBER",
+                "project_id": project_id,
+                "user_id": user_id,
+            })
+            .to_string(),
+            env_id: None,
+            key: None,
+            revision: None,
+            revocation: Some(Revocation {
+                project_id,
+                user_id,
+            }),
         }
     }
 
@@ -135,6 +194,7 @@ impl SyncEvent {
             env_id: Some(env_id),
             key: None,
             revision: None,
+            revocation: None,
         }
     }
 
@@ -144,6 +204,7 @@ impl SyncEvent {
             env_id: None,
             key: None,
             revision: None,
+            revocation: None,
             payload: RESYNC_MESSAGE.to_string(),
         }
     }
@@ -184,6 +245,24 @@ pub fn relay(state: &AppState, event: SyncEvent) {
     if state.flag_tx.receiver_count() > 0 {
         let _ = state.flag_tx.send(Arc::new(event));
     }
+}
+
+/// Publishes `event` to every other instance through Redis (bounded wait) and
+/// relays it to this instance's clients. Returns whether Redis accepted it;
+/// the local relay happens either way.
+pub async fn publish_and_relay(state: &AppState, event: SyncEvent) -> bool {
+    let mut conn = state.redis_conn.clone();
+    let published = tokio::time::timeout(
+        Duration::from_millis(1500),
+        redis::AsyncCommands::publish::<_, _, ()>(
+            &mut conn,
+            updates_channel(),
+            event.payload.as_str(),
+        ),
+    )
+    .await;
+    relay(state, event);
+    matches!(published, Ok(Ok(())))
 }
 
 // ── Configuration ────────────────────────────────────────────────────────────
@@ -687,6 +766,9 @@ pub async fn run_subscriber(
                                 state.metrics.resync(ResyncTrigger::remote);
                                 info!("Redis subscriber: resync broadcast received");
                             }
+                            if let Some(r) = &event.revocation {
+                                info!(user_id = r.user_id, project_id = %r.project_id, "Redis subscriber: member revocation received");
+                            }
                             relay(&state, event);
                         }
                         Err(e) => warn!(error = %e, "Redis subscriber: undecodable payload"),
@@ -886,6 +968,23 @@ mod tests {
         let e = SyncEvent::parse(RESYNC_MESSAGE.into());
         assert_eq!((e.kind, e.env_id), (EventKind::Resync, None));
         assert_eq!(SyncEvent::parse("not json".into()).kind, EventKind::Other);
+    }
+
+    #[test]
+    fn revocation_round_trips_and_rejects_malformed() {
+        let sent = SyncEvent::revoke_member("p1".into(), 7);
+        let got = SyncEvent::parse(sent.payload.clone());
+        assert_eq!(got.kind, EventKind::RevokeMember);
+        assert_eq!(got.revocation, sent.revocation);
+        assert_eq!(got.env_id, None);
+        for bad in [
+            r#"{"type":"REVOKE_MEMBER","project_id":"p1"}"#,
+            r#"{"type":"REVOKE_MEMBER","user_id":7}"#,
+            r#"{"type":"REVOKE_MEMBER","project_id":"p1","user_id":"7"}"#,
+        ] {
+            let e = SyncEvent::parse(bad.into());
+            assert_eq!((e.kind, e.revocation), (EventKind::Other, None), "{bad}");
+        }
     }
 
     #[test]
