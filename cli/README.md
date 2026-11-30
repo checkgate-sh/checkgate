@@ -9,18 +9,18 @@ definitions — straight from a running server or a local JSON export — and em
 typed module so a wrong key or a mis-typed value is a **compile error**, not a
 production surprise.
 
-**Current version: 0.2.0.** The commands, options, exit codes and `--json` report are the same
+**Current version: 0.2.1.** The commands, options, exit codes and `--json` report are the same
 as in 0.1.31; only the version changed. What changed across Checkgate:
 [CHANGELOG](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## Installation
 
 ```bash
-npm install -g @checkgate/cli@0.2.0
+npm install -g @checkgate/cli@0.2.1
 # or as a dev dependency of your project:
-npm install -D @checkgate/cli@0.2.0
+npm install -D @checkgate/cli@0.2.1
 # or run without installing:
-npx @checkgate/cli@0.2.0 typegen --help
+npx @checkgate/cli@0.2.1 typegen --help
 ```
 
 The package installs one command, `checkgate`, and has zero runtime dependencies.
@@ -128,7 +128,7 @@ jobs:
           CHECKGATE_ENV: ${{ vars.CHECKGATE_ENV }}
           CHECKGATE_TOKEN: ${{ secrets.CHECKGATE_TOKEN }}
         run: >
-          npx --yes @checkgate/cli@0.2.0 typegen --lang ts -o src/flags.ts
+          npx --yes @checkgate/cli@0.2.1 typegen --lang ts -o src/flags.ts
           --check --json > checkgate-typegen.json
       - name: Keep the report
         if: always()
@@ -145,7 +145,7 @@ jobs:
   ("Missing access token"). If you take fork PRs, commit a flags export and check against it
   with `--input flags.json` instead of `--url`.
 - The step's log names the stale files (stderr); the JSON report is the artifact.
-- Pin the CLI version (`@0.2.0` above) so generated output only changes when you bump it.
+- Pin the CLI version (`@0.2.1` above) so generated output only changes when you bump it.
 
 ## JSON result (`--json`)
 
@@ -156,7 +156,7 @@ cannot share stdout.
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "@checkgate/cli", "version": "0.2.0" },
+  "tool": { "name": "@checkgate/cli", "version": "0.2.1" },
   "command": "typegen",
   "mode": "check",
   "status": "out_of_date",
@@ -285,8 +285,9 @@ let fallback = defaults::CHECKOUT_COLOR;   // "blue"
 
 ## Runtime compatibility
 
-- Node.js 18 or later (`engines: >=18`; it uses the built-in `fetch`). CI tests it on Node.js 22.
-  Node.js 18 and 20 are past end of life, so prefer 22 or later.
+- Node.js 18 or later (`engines: >=18`; it uses the built-in `fetch`). CI tests it on Node.js 18
+  and 22. Node.js 18 and 20 are past end of life: 18 is tested for compatibility, not supported,
+  so prefer 22 or later.
 - Runs anywhere Node.js does; it needs network access only when it reads from a server.
 - Generated files import no SDK. The TypeScript wrapper takes any client with `getValue()` and
   `isEnabled()`, such as `@checkgate/node` or `@checkgate/web`; the Dart wrapper takes the client

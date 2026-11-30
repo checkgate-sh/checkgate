@@ -14,7 +14,9 @@ type SecretKeyRef struct {
 	// +optional
 	// +kubebuilder:default=token
 	Key string `json:"key,omitempty"`
-	// Namespace of the Secret. Defaults to the FeatureFlag's namespace.
+	// Namespace of the Secret. Defaults to the FeatureFlag's namespace. Another
+	// namespace is refused (Ready=False, reason SecretNotAllowed) unless the
+	// operator runs with --allow-cross-namespace-secrets.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 }
@@ -78,11 +80,66 @@ type FeatureFlagStatus struct {
 	// ObservedGeneration is the spec generation last reconciled.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// PendingChangeRequestID is the Checkgate change request that would bring
+	// the flag to the current spec and that the operator is waiting on, in an
+	// environment that requires approval. Cleared once the request is
+	// approved, rejected or withdrawn.
+	// +optional
+	PendingChangeRequestID int64 `json:"pendingChangeRequestId,omitempty"`
+	// PendingChangeRequestOwned is true when the operator itself proposed
+	// PendingChangeRequestID. Only such a request is ever withdrawn by the
+	// operator. False means someone else's pending request already proposes
+	// exactly the spec, so the operator waits on it instead of proposing a
+	// duplicate, and never withdraws it.
+	// +optional
+	PendingChangeRequestOwned bool `json:"pendingChangeRequestOwned,omitempty"`
+	// Proposal is set while a proposal the operator sent has no recorded
+	// outcome (written before sending; cleared once the server's reply is
+	// recorded). If the reply is lost, it identifies the request the proposal
+	// produced, so the operator neither proposes again nor loses track of it.
+	// +optional
+	Proposal *ProposalRecord `json:"proposal,omitempty"`
+	// RequestedBy is the requester the Checkgate server recorded for the
+	// operator's last proposal (the token owner's email). Informational: it
+	// does not make other requests by the same account the operator's.
+	// +optional
+	RequestedBy string `json:"requestedBy,omitempty"`
+	// RejectedChangeRequestID is the operator's last change request for this
+	// spec that a reviewer rejected. The operator does not propose the same
+	// spec again: change the spec to propose anew.
+	// +optional
+	RejectedChangeRequestID int64 `json:"rejectedChangeRequestId,omitempty"`
+	// RejectedGeneration is the spec generation RejectedChangeRequestID was
+	// proposed for.
+	// +optional
+	RejectedGeneration int64 `json:"rejectedGeneration,omitempty"`
 	// Conditions follow the standard Kubernetes condition convention.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ProposalRecord describes a proposal the operator sent and has not yet seen
+// the outcome of.
+type ProposalRecord struct {
+	// Generation is the spec generation that was proposed.
+	Generation int64 `json:"generation"`
+	// EnvironmentID and Key name the flag the proposal was for.
+	EnvironmentID string `json:"environmentId"`
+	Key           string `json:"key"`
+	// AfterChangeRequestID is the highest pending change request ID in the
+	// environment just before the proposal was sent. Change request IDs only
+	// grow, so the proposal's request, if the server stored it, has a higher
+	// ID.
+	AfterChangeRequestID int64 `json:"afterChangeRequestId"`
+	// RequestedBy is the requester the operator expected the server to
+	// record ("" when not yet known).
+	// +optional
+	RequestedBy string `json:"requestedBy,omitempty"`
+	// StartedAt is when the proposal was sent.
+	// +optional
+	StartedAt metav1.Time `json:"startedAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -91,6 +148,7 @@ type FeatureFlagStatus struct {
 // +kubebuilder:printcolumn:name="Key",type=string,JSONPath=`.spec.key`
 // +kubebuilder:printcolumn:name="Enabled",type=boolean,JSONPath=`.spec.enabled`
 // +kubebuilder:printcolumn:name="Synced",type=boolean,JSONPath=`.status.synced`
+// +kubebuilder:printcolumn:name="Pending Request",type=integer,JSONPath=`.status.pendingChangeRequestId`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // FeatureFlag is a Checkgate feature flag managed declaratively.

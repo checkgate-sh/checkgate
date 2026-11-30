@@ -58,7 +58,7 @@ to forward metrics to any OTel backend.
 | `checkgate_flag_publish_duration_seconds` | histogram | Time to publish one event, retry included. |
 | `checkgate_redis_connected` | gauge | `1` while the subscription is up and answering pings. |
 | `checkgate_redis_reconnections_total{reason}` | counter | Subscription losses: `closed`, `ping_timeout`, `connect_failed`. |
-| `checkgate_resync_requests_total{trigger}` | counter | Times clients were told to re-bootstrap: `subscriber_reconnect`, `remote`, `reconciliation`, `environment_removed`, `segment_read_failed` (a committed change could not be expanded with its segments, so its environment re-bootstraps instead), `key_revoked` (an SDK key was revoked, so its environment's open streams close and reconnect). |
+| `checkgate_resync_requests_total{trigger}` | counter | Times clients were told to re-bootstrap: `subscriber_reconnect`, `remote`, `reconciliation`, `environment_removed`, `segment_read_failed` (a committed change could not be expanded with its segments, so its environment re-bootstraps instead), `key_revoked` (an SDK key was revoked, so its environment's open streams close and reconnect), `member_removed` (a project member was removed, so that user's streams covering the project close on every instance; nobody else's). |
 | `checkgate_resync_failures_total` | counter | Failed attempts to broadcast a `RESYNC` through Redis. |
 | `checkgate_resync_pending` | gauge | `1` while a `RESYNC` broadcast is waiting for Redis. |
 | `checkgate_sync_reconciliations_total{outcome}` | counter | Reconciliation passes, `success`/`failure`. |
@@ -66,16 +66,18 @@ to forward metrics to any OTel backend.
 | `checkgate_sync_divergences_total` | counter | Environments found with committed changes never relayed — **lost notifications**. |
 | `checkgate_sync_tracked_flags` | gauge | Entries in the reconciliation index. |
 | `checkgate_sse_connections_total` | counter | Streams opened. |
-| `checkgate_sse_rejections_total{reason}` | counter | Streams refused: `capacity`, `bootstrap_busy`, `bootstrap_error`, `draining`. |
-| `checkgate_sse_disconnects_total{reason}` | counter | Streams ended: `client`, `lagged`, `resync`, `shutdown`. |
+| `checkgate_sse_rejections_total{reason}` | counter | Streams refused: `capacity`, `bootstrap_busy`, `bootstrap_error`, `draining`, `forbidden` (a session or token whose user can read no environment). |
+| `checkgate_sse_disconnects_total{reason}` | counter | Streams ended: `client`, `lagged`, `resync`, `shutdown`, `access_revoked` (the stream's user was removed from a project it covered, lost the admin role, or its session or token expired). |
 | `checkgate_sse_lagged_messages_total` | counter | Events skipped by clients that fell behind (each such client is disconnected). |
 | `checkgate_sse_active_connections` | gauge | Open streams on this instance. |
 | `checkgate_sse_bootstrap_duration_seconds` | histogram | Bootstrap read time, including waiting for a slot. |
 | `checkgate_snapshot_query_duration_seconds` | histogram | `/flags/snapshot` read time, including waiting for a slot. |
 | `checkgate_snapshot_requests_total` | counter | `/flags/snapshot` requests (SDK poll fallback), by `outcome` (`ok`, `busy`, `error`) and `format` (`v2`, `legacy`). |
-| `checkgate_playground_evaluations_total` | counter | [Evaluation playground](../guide/playground) requests, by `outcome` (`ok`, `not_found`, `invalid`, `error`). |
+| `checkgate_playground_evaluations_total` | counter | [Evaluation playground](../guide/playground) requests, by `outcome` (`ok`, `not_found`, `invalid`, `error`, `rejected` — refused at `PLAYGROUND_MAX_CONCURRENT`, `503`). |
+| `checkgate_playground_in_flight` | gauge | Playground evaluations running now; at `PLAYGROUND_MAX_CONCURRENT`, further requests are rejected. |
 | `checkgate_db_pool_connections` / `_idle_connections` / `_max_connections` | gauge | PostgreSQL pool. |
 | `checkgate_database_up` | gauge | `1` if the last database check (readiness or reconciliation) succeeded. |
+| `checkgate_readiness_db_probes_total` | counter | Database queries run for `/health/ready`: at most one per second per instance, however many probes arrive (the result is cached for 1 s and shared). |
 | `checkgate_ready` | gauge | `1` while ready (not draining). |
 | `checkgate_analytics_rows_total{table,outcome}` | counter | Impression (`table="impressions"`) and event (`events`) rows sent for ingestion: `accepted` (stored), `invalid` (skipped inside an accepted batch: empty or over-long key), `quota` (in a batch refused by the per-key quota), `batch_too_large` (in a batch of more than 500). |
 | `checkgate_ingest_quota_rejections_total{limit}` | counter | Ingest requests refused with `429` by the per-key quota, by the budget that refused them: `requests` or `rows`. |
@@ -182,6 +184,16 @@ shows the current size and the rows kept for running experiments.
 reach this instance's clients; other instances recover by reconciliation), 
 `unavailable` (503) or `draining` (503). None of the health endpoints is rate
 limited.
+
+**Database probe caching (since 0.2.1).** The `SELECT 1` behind `/health/ready` is
+cached for 1 second, success and failure alike, and concurrent callers share one
+in-flight probe: however often load balancers, orchestrators or scripts call
+the endpoint, each instance runs at most one readiness query per second
+(`checkgate_readiness_db_probes_total` counts them). As a result, readiness
+reports a lost database within 3 seconds (1 s cache + 2 s probe timeout) and a
+recovered one within about a second. Draining is not cached: it fails
+readiness at once. `/health/live`, `/health` and the response format are
+unchanged.
 
 Why Redis does not fail readiness by default: PostgreSQL is authoritative, and
 every read path (bootstrap, snapshot, REST) works without Redis. Taking every

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -37,8 +38,8 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 // recorder counts the API calls the reconciler makes to a fake Checkgate server.
 type recorder struct {
-	mu                         sync.Mutex
-	gets, posts, patches, dels int
+	mu                                sync.Mutex
+	gets, lists, posts, patches, dels int
 }
 
 func newCheckgateServer(t *testing.T, rec *recorder, flagExists bool) *httptest.Server {
@@ -46,22 +47,25 @@ func newCheckgateServer(t *testing.T, rec *recorder, flagExists bool) *httptest.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
-		switch r.Method {
-		case http.MethodGet:
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/change-requests"):
+			rec.lists++
+			w.Write([]byte("[]"))
+		case r.Method == http.MethodGet:
 			rec.gets++
 			if !flagExists {
 				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 				return
 			}
 			json.NewEncoder(w).Encode(checkgate.Flag{Key: "my-flag", IsEnabled: true})
-		case http.MethodPost:
+		case r.Method == http.MethodPost:
 			rec.posts++
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(checkgate.Flag{Key: "my-flag", IsEnabled: true})
-		case http.MethodPatch:
+		case r.Method == http.MethodPatch:
 			rec.patches++
 			json.NewEncoder(w).Encode(checkgate.Flag{Key: "my-flag", IsEnabled: false})
-		case http.MethodDelete:
+		case r.Method == http.MethodDelete:
 			rec.dels++
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -103,6 +107,7 @@ func newReconciler(s *runtime.Scheme, objs ...client.Object) *FeatureFlagReconci
 		WithScheme(s).
 		WithObjects(objs...).
 		WithStatusSubresource(&flagsv1alpha1.FeatureFlag{}).
+		WithIndex(&flagsv1alpha1.FeatureFlag{}, targetIndex, indexTarget).
 		Build()
 	return &FeatureFlagReconciler{
 		Client: c,

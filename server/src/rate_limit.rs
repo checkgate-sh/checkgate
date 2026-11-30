@@ -238,7 +238,7 @@ impl RateLimiters {
 /// The key a client is limited under. An IPv6 client usually controls a whole
 /// /64, so keying single addresses would hand it 2^64 fresh budgets (and grow
 /// the map without bound); the /64 prefix is the unit it actually owns.
-fn rate_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn rate_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {

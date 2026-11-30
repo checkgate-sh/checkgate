@@ -1,6 +1,6 @@
 {
   "name": "@checkgate/openfeature-provider",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "OpenFeature provider for Checkgate \u2014 flags evaluated locally by the Checkgate Rust engine, no network call per evaluation.",
   "main": "src/index.js",
   "types": "src/index.d.ts",

@@ -59,6 +59,14 @@ class FakeServer:
         self.cut_next_replay = False
         self.counters: Counter[str] = Counter()
         self.stream_opened_at: list[float] = []
+        # Flood: after the replay of each of the next `flood_streams` streams,
+        # send up to `flood_events` updates of flag `flood_key` as fast as the
+        # socket takes them, each with a `flood_bytes`-character description
+        # (one shared string: the server's own memory stays flat).
+        self.flood_streams = 0
+        self.flood_events = 0
+        self.flood_bytes = 0
+        self.flood_key = "big"
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -227,6 +235,9 @@ class FakeServer:
             for key, rev in self.tombstones.items():
                 replay.append(frame("update", {"type": "DELETE", "env_id": ENV_ID, "key": key, "revision": rev}))
             replay.append(frame("ready", str(len(self.flags))))
+            flood = self.flood_streams > 0
+            if flood:
+                self.flood_streams -= 1
         try:
             if hold:
                 self.held_stream_opened.set()
@@ -240,6 +251,8 @@ class FakeServer:
                     return
                 for text in replay:
                     write(text)
+            if flood:
+                self._flood(h)
             stalled = False
             last = time.monotonic()
             while True:
@@ -271,6 +284,26 @@ class FakeServer:
                 h.connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+
+    def _flood(self, h: BaseHTTPRequestHandler) -> None:
+        big = "x" * self.flood_bytes
+        raw = big.encode()
+        for _ in range(self.flood_events):
+            with self.lock:
+                self.revision += 1
+                rev = self.revision
+                # Each version differs (the description starts with its revision).
+                self.flags[self.flood_key] = (flag(self.flood_key, description=f"{rev}-{big}"), rev)
+                self.counters["flood_events"] += 1
+            head = ('event: update\ndata: {"type": "UPSERT", "env_id": "%s", "revision": %d, "flag": '
+                    '{"key": "%s", "is_enabled": true, "rollout_percentage": null, "rules": [], '
+                    '"description": "%d-' % (ENV_ID, rev, self.flood_key, rev)).encode()
+            tail = b'"}}\n\n'
+            # One chunk, written in parts: the big string is never copied.
+            h.wfile.write(f"{len(head) + len(raw) + len(tail):x}\r\n".encode() + head)
+            h.wfile.write(raw)
+            h.wfile.write(tail + b"\r\n")
 
 
 def _peer_closed(conn: socket.socket) -> bool:

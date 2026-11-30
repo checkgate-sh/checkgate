@@ -73,7 +73,9 @@ microseconds and does no I/O, so call it directly from async handlers.
 | `connect_timeout_ms` | `30000` | A stream that sends no `connected` event in this time is abandoned and retried |
 | `stream_idle_timeout_ms` | 3 × heartbeat | A connected stream silent this long is replaced; `0` disables |
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
+| `max_stream_backlog_bytes` | 64 MiB | Most bytes of received stream events waiting to be applied (at least 1 MiB). A stream that stays over it for 250 ms is dropped and the client reconnects; reported in `get_health()` as a reconnect and a `network` `last_error`. Since 0.2.1 |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` / `set_item(key, value)` |
+| `persist_interval_ms` | `500` | With `storage`: the flag set is saved at most once per interval (the newest each time), and by `close()` if it changed since. Since 0.2.1 |
 
 ### Evaluating flags
 
@@ -145,9 +147,14 @@ def checkout(request: Request, user_id: str):
 
 ## Usage with Django and Flask
 
-Create the client once per process — Django in `AppConfig.ready()`, Flask in
-the app factory or lazily on first use — and register `client.close` with
-`atexit`. Complete examples are in the repository under `sdks/python/examples`.
+Create the client once per process, in the process that uses it: lazily on
+first use (both examples do), and register `client.close` with `atexit`. Not
+in Django's `AppConfig.ready()`, which runs in the master under gunicorn
+`--preload`. Complete examples are in the repository under
+`sdks/python/examples`, with a gunicorn config per framework
+(`gunicorn -c gunicorn_django.conf.py mysite.wsgi`,
+`gunicorn -c gunicorn_flask.conf.py 'flask_app:create_app()'`) that creates
+the client in each worker and closes it on a graceful shutdown.
 
 ## Workers, fork and preloading
 
@@ -158,8 +165,9 @@ thread held at the moment of the fork.
 
 - gunicorn without `--preload`, `uvicorn --workers`: create the client at app
   startup; every worker runs it.
-- gunicorn with `--preload`: create the client in the `post_fork` hook, or
-  lazily on first use.
+- gunicorn with `--preload`: create the client lazily on first use, or in a
+  hook that runs in the worker (`post_fork`, or `post_worker_init`, which
+  also works without `--preload`).
 - uWSGI: set `lazy-apps = true`, or create the client in a `@postfork`
   function.
 
@@ -174,8 +182,9 @@ also polls the snapshot until the stream returns.
 
 With `storage=FileStorage("/var/cache/myapp/checkgate")` the last flag set
 is persisted and loaded on the next start, so a restart while the server is
-unreachable serves the last known flags. Writes are atomic, so workers may
-share the directory.
+unreachable serves the last known flags. Writes are debounced
+(`persist_interval_ms`, default 500 ms), encoded outside the client's lock,
+flushed by `close()`, and atomic, so workers may share the directory.
 
 ## Limitations
 

@@ -26,6 +26,9 @@ spec:
     - jsonPath: .status.synced
       name: Synced
       type: boolean
+    - jsonPath: .status.pendingChangeRequestId
+      name: Pending Request
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -111,8 +114,10 @@ spec:
                         description: Name of the Secret.
                         type: string
                       namespace:
-                        description: Namespace of the Secret. Defaults to the FeatureFlag's
-                          namespace.
+                        description: |-
+                          Namespace of the Secret. Defaults to the FeatureFlag's namespace. Another
+                          namespace is refused (Ready=False, reason SecretNotAllowed) unless the
+                          operator runs with --allow-cross-namespace-secrets.
                         type: string
                     required:
                     - name
@@ -205,6 +210,81 @@ spec:
                 description: ObservedGeneration is the spec generation last reconciled.
                 format: int64
                 type: integer
+              pendingChangeRequestId:
+                description: |-
+                  PendingChangeRequestID is the Checkgate change request that would bring
+                  the flag to the current spec and that the operator is waiting on, in an
+                  environment that requires approval. Cleared once the request is
+                  approved, rejected or withdrawn.
+                format: int64
+                type: integer
+              pendingChangeRequestOwned:
+                description: |-
+                  PendingChangeRequestOwned is true when the operator itself proposed
+                  PendingChangeRequestID. Only such a request is ever withdrawn by the
+                  operator. False means someone else's pending request already proposes
+                  exactly the spec, so the operator waits on it instead of proposing a
+                  duplicate, and never withdraws it.
+                type: boolean
+              proposal:
+                description: |-
+                  Proposal is set while a proposal the operator sent has no recorded
+                  outcome (written before sending; cleared once the server's reply is
+                  recorded). If the reply is lost, it identifies the request the proposal
+                  produced, so the operator neither proposes again nor loses track of it.
+                properties:
+                  afterChangeRequestId:
+                    description: |-
+                      AfterChangeRequestID is the highest pending change request ID in the
+                      environment just before the proposal was sent. Change request IDs only
+                      grow, so the proposal's request, if the server stored it, has a higher
+                      ID.
+                    format: int64
+                    type: integer
+                  environmentId:
+                    description: EnvironmentID and Key name the flag the proposal
+                      was for.
+                    type: string
+                  generation:
+                    description: Generation is the spec generation that was proposed.
+                    format: int64
+                    type: integer
+                  key:
+                    type: string
+                  requestedBy:
+                    description: |-
+                      RequestedBy is the requester the operator expected the server to
+                      record ("" when not yet known).
+                    type: string
+                  startedAt:
+                    description: StartedAt is when the proposal was sent.
+                    format: date-time
+                    type: string
+                required:
+                - afterChangeRequestId
+                - environmentId
+                - generation
+                - key
+                type: object
+              rejectedChangeRequestId:
+                description: |-
+                  RejectedChangeRequestID is the operator's last change request for this
+                  spec that a reviewer rejected. The operator does not propose the same
+                  spec again: change the spec to propose anew.
+                format: int64
+                type: integer
+              rejectedGeneration:
+                description: |-
+                  RejectedGeneration is the spec generation RejectedChangeRequestID was
+                  proposed for.
+                format: int64
+                type: integer
+              requestedBy:
+                description: |-
+                  RequestedBy is the requester the Checkgate server recorded for the
+                  operator's last proposal (the token owner's email). Informational: it
+                  does not make other requests by the same account the operator's.
+                type: string
               synced:
                 description: Synced is true when the flag in Checkgate matches this
                   spec.

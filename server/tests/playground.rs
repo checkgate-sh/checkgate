@@ -437,3 +437,269 @@ async fn playground_follows_project_membership() {
         assert_eq!(existing, missing, "{who}: existence must not leak");
     }
 }
+
+// ── 0.2.1: narrow loading and the concurrency limit (#75) ──────────────────
+
+/// Builds the store an SDK holds (the full `?v=2` snapshot, segments
+/// expanded) so playground answers can be compared with the core's.
+async fn sdk_store(server: &Server, sdk_key: &str) -> checkgate_core::store::FlagStore {
+    let snap: Value = bearer_client(sdk_key)
+        .get(server.url("/flags/snapshot?v=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let store = checkgate_core::store::FlagStore::new();
+    for flag in snap["flags"].as_array().unwrap() {
+        store.upsert_flag(serde_json::from_value(flag.clone()).unwrap());
+    }
+    store
+}
+
+#[tokio::test]
+async fn narrow_loading_answers_what_the_whole_environment_answers() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_playground_narrow").await;
+    let server = Server::spawn(&db, &env.redis_url, &[]).await;
+    let (admin, sdk_key, env_id) = complete_setup(&server).await;
+    let flags_url = server.url(&format!("/api/environments/{env_id}/flags"));
+    let create = |body: Value| {
+        let (admin, url) = (admin.clone(), flags_url.clone());
+        async move { request(&admin, "POST", &url, Some(body), 200).await }
+    };
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/segments")),
+        Some(json!({ "name": "Beta", "key": "beta",
+            "rules": [{ "attribute": "tier", "operator": "equals", "values": ["beta"] }] })),
+        200,
+    )
+    .await;
+    // A chain deeper than the core's depth guard (c0 → c1 → … → c15), a
+    // cycle (a ↔ b), segment rules on prerequisites, a multivariate flag, and
+    // unrelated flags the narrow load must not need.
+    for i in 0..16 {
+        create(json!({ "key": format!("c{i}"), "is_enabled": i != 15 })).await;
+    }
+    for key in ["a", "b"] {
+        create(json!({ "key": key, "is_enabled": true })).await;
+    }
+    create(
+        json!({ "key": "seg-gate", "is_enabled": true, "rollout_percentage": 0,
+        "rules": [{ "segment_key": "beta" }] }),
+    )
+    .await;
+    create(json!({
+        "key": "mv", "is_enabled": true, "flag_type": "string", "default_value": "off",
+        "variants": [ { "value": "x", "weight": 30 }, { "value": "y", "weight": 70 } ],
+    }))
+    .await;
+    create(
+        json!({ "key": "top", "is_enabled": true, "rollout_percentage": 50,
+        "rules": [{ "segment_key": "beta" }] }),
+    )
+    .await;
+    for i in 0..200 {
+        create(json!({ "key": format!("noise-{i}"), "is_enabled": i % 2 == 0 })).await;
+    }
+    // Prerequisites the write API would refuse (a cycle, a deep chain) are
+    // stored directly, as data saved before those checks would be.
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let set_prereqs = |key: String, prereqs: Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE flags SET data = jsonb_set(data, '{prerequisites}', $1), revision = revision \
+                 WHERE key = $2",
+            )
+            .bind(prereqs)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    for i in 0..15 {
+        set_prereqs(
+            format!("c{i}"),
+            json!([{ "flag_key": format!("c{}", i + 1) }]),
+        )
+        .await;
+    }
+    set_prereqs("a".into(), json!([{ "flag_key": "b" }])).await;
+    set_prereqs("b".into(), json!([{ "flag_key": "a" }])).await;
+    set_prereqs(
+        "top".into(),
+        json!([{ "flag_key": "seg-gate" }, { "flag_key": "mv", "required_value": "y" }, { "flag_key": "a" }]),
+    )
+    .await;
+
+    let store = sdk_store(&server, &sdk_key).await;
+    let mut compared = 0;
+    for key in [
+        "c0", "c3", "c5", "c6", "c14", "a", "b", "top", "seg-gate", "mv", "noise-3",
+    ] {
+        for (user, attrs) in [
+            ("u1", json!({})),
+            ("u-beta", json!({ "tier": "beta" })),
+            ("u42", json!({ "tier": "x" })),
+        ] {
+            let r = evaluate(
+                &admin,
+                &server,
+                &env_id,
+                key,
+                json!({ "targeting_key": user, "attributes": attrs }),
+            )
+            .await;
+            assert_eq!(r.status(), 200, "{key}");
+            let got: Value = r.json().await.unwrap();
+            let flag = store.get_flag(key).unwrap();
+            let ctx = checkgate_core::evaluator::UserContext {
+                key: user.into(),
+                attributes: serde_json::from_value(attrs.clone()).unwrap(),
+            };
+            let want =
+                serde_json::to_value(checkgate_core::evaluator::explain(&flag, &ctx, &store))
+                    .unwrap();
+            assert_eq!(got["enabled"], want["enabled"], "{key}/{user}");
+            assert_eq!(got["value"], want["value"], "{key}/{user}");
+            assert_eq!(got["reason"], want["reason"], "{key}/{user}");
+            assert_eq!(
+                got["variant"]["index"].as_u64(),
+                want["variant_index"].as_u64(),
+                "{key}/{user}"
+            );
+            assert_eq!(
+                got["rollout"]["bucket"].as_u64(),
+                want["rollout_bucket"].as_u64(),
+                "{key}/{user}"
+            );
+            let mut prereqs = got["prerequisites"].clone();
+            for p in prereqs.as_array_mut().unwrap() {
+                p.as_object_mut().unwrap().remove("revision");
+            }
+            // The core omits an empty list when serializing.
+            let want_prereqs = if want["prerequisites"].is_null() {
+                json!([])
+            } else {
+                want["prerequisites"].clone()
+            };
+            assert_eq!(prereqs, want_prereqs, "{key}/{user}");
+            compared += 1;
+        }
+    }
+    eprintln!("#75 narrow vs full-environment explain: {compared} evaluations identical");
+}
+
+#[tokio::test]
+async fn a_saturated_playground_refuses_at_once_and_spares_sdk_reads() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_playground_limit").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[
+            ("PLAYGROUND_MAX_CONCURRENT", Some("1")),
+            ("METRICS_ADDR", Some("127.0.0.1:0")),
+            ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+        ],
+    )
+    .await;
+    let (admin, sdk_key, env_id) = complete_setup(&server).await;
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/flags")),
+        Some(json!({ "key": "held", "is_enabled": true })),
+        200,
+    )
+    .await;
+    // Hold the only permit: a lock on `segments` stalls the playground's
+    // read after it took the permit (flags are read first, so the snapshot
+    // path, which reads both in one statement, is stalled too — it is
+    // checked after the lock is released).
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE segments IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // The held request reads `segments` only if the flag has segment rules;
+    // give it one so it blocks there.
+    sqlx::query("UPDATE flags SET data = jsonb_set(data, '{rules}', '[{\"segment_key\":\"s\"}]') WHERE key = 'held'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let held = {
+        let (admin, url) = (
+            admin.clone(),
+            server.url(&format!("/api/environments/{env_id}/flags/held/evaluate")),
+        );
+        tokio::spawn(async move {
+            admin
+                .post(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&json!({ "targeting_key": "u" }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    let refused = evaluate(
+        &admin,
+        &server,
+        &env_id,
+        "held",
+        json!({ "targeting_key": "v" }),
+    )
+    .await;
+    let refused_in = started.elapsed();
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert!(
+        refused_in < std::time::Duration::from_secs(1),
+        "refused at once, not queued: {refused_in:?}"
+    );
+    lock.rollback().await.unwrap();
+    assert_eq!(held.await.unwrap(), 200, "the held evaluation completes");
+    let after = evaluate(
+        &admin,
+        &server,
+        &env_id,
+        "held",
+        json!({ "targeting_key": "w" }),
+    )
+    .await;
+    assert_eq!(after.status(), 200, "the permit is released");
+    let snap = bearer_client(&sdk_key)
+        .get(server.url("/flags/snapshot?v=2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap.status(), 200);
+    let metrics = reqwest::get(format!("http://{}/metrics", server.metrics_addr()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("checkgate_playground_evaluations_total{outcome=\"rejected\"} 1"),
+        "{}",
+        metrics
+            .lines()
+            .filter(|l| l.contains("playground"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(metrics.contains("checkgate_playground_in_flight 0"));
+    eprintln!("#75 saturated playground refused in {refused_in:?}");
+}

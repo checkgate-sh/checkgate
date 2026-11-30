@@ -26,6 +26,12 @@
 //   Dart    every pubspec.yaml without `publish_to: none`: version, a CHANGELOG
 //           heading for it, and a pub.dev publish step in release.yml.
 //
+//   Node    every publishable npm package that declares `engines.node` is
+//           tested on that minimum by a job of .github/workflows/ci.yml: a step
+//           with `working-directory: <package dir>` after a `node-version` (or
+//           its `matrix.<name>` list) that names the minimum's line (`>=18`
+//           needs `18`; `>=22.12.0` needs `22.12` or `22.12.0`, not `22`).
+//
 // Packages that are deliberately versioned on their own are EXCEPTIONS below,
 // with the reason; anything else that disagrees fails the check.
 
@@ -178,6 +184,68 @@ for (const file of walk(root, ['package.json'])) {
   }
 }
 
+// --- Node.js engines vs CI ---------------------------------------------------
+// A declared minimum that no CI job runs is a claim nobody checks (#80).
+const ciYml = existsSync(path.join(root, '.github/workflows/ci.yml')) ? read('.github/workflows/ci.yml') : ''
+const unquote = (v) => v.trim().replace(/^(['"])(.*)\1$/, '$2')
+const MATRIX_REF = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/
+// Per job, in step order: each `working-directory` is tested on the Node.js
+// versions of the `node-version` set up before it in the same job.
+const ciJobs = ciYml.split(/^ {2}(?=[a-z0-9-]+:\s*$)/m).slice(1).map((text) => {
+  // A `key: [a, b]` list of the job's matrix.
+  const matrix = (key) => (text.match(new RegExp(`^\\s*${key}:\\s*\\[([^\\]]*)\\]`, 'm'))?.[1] ?? '')
+    .split(',').map(unquote).filter(Boolean)
+  // A value, or each value it takes when it references the matrix.
+  const expand = (value) => {
+    const key = value.match(MATRIX_REF)?.[1]
+    return key ? matrix(key).map((v) => value.replace(MATRIX_REF, v)) : [value]
+  }
+  let current = []
+  const tested = [] // [dir, versions]
+  for (const [, field, value] of text.matchAll(/^\s*(node-version|working-directory):\s*(.+?)\s*$/gm)) {
+    if (field === 'node-version') current = expand(unquote(value))
+    else for (const dir of expand(unquote(value))) tested.push([dir.replace(/\/+$/, ''), current])
+  }
+  return { name: text.match(/^([a-z0-9-]+):/)[1], tested }
+})
+const ciNodeVersions = (dir) => [...new Set(ciJobs.flatMap((j) => j.tested.filter(([d]) => d === dir).flatMap(([, v]) => v)))]
+  .sort((a, b) => (/^\d/.test(a) && /^\d/.test(b) ? cmp(a, b) : a.localeCompare(b)))
+// The lowest version an engines range admits, as written ("18", "22.12.0"),
+// or null when it has no lower bound.
+function engineMinimum(range) {
+  const mins = range.split('||').map((alt) => {
+    const lower = alt.trim().split(/\s+/).map((c) => c.match(/^(?:>=|\^|~|=)?v?(\d+(?:\.\d+){0,2})$/)?.[1]).filter(Boolean)
+    return lower.length ? lower.sort(cmp).at(-1) : null
+  })
+  if (mins.some((m) => m === null)) return null
+  return mins.sort(cmp)[0]
+}
+// CI version `spec` tests `minimum` when it names the same release line: the
+// minimum's significant components (trailing zeros dropped) match.
+function testsMinimum(spec, minimum) {
+  if (!/^\d+(\.\d+){0,2}$/.test(spec)) return false
+  const want = minimum.split('.').map(Number)
+  while (want.length > 1 && want.at(-1) === 0) want.pop()
+  const have = spec.split('.').map(Number)
+  return want.every((n, i) => have[i] === n)
+}
+for (const p of packages.filter((x) => x.ecosystem === 'npm' && x.publish)) {
+  const range = JSON.parse(read(`${p.dir}/package.json`)).engines?.node
+  p.ciNode = ciNodeVersions(p.dir)
+  if (range === undefined) continue
+  p.enginesNode = range
+  const min = engineMinimum(range)
+  if (min === null) {
+    err(`${p.dir}/package.json`, `engines.node "${range}" has no lower bound`)
+    continue
+  }
+  p.enginesMinimum = min
+  if (!p.ciNode.some((v) => testsMinimum(v, min))) {
+    err(`${p.dir}/package.json`, `engines.node "${range}" declares Node.js ${min}, but no job in .github/workflows/ci.yml ` +
+      `tests ${p.dir} on it (working-directory ${p.dir}: ${p.ciNode.length ? p.ciNode.join(', ') : 'no job'}); add ${min} to a job's node-version`)
+  }
+}
+
 // --- Python ------------------------------------------------------------------
 for (const file of walk(root, ['pyproject.toml'])) {
   const dir = rel(path.dirname(file))
@@ -237,6 +305,11 @@ if (argv.includes('--json')) {
   const rows = packages.map((p) => [p.ecosystem, p.name ?? '?', p.dir, p.version ?? '-', p.exception ? `exception: ${p.exception}` : p.registry])
   const w = [0, 1, 2, 3].map((i) => Math.max(...rows.map((r) => r[i].length)))
   for (const r of rows) console.log(`  ${r.slice(0, 4).map((c, i) => c.padEnd(w[i])).join('  ')}  ${r[4]}`)
+  console.log('\nNode.js engines of publishable npm packages vs the Node.js versions CI tests them on:\n')
+  const npmRows = packages.filter((p) => p.ecosystem === 'npm' && p.publish)
+    .map((p) => [p.dir, p.enginesNode ? `engines ${p.enginesNode}` : 'no engines.node', `CI: ${p.ciNode.length ? p.ciNode.join(', ') : 'none'}`])
+  const nw = [0, 1].map((i) => Math.max(...npmRows.map((r) => r[i].length)))
+  for (const r of npmRows) console.log(`  ${r[0].padEnd(nw[0])}  ${r[1].padEnd(nw[1])}  ${r[2]}`)
   console.log('')
   if (errors.length) {
     console.log(`${errors.length} problem(s):`)

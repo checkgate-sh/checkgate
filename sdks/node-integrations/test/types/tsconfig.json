@@ -10,5 +10,5 @@
     "emitDecoratorMetadata": true,
     "types": ["node"]
   },
-  "files": ["usage.ts"]
+  "files": ["usage.ts", "fastify-esm.mts", "fastify-cjs.cts"]
 }

@@ -17,6 +17,10 @@ set -euo pipefail
 
 IMAGE="${1:-checkgate:latest}"
 RUN_ID="cgsmoke-$$"
+# The documented stop allowance (docs/self-hosting.md, #92): the server's 20 s
+# drain plus time for the bundled PostgreSQL. Docker's 10 s default can kill
+# PostgreSQL mid-shutdown on a slow disk.
+STOP_TIMEOUT=30
 NET="$RUN_ID-net"
 SECRET="smoke-session-secret-0123456789-0123456789-0123456789"
 CONTAINERS=()
@@ -119,7 +123,7 @@ CONTAINERS+=("$AIO")
 # A fresh tmpfs on /run (as some runtimes and BuildKit builders give) must
 # not break the bundled PostgreSQL, whose socket directory lives there.
 run_aio() {
-  docker run -d --name "$AIO" -p 127.0.0.1::3000 --tmpfs /run \
+  docker run -d --name "$AIO" -p 127.0.0.1::3000 --tmpfs /run --stop-timeout "$STOP_TIMEOUT" \
     -e SESSION_SECRET="$SECRET" -e COOKIE_SECURE=false -e POSTGRES_PASSWORD=smoke-db-password \
     -v "$PGVOL:/var/lib/postgresql/data" "$IMAGE" >/dev/null
 }
@@ -171,7 +175,9 @@ docker exec "$AIO" test ! -e /var/lib/checkgate/setup-token || fail "token file 
 expect 200 "$(api "$AIO" POST "/api/environments/$ENV_ID/flags" '{"key":"smoke-flag","is_enabled":true,"flag_type":"boolean","rules":[]}')" "create flag"
 
 log "all-in-one: container restart keeps data"
-docker restart "$AIO" >/dev/null
+RESTART_START=$SECONDS
+docker restart -t "$STOP_TIMEOUT" "$AIO" >/dev/null
+log "all-in-one: restart took $((SECONDS - RESTART_START)) s (stop allowance ${STOP_TIMEOUT} s)"
 wait_healthy "$AIO"
 rm -f "$WORK/cookies-$AIO"
 expect 200 "$(api "$AIO" POST /api/auth/login "$LOGIN")" "login after restart"
@@ -232,7 +238,7 @@ done
 EXT_DB_URL="postgres://cgext:ext-db-secret@$EXT_PG:5432/checkgate_ext?sslmode=disable"
 EXT_TOKEN="smoke-ext-setup-token-0123456789"
 run_ext() {
-  docker run -d --name "$EXT" --network "$NET" -p 127.0.0.1::3000 \
+  docker run -d --name "$EXT" --network "$NET" -p 127.0.0.1::3000 --stop-timeout "$STOP_TIMEOUT" \
     -e DATABASE_URL="$EXT_DB_URL" -e REDIS_URL="redis://$EXT_REDIS:6379" \
     -e SESSION_SECRET="$SECRET" -e COOKIE_SECURE=false -e SETUP_TOKEN="$EXT_TOKEN" \
     "$IMAGE" >/dev/null
@@ -254,7 +260,7 @@ USERS="$(docker exec "$EXT_PG" psql -U cgext -d checkgate_ext -tAc "SELECT email
 [ "$USERS" = "admin@smoke.test" ] || fail "admin not in the external database: $USERS"
 
 log "external: container restart keeps data"
-docker restart "$EXT" >/dev/null
+docker restart -t "$STOP_TIMEOUT" "$EXT" >/dev/null
 wait_healthy "$EXT"
 rm -f "$WORK/cookies-$EXT"
 expect 200 "$(api "$EXT" POST /api/auth/login "$LOGIN")" "external login after restart"

@@ -6,8 +6,8 @@ description: "See what a Checkgate SDK would answer for a given user and why: ma
 # Evaluation playground <Since v="0.2.0" />
 
 ::: info Needs a 0.2.0 server
-The playground is part of the 0.2.0 server and dashboard; the published 0.1.31 image does not
-have it. The [quickstart](./quickstart) shows how to run 0.2.0 from a checkout.
+The playground is part of the server and dashboard since 0.2.0; 0.1.31 and earlier do not have
+it. The [quickstart](./quickstart) runs the latest published image, which includes it.
 :::
 
 **Playground** in the dashboard sidebar answers one question: *what would an SDK return for
@@ -48,5 +48,9 @@ OpenFeature provider and framework integrations send them.
 The playground only reads. It never changes a flag, writes no audit entry, records no
 impression, and does not store or log the context you enter. Any member of the project can use
 it (viewers included); members of other projects cannot, and cannot tell whether a flag exists.
-It is also available to scripts as
+It also cannot slow down your SDKs: each evaluation reads only the flag, its prerequisites
+and the segments they use (not the whole environment), and at most
+`PLAYGROUND_MAX_CONCURRENT` evaluations run at once per server instance, under their own
+limit, separate from SDK bootstrap and snapshot traffic. Beyond that the server answers `503`
+with `Retry-After` at once (since 0.2.1). It is also available to scripts as
 [`POST /api/environments/{env_id}/flags/{key}/evaluate`](../api-reference#evaluate-a-flag-playground).

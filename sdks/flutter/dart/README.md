@@ -4,9 +4,10 @@ Flutter and Dart client for [Checkgate](https://github.com/checkgate-sh/checkgat
 feature flags. Flags are evaluated in-process by Checkgate's Rust engine,
 called through Dart FFI; the client keeps them current over Server-Sent Events.
 
-Current version: **0.2.0**
+Current version: **0.2.1**
 ([changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)).
-The Dart API is the same as in 0.1.31.
+The Dart API is the same as in 0.1.31, except that 0.2.1 adds `closeTimeout` and makes
+`close()` awaitable (`Future<void>`).
 
 > **The package does not bundle a compiled engine.** It contains the Dart
 > client and the engine's Rust source, but no prebuilt library and no Flutter
@@ -31,7 +32,7 @@ The Dart API is the same as in 0.1.31.
 
 ```yaml
 dependencies:
-  checkgate_flutter: ^0.2.0
+  checkgate_flutter: ^0.2.1
 ```
 
 ```bash
@@ -101,6 +102,7 @@ class MyApp extends StatelessWidget {
 | `impressionBatchSize` | `50` | Flush buffered impressions and events once this many are queued |
 | `impressionFlushInterval` | `Duration(seconds: 10)` | Periodic flush interval |
 | `sendEvaluationContext` | `false` | Include user attributes in reported impressions |
+| `closeTimeout` | `Duration(seconds: 5)` | How long `close()` waits for its final impression and event reports before it closes the HTTP client and abandons them |
 
 ## API overview
 
@@ -115,7 +117,7 @@ class MyApp extends StatelessWidget {
 | `bool isReady` | Whether a full flag set from the server has been applied |
 | `bool isPolling` | Whether the poll fallback is active |
 | `CheckgateStatus status` | `state` (`CheckgateConnectionState`: `idle`, `connecting`, `streaming`, `reconnecting`, `polling`, `authFailed`, `closed`), `lastSyncAt`, `error` |
-| `void close()` | Ends the stream and polling, hands queued impressions and events to a final best-effort send, and closes the HTTP client |
+| `Future<void> close()` | Ends the stream and polling at once, sends queued impressions and events, and closes the HTTP client once they are answered or `closeTimeout` has passed. Never fails; safe to call more than once |
 
 `attributes` is a `Map<String, String>` used by targeting rules, for example
 `{'plan': 'pro', 'country': 'US'}`.
@@ -137,6 +139,10 @@ flags.track('checkout_complete', 'user-123', value: 49.99);
   `connect()` again retries.
 - `connect()` completes with a `StateError` if `close()` is called before it
   completes.
+- `connect()` completes with the loader's error (for example an
+  `ArgumentError` naming a missing symbol) when the native engine cannot be
+  loaded. The client is left as it was, and calling `connect()` again retries
+  the load.
 - While the server is unreachable, `connect()` does not fail: it keeps
   retrying. Use `.timeout(...)` if the caller cannot wait.
 - Evaluations never throw for an unknown flag or a missing connection; they
@@ -145,7 +151,9 @@ flags.track('checkout_complete', 'user-123', value: 49.99);
   exceptions from `onChange` callbacks are swallowed; they never reach the
   caller.
 - `close()` resets readiness: evaluations return `false` / `null` until the
-  next `connect()`, which reconnects the same client.
+  next `connect()`, which reconnects the same client. Await it (for example
+  when the app is detached) so the final reports are sent before the process
+  ends; it waits at most `closeTimeout`.
 - Impressions and `track()` events are only queued after the stream's
   `connected` event has named the environment; earlier ones are dropped.
   Reports are best-effort, at most 500 per request, and at most 10,000 are
@@ -172,7 +180,7 @@ library to the name in the table. For iOS, link the static library in whole
 [Flutter SDK guide](https://checkgate-sh.github.io/checkgate/sdks/flutter#linking-the-native-engine).
 
 Verification in a Flutter app is recorded for 0.1.31 only, as in the table.
-For 0.2.0, CI runs the Dart unit tests without the engine, and the shared SSE
+Since 0.2.0, CI runs the Dart unit tests without the engine, and the shared SSE
 fault-injection suite against the Dart client with the engine built as a
 Linux shared library and loaded by the Dart VM.
 

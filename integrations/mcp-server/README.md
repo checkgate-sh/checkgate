@@ -3,8 +3,8 @@
 A [Model Context Protocol](https://modelcontextprotocol.io) server (stdio) that lets AI agents
 read Checkgate feature flags and **propose** changes that a person approves.
 
-**Current version: 0.2.0.** This is the package's first release, shipped with
-Checkgate 0.2.0. It needs a **Checkgate 0.2.0 server**: the `propose` token scope it relies on does
+**Current version: 0.2.1.** First released with Checkgate 0.2.0. It needs a **Checkgate 0.2.0 or
+later server**: the `propose` token scope it relies on does
 not exist on 0.1.x. What changed: [CHANGELOG](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does
@@ -24,10 +24,10 @@ network listener; it only makes HTTPS (or HTTP) requests to your Checkgate serve
 ## Installation
 
 The MCP client starts the server, so there is usually nothing to install: point the client at
-`npx -y @checkgate/mcp-server@0.2.0` (see below). To install it instead:
+`npx -y @checkgate/mcp-server@0.2.1` (see below). To install it instead:
 
 ```bash
-npm install -g @checkgate/mcp-server@0.2.0   # provides the checkgate-mcp command
+npm install -g @checkgate/mcp-server@0.2.1   # provides the checkgate-mcp command
 ```
 
 From a source checkout: `cd integrations/mcp-server && npm ci`, then run
@@ -43,7 +43,7 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
    claude mcp add --transport stdio checkgate \
      --env CHECKGATE_URL=https://flags.example.com \
      --env CHECKGATE_TOKEN=pat_xxxxxxxxxxxx \
-     -- npx -y @checkgate/mcp-server@0.2.0
+     -- npx -y @checkgate/mcp-server@0.2.1
    ```
 
    Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) and other clients
@@ -54,7 +54,7 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
      "mcpServers": {
        "checkgate": {
          "command": "npx",
-         "args": ["-y", "@checkgate/mcp-server@0.2.0"],
+         "args": ["-y", "@checkgate/mcp-server@0.2.1"],
          "env": {
            "CHECKGATE_URL": "https://flags.example.com",
            "CHECKGATE_TOKEN": "pat_xxxxxxxxxxxx"
@@ -145,8 +145,9 @@ with `WARNING` and reports `applied_immediately`.
 
 ## Runtime compatibility
 
-- Node.js 20 or later (`engines: >=20`). CI tests the package on Node.js 22. Node.js 20 is past
-  end of life, so prefer 22 or later.
+- Node.js 20 or later (`engines: >=20`; `@hono/node-server`, a dependency of the MCP SDK, needs
+  20). CI tests the package on Node.js 20 and 22. Node.js 20 is past end of life: it is tested
+  for compatibility, not supported, so prefer 22 or later.
 - Transport: stdio only.
 - Checkgate server 0.2.0 or later. The `propose` scope does not exist on a 0.1.31 server; do not
   create `propose` tokens while any 0.1.31 instance still serves the API.
@@ -207,7 +208,7 @@ read of the same flag.
 - [AI agents (MCP) guide and security model](https://checkgate-sh.github.io/checkgate/ecosystem/mcp)
 - [Governance and approvals](https://checkgate-sh.github.io/checkgate/guide/governance)
 - [Personal access tokens](https://checkgate-sh.github.io/checkgate/api-reference#personal-access-tokens)
-- [Upgrading to 0.2.0](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-0)
+- [Upgrading to 0.2.1](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-1) · [Upgrading to 0.2.0](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-0)
 - [Changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)
 
 ## License

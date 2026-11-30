@@ -7,7 +7,7 @@
 Checkgate feature-flag SDK for Node.js servers. Flags are evaluated locally by
 the Checkgate Rust engine, loaded as a native addon.
 
-**Current release: 0.2.0.** Changes are listed in the
+**Current release: 0.2.1.** Changes are listed in the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does
@@ -167,9 +167,11 @@ process.once('SIGTERM', () => client.disconnect())
 
 ## Compatibility
 
-- **Node.js:** the package declares no `engines` range. CI tests the SDK with
-  its native addon on Node.js 22, 24 and 26. Node.js 20 reached end of life on
-  2026-04-30 and is not tested.
+- **Node.js:** 22 or later is supported. The package declares no `engines`
+  range; its runtime dependency `eventsource` 4 needs Node.js 20. CI tests the
+  SDK with its native addon on Node.js 20, 22, 24 and 26. Node.js 20 reached
+  end of life on 2026-04-30: it is tested for compatibility (the OpenFeature
+  provider declares it), not supported.
 - **Prebuilt binaries** (one package, no install script):
 
   | Platform | Binary |
@@ -186,8 +188,8 @@ process.once('SIGTERM', () => client.disconnect())
 - **Server-only.** It is a native addon for Node.js; it does not run in
   browsers or edge runtimes. In Next.js, keep it out of the server bundle with
   `serverExternalPackages: ['@checkgate/node']`.
-- **Servers:** the SDK protocol is unchanged in 0.2.0, so this SDK works with
-  0.1.31 and 0.2.0 servers. Against servers older than 0.1.31, polls replace the
+- **Servers:** the SDK protocol has not changed since 0.1.31, so this SDK works with
+  0.1.31, 0.2.0 and 0.2.1 servers. Against servers older than 0.1.31, polls replace the
   whole flag set (no per-flag revision ordering) and there is no stream idle
   timeout.
 
@@ -216,7 +218,7 @@ new in 0.2.0.
 
 - [Node.js SDK guide](https://checkgate-sh.github.io/checkgate/sdks/nodejs)
 - [SDK diagnostics](https://checkgate-sh.github.io/checkgate/operations/sdk-diagnostics) (`getHealth()`, `onStatusChange()`)
-- [Upgrading to 0.2.0](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-0)
+- [Upgrading to 0.2.1](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-1) · [Upgrading to 0.2.0](https://checkgate-sh.github.io/checkgate/operations/upgrading-to-0-2-0)
 - [OpenFeature provider](https://checkgate-sh.github.io/checkgate/sdks/openfeature) and [Express, Fastify and NestJS](https://checkgate-sh.github.io/checkgate/sdks/node-frameworks)
 - [Changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)
 - [Source and issues](https://github.com/checkgate-sh/checkgate)

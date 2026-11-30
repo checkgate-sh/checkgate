@@ -5,6 +5,249 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-11-30
+
+Stabilization release: security hardening of the server, resource isolation,
+SDK reliability fixes, a Kubernetes operator fix and a core performance fix.
+No breaking API change and no database migration.
+
+### Upgrading from 0.2.0
+
+- **No database migration.** A 0.2.1 server runs on a 0.2.0 database, so
+  instances can be replaced one at a time (rolling upgrade), and rolling back
+  to 0.2.0 needs nothing but starting the 0.2.0 binary. Both were tested with
+  a mixed 0.2.0 + 0.2.1 fleet on one database: changes written on either
+  version reach streams on both, and 0.2.0 instances ignore the new
+  member-revocation signal (their streams keep 0.2.0 behaviour until
+  replaced).
+- **New settings, all optional, defaults keep 0.2.0 behaviour where noted:**
+  `SSE_SESSION_RECHECK_SECS` (30), `LOGIN_MAX_FAILURES_PER_CLIENT` (5),
+  `LOGIN_MAX_FAILURES_PER_ACCOUNT` (50), `WEBHOOK_ALLOW_PRIVATE_TARGETS`
+  (`true`, unchanged behaviour), `PLAYGROUND_MAX_CONCURRENT` (¼ of
+  `DB_MAX_CONNECTIONS`, 1–4). Invalid values stop the server at start with a
+  message naming the setting.
+- **Behaviour changes to be aware of:**
+  - Login lockout is per client address and account: behind a reverse proxy,
+    set `TRUSTED_PROXIES`, or every client shares one address (then it behaves
+    as in 0.2.0).
+  - `/stream` with a session or personal access token whose user can read no
+    environment answers `403` (it used to stream nothing).
+  - The evaluation playground can answer `503` with `Retry-After` when
+    `PLAYGROUND_MAX_CONCURRENT` evaluations are already running.
+  - Flutter: `close()` now returns `Future<void>` and waits up to
+    `closeTimeout` (5 s) for the final reports; existing `client.close();`
+    calls compile unchanged.
+  - Python examples: the gunicorn configuration is split into
+    `gunicorn_django.conf.py` and `gunicorn_flask.conf.py`.
+  - Kubernetes operator: **re-apply the CRD** (`config/crd`) before upgrading
+    the operator; its status has new fields. A `FeatureFlag` whose
+    `spec.server.tokenSecretRef.namespace` names **another namespace** is now
+    refused (`Ready=False`, reason `SecretNotAllowed`; see Security): move the
+    token Secret into the FeatureFlag's namespace, or start the operator with
+    `--allow-cross-namespace-secrets`.
+  - Docker: give the container 30 s to stop (`docker run --stop-timeout 30`,
+    Compose `stop_grace_period: 30s`).
+- **Supported runtimes:** unchanged from 0.2.0. CI now also runs every npm
+  package's declared minimum Node.js version (18 for cli/edge/ssr, 20 for the
+  MCP server, OpenFeature provider and Node SDK, 22.12 for the framework
+  integrations); Node.js 18 and 20 are end of life — tested for compatibility,
+  not supported.
+
+### Known limitations
+
+- **Weighted multivariate evaluation** in the Rust core remains about 3 %
+  slower than 0.1.31 (#73, inside the 10 % release threshold as in 0.2.0).
+  The cause is identified; the fixes tried moved the cost to prerequisite
+  evaluation, so none is included.
+- Performance results for this release have not yet been confirmed on the
+  dedicated benchmark host; no new performance figures are published.
+- **Kubernetes operator:** within one namespace, permission to create a
+  `FeatureFlag` still amounts to permission to have that namespace's Secrets
+  sent to a server URL of the author's choosing (see Security). A stricter
+  model is planned for 0.3.0 (#111). Conflict arbitration between two
+  `FeatureFlag` objects for one flag is by age across namespaces (#112).
+
+### Changed
+
+- **CI runs every npm package's declared `engines.node` minimum** (#80). No
+  range changes: a new `node-minimums` job runs `@checkgate/cli`,
+  `@checkgate/edge` and `@checkgate/ssr` on Node.js 18 and
+  `@checkgate/mcp-server` on 20; the native Node SDK + OpenFeature provider
+  matrix adds 20 and the framework integrations matrix adds 22.12.0.
+  `scripts/check-versions.mjs` (the `hygiene` job) fails when a publishable
+  package declares a minimum that no CI job runs. Node.js 18 and 20 are past
+  end of life: tested for compatibility, not supported. Package READMEs and
+  `docs/` state the declared range, the tested versions and that status.
+- `scripts/check-npm-packages.mjs` type-checks an ES module and a CommonJS
+  consumer that register the Fastify plugin through both its default and its
+  named import, and registers it at runtime through every import form, from
+  the installed tarball (#83).
+
+### Fixed
+
+- **Core:** targeting rules are matched without a function call per rule
+  again. Since 0.2.0 the evaluator is shared by `evaluate_variant` and
+  `explain()`, and the compiler stopped inlining rule matching into it; it is
+  now always inlined, as in 0.1.31. Results are unchanged (#72).
+- **Server:** the evaluation playground can no longer take capacity from SDK
+  traffic. It has its own unqueued concurrency limit
+  (`PLAYGROUND_MAX_CONCURRENT`, default a quarter of `DB_MAX_CONNECTIONS`,
+  1–4; beyond it `503` with `Retry-After`), and each evaluation reads only the
+  flag, its prerequisites and the segments they reference instead of the whole
+  environment. Results are unchanged. New metrics:
+  `playground_evaluations_total{outcome="rejected"}`, `playground_in_flight`
+  (#75).
+- **Server:** `/health/ready` caches its database probe for 1 s and shares it
+  between concurrent callers, so probe traffic costs at most one query per
+  second per instance; a lost database is still reported within 3 s. New
+  metric `readiness_db_probes_total` (#76).
+
+- **Docker:** every `docker run` example of the image now passes
+  `--stop-timeout 30` (ECS: `stopTimeout: 30`), and the docs show
+  `docker stop -t 30` / `docker restart -t 30`. Docker's 10 s default is
+  shorter than the server's 20 s drain plus the bundled PostgreSQL's shutdown,
+  so on a slow disk PostgreSQL could be killed and run crash recovery on the
+  next start. `scripts/docker-smoke.sh` uses the same allowance; the image has
+  a `sh.checkgate.stop-timeout="30"` label and the all-in-one entrypoint logs
+  the requirement (#92).
+- **Tests:** `server/tests/integration.rs` and `e2e_sse.rs` start their
+  servers on port 0 through the shared harness instead of picking a free port
+  and binding it later, which could race on busy CI runners (#79).
+
+- **Flutter: `connect()` no longer hangs after a failed engine load** (#87).
+  If the native engine could not be loaded (for example, it was not linked),
+  `connect()` threw synchronously and left the client marked as connecting, so
+  every later `connect()` returned a future that never completed. It now
+  completes with the load error, leaves the client as it was, and a later
+  `connect()` retries the load.
+- **Flutter: `close()` sends the final impressions and events before it
+  closes the HTTP client** (#87). It used to start those requests and close
+  the client at once, which could abort them. `close()` now returns a
+  `Future<void>` that completes once the reports are answered or the new
+  `closeTimeout` (default 5 s) has passed. It never fails and is safe to call
+  more than once. Code that calls `close()` without awaiting it still
+  compiles.
+
+- **Kubernetes operator: no duplicate change requests in environments that
+  require approval** (#78). Every retry and resync used to propose the same
+  update again, opening another pending change request each time (also when
+  the flag already matched). The operator now writes nothing to a flag that
+  matches its spec, reuses its own pending request when it would produce the
+  spec (compared by effect, not JSON text), withdraws its own stale request
+  when the spec changes, and never approves or applies. It withdraws only
+  requests it can prove it proposed (their IDs are recorded in status): requests
+  made by hand or by another tool with the same Checkgate account are never
+  withdrawn, and a pending request that already makes the spec's change is
+  waited on instead of duplicated. A proposal whose reply is lost is recognised
+  on the next reconcile instead of being sent again. Two `FeatureFlag` objects
+  for the same environment and key no longer withdraw and re-propose each
+  other's requests: the one created first manages the flag and the other
+  reports a `Conflict` condition and changes nothing. `FeatureFlag` status
+  gains `pendingChangeRequestId` (cleared once the request is approved,
+  rejected or withdrawn), `pendingChangeRequestOwned`, `proposal`,
+  `requestedBy`, and `rejectedChangeRequestId` (a rejected spec is not proposed
+  again until it changes). Pending requests left by operator 0.2.0 are not
+  withdrawn automatically; reject or withdraw them in Checkgate. Re-apply the CRD
+  (`config/crd/bases`) when upgrading. The Go client adds
+  `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
+  `ReplaceFlagOrPropose`.
+
+- **Python SDK: the stream's event backlog is bounded** (#74). Events read
+  from the stream but not yet applied were queued without limit, so a server
+  or network path sending faster than the client applied them could grow
+  memory without bound. A new `max_stream_backlog_bytes` option (default
+  64 MiB) caps them; a stream that stays over it is dropped and the client
+  reconnects, resuming from the flags it holds (nothing applied out of order).
+  `get_health()` reports it as a reconnect and a `network` `last_error`.
+- **Python SDK: offline snapshot writes are debounced and no longer block the
+  client lock** (#77). With `storage`, every change used to re-encode the
+  whole flag set under the client lock and write it. Writes now happen at most
+  once per `persist_interval_ms` (new option, default 500 ms) with the newest
+  flag set; the snapshot is copied under the lock and encoded (in steps, so
+  evaluations on other threads are not stalled for a whole encode) and
+  written outside it. An older snapshot never overwrites a newer one,
+  `close()` flushes a pending write, and writes stay atomic.
+- **Python examples: Django under `gunicorn --preload`, and Flask's gunicorn
+  command** (#86). The Django example created its client in
+  `AppConfig.ready()`, which runs in the gunicorn master with `--preload`, so
+  every worker raised `CheckgateForkError`; it now creates the client on first
+  use in each worker (`flags.get_client()`), connects it in
+  `post_worker_init` and closes it in `worker_exit`. The Django gunicorn
+  settings moved from `examples/gunicorn.conf.py` (which gunicorn loads
+  implicitly, breaking the Flask command run from `examples/`) to
+  `gunicorn_django.conf.py`, next to a new `gunicorn_flask.conf.py`. Both
+  examples are now tested under `gunicorn -w 2 --preload`.
+
+- **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
+  startup** (#82). The provider emitted its own READY while `initialize()`
+  was still pending, and the OpenFeature SDK emitted another when it resolved,
+  so handlers registered before `setProviderAndWait()` ran twice. The provider
+  now leaves the startup READY to the SDK; STALE → READY and ERROR → READY
+  (after an `initTimeoutMs` timeout) still emit exactly one READY.
+- **`@checkgate/edge`: `refresh()` keeps the last-known-good snapshot on an
+  invalid body** (#84). After the first load, a body that is not valid JSON,
+  or JSON that is not an array of flag objects, now resolves with
+  `refreshed: false` and an `error` instead of rejecting; a flag the core
+  rejects part-way through a load puts the previous snapshot back. The first
+  load still rejects. Network errors and non-2xx answers are unchanged.
+- **`@checkgate/node-integrations`: the Fastify default import type-checks
+  under `module: nodenext`** (#83). `fastify.d.ts` declared `export default`
+  for a CommonJS module whose `module.exports` is the plugin, so
+  `import checkgate from '@checkgate/node-integrations/fastify'` typed as the
+  module namespace and `app.register(checkgate, …)` failed in TypeScript ES
+  modules. It is now declared with `export =` and a namespace; the default
+  import, the named `checkgatePlugin` and `require()` type-check from `.mts`
+  and `.cts` consumers. Runtime exports are unchanged. The README, docs and
+  example use the default import again.
+
+### Security
+
+- **Kubernetes operator: a `FeatureFlag` can no longer use a token Secret
+  from another namespace by default.** The operator can read every Secret in
+  the cluster, and a FeatureFlag names both the Secret
+  (`spec.server.tokenSecretRef.namespace`) and the server URL the token is
+  sent to, so anyone allowed to create a FeatureFlag in one namespace could
+  have the operator send any Secret of any namespace to a server of their
+  choosing (present since the operator's first release). Such a FeatureFlag
+  now gets `Ready=False`, reason `SecretNotAllowed`, and the operator sends
+  nothing. `--allow-cross-namespace-secrets` restores the old behaviour for
+  clusters where everyone who can create FeatureFlags may read those Secrets.
+  Within one namespace, permission to create FeatureFlags still amounts to
+  permission to read that namespace's Secrets (documented in the operator
+  README).
+- **Server:** the per-client login allowance groups IPv6 addresses by /64, as
+  the rate limits already do; keyed on the full address, one IPv6 host could
+  act as many clients and reach the per-account ceiling alone (#90).
+- **Server:** a stream opened with a personal access token closes at its next
+  access recheck once the token is revoked (#89).
+- **Server:** with `WEBHOOK_ALLOW_PRIVATE_TARGETS=false`, webhook and
+  integration deliveries ignore `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, which
+  would otherwise resolve destination names outside Checkgate's checks; the
+  setting also refuses IPv4-compatible and 6to4 forms of private addresses,
+  the local-use NAT64 prefix `64:ff9b:1::/48` and site-local `fec0::/10`
+  (#91). The default is unchanged: proxies from the environment are honoured.
+- **Dependencies:** `cookie` 0.18.3 (RUSTSEC-2026-0594: private cookie nonces
+  could repeat in forked processes) and `url` 2.5.9 (RUSTSEC-2026-0592: stack
+  overflow in `Url::origin()` on nested `blob:` URLs).
+- **Server:** removing a project member closes that user's open `/stream`
+  connections for the project on every instance, through Redis, and nobody
+  else's. Session- and token-authenticated streams also re-check their user's
+  access every `SSE_SESSION_RECHECK_SECS` (default 30), so a lost signal
+  cannot leave access open; a user with access to no environment gets `403` on
+  reconnect. New metric labels: `resync_requests_total{trigger="member_removed"}`,
+  `sse_disconnects_total{reason="access_revoked"}`,
+  `sse_rejections_total{reason="forbidden"}` (#89).
+- **Server:** login lockout is keyed on client address and email: one
+  client's failures no longer lock the account for other clients
+  (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5). A per-account ceiling
+  (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50) still bounds password checks
+  across all clients; see "Login lockout" in the self-hosting guide for the
+  remaining trade-off. A successful login clears only that client's failures
+  (#90).
+- **Server:** `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, RFC 1918,
+  CGNAT and IPv6 ULA webhook and integration destinations on write and at
+  connect time. The default (`true`) is unchanged (#91).
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local

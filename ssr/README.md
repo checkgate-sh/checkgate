@@ -9,7 +9,7 @@ the self-hosted feature-flag platform: evaluate flags on the server, embed the
 result in the HTML, and start the browser SDK from it so the first client
 render matches the server render.
 
-**Current release: 0.2.0.** No API changes since 0.1.31; the package is
+**Current release: 0.2.1.** No API changes since 0.1.31; the package is
 versioned with the platform release. See the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
@@ -247,7 +247,8 @@ document, read it on the client.
   wherever the engine (`@checkgate/web/core`) runs; the client helpers are
   plain JavaScript for the browser.
 - Tested in CI: the unit suite (payload building, escaping, script tag,
-  round-trip, schema checks) on Node.js 22 with a fake engine. The Next.js,
+  round-trip, schema checks) on Node.js 18 and 22 with a fake engine. Node.js
+  18 is past end of life: tested for compatibility, not supported. The Next.js,
   Remix and SvelteKit flows are documentation and are not run in CI.
 
 ## Documentation

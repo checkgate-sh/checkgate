@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "console_error_panic_hook",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "criterion",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dashmap",
  "murmur3",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-python"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "pyo3",
@@ -491,9 +491,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "flutter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "serde_json",
@@ -862,9 +862,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "nodejs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "napi",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "react-native"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "checkgate-core",
  "serde_json",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "async-stream",
@@ -3313,9 +3313,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

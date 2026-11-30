@@ -174,6 +174,10 @@ class CheckgateClient {
   /// disables it.
   final Duration? streamIdleTimeout;
 
+  /// How long [CheckgateClient.close] waits for its final impression and
+  /// event reports before it closes the HTTP client and abandons them.
+  final Duration closeTimeout;
+
   // Connection health (see [status]).
   CheckgateConnectionState _state = CheckgateConnectionState.idle;
   DateTime? _lastSyncAt;
@@ -195,6 +199,10 @@ class CheckgateClient {
   // client is cheap and side-effect-free (and unit-testable without the native
   // library). Non-null after connect(); evaluation methods guard on readiness.
   CheckgateBindings? _bindings;
+
+  /// Loads the engine on [connect] when no bindings were injected; defaults
+  /// to [CheckgateBindings.open].
+  final CheckgateBindings Function()? _bindingsLoader;
 
   // Offline persistence: shadow copy of the raw flag set.
   final Map<String, Map<String, dynamic>> _flagCache = {};
@@ -250,6 +258,9 @@ class CheckgateClient {
   final List<Map<String, dynamic>> _events = [];
   Timer? _flushTimer;
 
+  /// The latest [close]: its final reports, then the HTTP client's close.
+  Future<void>? _shutdown;
+
   CheckgateClient({
     required this.serverUrl,
     required this.sdkKey,
@@ -264,12 +275,16 @@ class CheckgateClient {
     this.storage,
     this.connectTimeout = const Duration(seconds: 30),
     this.streamIdleTimeout,
+    this.closeTimeout = const Duration(seconds: 5),
     http.Client? httpClient,
     CheckgateBindings? bindings,
-  }) {
+    CheckgateBindings Function()? bindingsLoader,
+  }) : _bindingsLoader = bindingsLoader {
     // Test seams: an injected client lets unit tests exercise the
     // impression/event reporting paths with a mock, without a real connection;
-    // injected bindings load the engine from an explicit library (host tests).
+    // injected bindings load the engine from an explicit library (host tests);
+    // an injected loader replaces CheckgateBindings.open() on connect(), e.g.
+    // one that throws, to test a failed engine load.
     _httpClient = httpClient;
     _bindings = bindings;
   }
@@ -281,15 +296,37 @@ class CheckgateClient {
   ///
   /// Completes with a [CheckgateAuthException] if the server rejects the SDK
   /// key (HTTP 401/403), and with a [StateError] if [close] is called first.
-  /// While the server is unreachable it keeps retrying; add a timeout if the
-  /// caller cannot wait. Flags already loaded keep being served either way.
+  /// Completes with the loader's error if the native engine cannot be loaded
+  /// (e.g. it is not linked into the app); the client is then left as it was
+  /// and a later connect() tries again. While the server is unreachable it
+  /// keeps retrying; add a timeout if the caller cannot wait. Flags already
+  /// loaded keep being served either way.
   Future<void> connect() => _connect(loadEngine: true);
 
   Future<void> _connect({required bool loadEngine}) {
     if (_ready && _state != CheckgateConnectionState.authFailed) {
       return Future<void>.value();
     }
-    if (_connecting) return _readyCompleter!.future;
+    final pending = _readyCompleter;
+    if (_connecting && pending != null) return pending.future;
+
+    // Everything that can fail synchronously runs before any state changes, so
+    // a failed attempt neither leaves `_connecting` set (which made every later
+    // connect() wait forever, #87) nor half-starts a session.
+    final Uri streamUri;
+    try {
+      streamUri = Uri.parse('$serverUrl/stream');
+      // Load the native engine lazily (once).
+      if (loadEngine) {
+        _bindings ??= (_bindingsLoader ?? CheckgateBindings.open)();
+      }
+    } catch (e, st) {
+      final failed = Future<void>.error(e, st);
+      // Like the completer below: no uncaught error for a caller that never
+      // awaits; one that awaits still receives it.
+      failed.ignore();
+      return failed;
+    }
 
     _connecting = true;
     _closed = false;
@@ -303,22 +340,20 @@ class CheckgateClient {
     // A caller that never awaits must not get an uncaught async error; one
     // that awaits still receives it.
     completer.future.ignore();
-    // Load the native engine lazily (once), and open an HTTP client unless one
-    // was injected for testing.
-    if (loadEngine) _bindings ??= CheckgateBindings.open();
+    // Open an HTTP client unless one was injected for testing.
     _httpClient ??= http.Client();
     // Hydrate from the persisted snapshot so evaluations work offline
     // immediately, then open the live stream.
     _hydrateFromCache().whenComplete(() {
       if (!_closed && generation == _loopGeneration) {
-        _startSseLoop(generation, _httpClient!, Uri.parse('$serverUrl/stream'), {
+        _startSseLoop(generation, _httpClient!, streamUri, {
           'Authorization': 'Bearer $sdkKey',
           'Accept': 'text/event-stream',
           'Cache-Control': 'no-cache',
         });
       }
     });
-    return _readyCompleter!.future;
+    return completer.future;
   }
 
   /// Whether the initial bootstrap has completed and flags are ready to evaluate.
@@ -932,15 +967,18 @@ class CheckgateClient {
     });
   }
 
-  /// POST buffered impressions (up to the server's 500/batch limit).
-  void _flushImpressions() {
+  /// POST buffered impressions (up to the server's 500/batch limit). The
+  /// future completes when the request settles; it never fails.
+  Future<void> _flushImpressions() {
     final client = _httpClient;
-    if (client == null || _envId == null || _impressions.isEmpty) return;
+    if (client == null || _envId == null || _impressions.isEmpty) {
+      return Future<void>.value();
+    }
     final take = _impressions.length > 500 ? 500 : _impressions.length;
     final batch = _impressions.sublist(0, take);
     _impressions.removeRange(0, take);
 
-    client
+    return client
         .post(
           Uri.parse('$serverUrl/api/environments/$_envId/impressions'),
           headers: {
@@ -949,9 +987,8 @@ class CheckgateClient {
           },
           body: jsonEncode(batch),
         )
-        .catchError((Object err) {
+        .then<void>((_) {}, onError: (Object err) {
       // Best-effort: analytics loss is acceptable, never surface to the caller.
-      return http.Response('', 599);
     });
   }
 
@@ -993,15 +1030,18 @@ class CheckgateClient {
     }
   }
 
-  /// POST buffered goal events (up to the server's 500/batch limit).
-  void _flushEvents() {
+  /// POST buffered goal events (up to the server's 500/batch limit). The
+  /// future completes when the request settles; it never fails.
+  Future<void> _flushEvents() {
     final client = _httpClient;
-    if (client == null || _envId == null || _events.isEmpty) return;
+    if (client == null || _envId == null || _events.isEmpty) {
+      return Future<void>.value();
+    }
     final take = _events.length > 500 ? 500 : _events.length;
     final batch = _events.sublist(0, take);
     _events.removeRange(0, take);
 
-    client
+    return client
         .post(
           Uri.parse('$serverUrl/api/environments/$_envId/events'),
           headers: {
@@ -1010,9 +1050,8 @@ class CheckgateClient {
           },
           body: jsonEncode(batch),
         )
-        .catchError((Object err) {
+        .then<void>((_) {}, onError: (Object err) {
       // Best-effort: analytics loss is acceptable, never surface to the caller.
-      return http.Response('', 599);
     });
   }
 
@@ -1067,20 +1106,30 @@ class CheckgateClient {
   /// Test-only: the raw flags the client currently evaluates against.
   Map<String, Map<String, dynamic>> get debugFlags => _flagCache;
 
-  /// Cancel the SSE stream and release the HTTP client.
-  void close() {
+  /// Cancels the SSE stream and polling, sends the queued impressions and
+  /// events, and releases the HTTP client.
+  ///
+  /// The stream stops at once. The returned future completes once the final
+  /// reports have settled, or after [closeTimeout] (they are then abandoned),
+  /// and the HTTP client is closed. Never fails. Safe to call more than once,
+  /// during [connect], or after a failed [connect]; a later [connect]
+  /// reconnects the same client.
+  Future<void> close() {
     _closed = true;
     _loopGeneration++;
     _abortStream?.call();
     _stopWatchdog();
     _state = CheckgateConnectionState.closed;
     _stopPollFallback();
-    _flushImpressions();
-    _flushEvents();
+    final client = _httpClient;
+    // Start the final reports on the client before it is detached: closing it
+    // right away aborted them (#87).
+    final sends = [_flushImpressions(), _flushEvents()];
     _flushTimer?.cancel();
     _flushTimer = null;
-    _httpClient?.close();
+    // A connect() from now on opens a new client; this one is closed below.
     _httpClient = null;
+    if (client != null) _shutdown = _closeAfter(client, sends);
     // Reset readiness so a later connect() re-establishes the stream.
     _ready = false;
     _hydrated = false;
@@ -1097,6 +1146,20 @@ class CheckgateClient {
     // Reset backoff state so a later connect() doesn't inherit a stale attempt
     // count from this session (which could trigger poll fallback prematurely).
     _reconnectAttempts = 0;
+    // A repeated close() waits for the shutdown already under way.
+    return _shutdown ?? Future<void>.value();
+  }
+
+  /// Waits (at most [closeTimeout]) for [sends], then closes [client], which
+  /// aborts whatever is still in flight.
+  Future<void> _closeAfter(http.Client client, List<Future<void>> sends) async {
+    try {
+      await Future.wait(sends).timeout(closeTimeout);
+    } on TimeoutException {
+      // The server is too slow: give up on the reports.
+    } finally {
+      client.close();
+    }
   }
 }
 

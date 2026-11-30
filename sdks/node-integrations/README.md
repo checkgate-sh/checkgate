@@ -8,8 +8,8 @@ Express, Fastify and NestJS integrations for the Checkgate Node.js SDK
 ([`@checkgate/node`](https://www.npmjs.com/package/@checkgate/node)): flags
 bound to each request's user, and the client's startup and shutdown.
 
-**Current release: 0.2.0**, the first release of this package (new in Checkgate
-0.2.0). Changes are listed in the
+**Current release: 0.2.1.** The package was first released with Checkgate
+0.2.0. Changes are listed in the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does
@@ -88,12 +88,12 @@ importing the module adds `checkgate: RequestFlags` to Express's `Request`.
 
 ```js
 import Fastify from 'fastify'
-import { checkgatePlugin } from '@checkgate/node-integrations/fastify'
+import checkgate from '@checkgate/node-integrations/fastify'
 
 const app = Fastify()
 
 // Creates the client, connects while the plugin loads, disconnects on close.
-await app.register(checkgatePlugin, {
+await app.register(checkgate, {
   clientOptions: { serverUrl: process.env.CHECKGATE_URL, sdkKey: process.env.CHECKGATE_SDK_KEY },
   context: (request) => (request.user ? { key: request.user.id, attributes: { plan: request.user.plan } } : null),
   readyTimeoutMs: 5000,
@@ -111,7 +111,8 @@ one you built; either way it is disconnected in `onClose`. `fastify.checkgate`
 is the shared client and `request.checkgate` the request's evaluator. The
 plugin is not encapsulated, so routes in every child plugin see both.
 `readyTimeoutMs` must be below Fastify's `pluginTimeout` (10 s by default),
-otherwise registration fails.
+otherwise registration fails. `import { checkgatePlugin } from
+'@checkgate/node-integrations/fastify'` is the same plugin.
 
 ## NestJS
 
@@ -195,9 +196,10 @@ controller, then method. Put authentication at the global or controller level
   returns whether this call did. Exported from every entry point.
 - **Express:** `checkgateMiddleware(options)`,
   `listenWithCheckgate(app, options)` resolving `{ server, startup, close }`.
-- **Fastify:** `checkgatePlugin`, also the default export. From TypeScript
-  ES modules, use the named import: the default import does not type-check
-  there.
+- **Fastify:** the plugin is the default export and the named export
+  `checkgatePlugin`; both type-check from TypeScript ES modules and CommonJS
+  (`module: nodenext`). In 0.2.0 only the named import type-checked from an
+  ES module (#83).
 - **NestJS:** `CheckgateModule.forRoot(options)`,
   `forRootAsync({ imports, inject, useFactory })`, `forTesting(flags)`;
   `CheckgateService` (`client`, `startup`, `forRequest(req)`,
@@ -257,7 +259,7 @@ adapter calls `client.disconnect()` exactly once.
 
 | | Supported |
 |---|---|
-| Node.js | 22.12 or later (`engines: ">=22.12.0"`); CI tests 22, 24 and 26 |
+| Node.js | 22.12 or later (`engines: ">=22.12.0"`); CI tests 22.12.0, the latest 22, 24 and 26 |
 | `@checkgate/node` | `>=0.1.31 <0.3.0` |
 | `express` | 5.x |
 | `fastify` | 5.x (`fastify-plugin` is a dependency of this package) |

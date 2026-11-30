@@ -116,6 +116,23 @@ spec:
 
 - The token must have `read_write` scope. Create one under **Settings → Access Tokens** in the dashboard, and store it in the referenced Secret rather than in the manifest.
 - The operator is built on the shared `checkgate-go` API client.
+- **Environments that require approval** <Since v="0.2.1" />: the operator proposes each desired
+  state once as a change request and never approves, rejects or applies anything itself.
+  `status.pendingChangeRequestId` shows the request awaiting review. The operator withdraws only
+  requests it proposed itself (their IDs are recorded in status) — never requests made by hand or
+  by another tool, even with the same Checkgate account. A rejected spec is not proposed again
+  until it changes.
+- **One `FeatureFlag` per flag** <Since v="0.2.1" />: if two `FeatureFlag` objects name the same
+  server, environment and key, the one created first manages the flag; the other reports a
+  `Conflict` condition and changes nothing until the first is deleted.
+- **Token Secret in the FeatureFlag's namespace** <Since v="0.2.1" />: a `tokenSecretRef` naming
+  another namespace is refused (`Ready=False`, reason `SecretNotAllowed`) unless the operator runs
+  with `--allow-cross-namespace-secrets` — otherwise anyone who may create a FeatureFlag could have
+  the operator send any Secret to a server URL of their choosing.
+- **Upgrading the operator:** re-apply the CRD (`kubectl apply -f config/crd/bases/`) before
+  starting a newer operator; older CRDs drop the status fields newer operators record.
+- Run one replica, or several with `--leader-elect`. Full behaviour is described in the
+  [operator README](https://github.com/checkgate-sh/checkgate/tree/main/integrations/kubernetes-operator#environments-that-require-approval).
 
 ## See also
 

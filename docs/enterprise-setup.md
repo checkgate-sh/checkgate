@@ -30,7 +30,8 @@ For production environments, we recommend deploying the **Checkgate Docker image
 
 ### Example: AWS ECS / EC2 Start
 ```bash
-docker run -d -p 3000:3000 \
+# --stop-timeout 30: room for the server's 20 s graceful drain (Docker's default is 10 s)
+docker run -d -p 3000:3000 --stop-timeout 30 \
   -e DATABASE_URL="postgres://user:pass@your-rds-endpoint:5432/checkgate" \
   -e REDIS_URL="redis://your-elasticache-endpoint:6379" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \

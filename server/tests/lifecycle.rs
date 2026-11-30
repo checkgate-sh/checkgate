@@ -120,6 +120,91 @@ async fn readiness_follows_dependencies_and_liveness_does_not() {
     }
 }
 
+async fn readiness_probes(addr: &str) -> u64 {
+    let text = reqwest::get(format!("http://{addr}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("checkgate_readiness_db_probes_total "))
+        .expect("readiness probe counter")
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// `/health/ready` caches its database probe for 1 s and shares it between
+/// concurrent callers (#76), without slowing outage detection.
+#[tokio::test]
+async fn readiness_probe_is_cached_shared_and_still_detects_an_outage() {
+    let Some(env) = test_env() else { return };
+    let db_url = env.fresh_database("life_ready_cache").await;
+    let (pg, pg_url) = ChaosProxy::for_url(&db_url).await;
+    let server = common::Server::spawn(
+        &pg_url,
+        &env.redis_url,
+        &[
+            ("REDIS_CHANNEL", Some("life_ready_cache")),
+            ("METRICS_ADDR", Some("127.0.0.1:0")),
+        ],
+    )
+    .await;
+    let ready = server.url("/health/ready");
+    wait_for_status(&ready, 200, CONVERGE).await;
+    let metrics = server.metrics_addr();
+
+    // 1,000 concurrent probes: at most one database query per second.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(1000)
+        .build()
+        .unwrap();
+    // Let the cached result expire, so the burst has to share one new probe.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let before = readiness_probes(&metrics).await;
+    let started = Instant::now();
+    let calls: Vec<_> = (0..1000)
+        .map(|_| {
+            let (client, url) = (client.clone(), ready.clone());
+            tokio::spawn(async move { client.get(url).send().await.unwrap().status().as_u16() })
+        })
+        .collect();
+    for call in calls {
+        assert_eq!(call.await.unwrap(), 200);
+    }
+    let elapsed = started.elapsed();
+    let probes = readiness_probes(&metrics).await - before;
+    let allowed = 1 + elapsed.as_secs();
+    eprintln!(
+        "#76 1000 concurrent /health/ready in {elapsed:?}: {probes} database probe(s), allowed {allowed}"
+    );
+    assert!(
+        (1..=allowed).contains(&probes),
+        "{probes} probes in {elapsed:?}"
+    );
+
+    // Partition (connections hang, so only the 2 s timeout notices): unready
+    // within cache + timeout.
+    pg.blackhole();
+    let cut = Instant::now();
+    wait_for_status(&ready, 503, Duration::from_secs(10)).await;
+    let detected = cut.elapsed();
+    // Recovery.
+    pg.heal();
+    let healed = Instant::now();
+    wait_for_status(&ready, 200, CONVERGE).await;
+    let recovered = healed.elapsed();
+    eprintln!("#76 outage detected after {detected:?}, recovery after {recovered:?}");
+    // 1 s cache + 2 s timeout, plus one polling step of the helper.
+    assert!(detected <= Duration::from_millis(3_500), "{detected:?}");
+    assert_eq!(
+        get(&server.url("/health/live")).await,
+        (200, json!({"status": "alive"})),
+        "liveness unchanged"
+    );
+}
+
 #[tokio::test]
 async fn ready_requires_redis_when_configured() {
     let Some(env) = test_env() else { return };

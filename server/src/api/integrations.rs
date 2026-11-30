@@ -109,6 +109,9 @@ const VALID_KINDS: &[&str] = &["slack", "teams"];
 /// Webhook URLs are bearer credentials, so plaintext is refused — except on
 /// loopback, which never leaves the machine and is what self-hosted operators
 /// point at a local relay (and what the test suite drives).
+/// That allowance exists only while private targets are allowed
+/// (`WEBHOOK_ALLOW_PRIVATE_TARGETS`, default true): otherwise
+/// `refused_destination` refuses every loopback form first.
 ///
 /// The host is compared exactly against the loopback set after stripping any
 /// port, so lookalikes like `http://127.0.0.1.evil.com/` are rejected: their
