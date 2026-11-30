@@ -128,6 +128,7 @@ case "$MODE" in
     fi
     [ "$(id -u)" = "0" ] || die "all-in-one mode starts the bundled PostgreSQL and Redis under their own users and must start as root (processes still drop privileges). To run the whole container as a non-root user, use CHECKGATE_MODE=external with DATABASE_URL and REDIS_URL."
     echo "[init] Mode: all-in-one — starting bundled PostgreSQL and Redis."
+    echo "[init] Give this container at least 30 s to stop (docker run --stop-timeout 30, Compose stop_grace_period: 30s), or PostgreSQL may be killed mid-shutdown."
     ;;
   *)
     die "CHECKGATE_MODE must be 'all-in-one' or 'external', got '$MODE'."

@@ -17,12 +17,13 @@
 //! Same env gating as the integration test (skips cleanly if unset):
 //!   CHECKGATE_TEST_DATABASE_URL, CHECKGATE_TEST_REDIS_URL
 
+mod common;
+
 use checkgate_core::evaluator::{Flag, UserContext, evaluate};
 use checkgate_core::store::FlagStore;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -55,24 +56,7 @@ fn test_env() -> Option<(String, String)> {
     }
 }
 
-struct ServerGuard(Child);
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// First-run setup token the spawned server is configured with.
 const SETUP_TOKEN: &str = "e2e-setup-token-0123456789";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 async fn reset_schema(db_url: &str) {
     let pool = sqlx::PgPool::connect(db_url)
@@ -87,19 +71,6 @@ async fn reset_schema(db_url: &str) {
         .await
         .expect("create schema");
     pool.close().await;
-}
-
-async fn wait_healthy(base: &str) {
-    let client = reqwest::Client::new();
-    for _ in 0..120 {
-        if let Ok(r) = client.get(format!("{base}/health")).send().await
-            && r.status().is_success()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    panic!("server never became healthy");
 }
 
 /// A parsed SSE frame: (event name, data payload).
@@ -243,29 +214,25 @@ async fn sse_live_push_and_local_eval() {
 
     reset_schema(&db_url).await;
 
-    let port = free_port();
-    let base = format!("http://127.0.0.1:{port}");
-    let public_dir = std::env::temp_dir().join(format!("checkgate-e2e-public-{port}"));
-    std::fs::create_dir_all(&public_dir).unwrap();
-
-    let child = Command::new(env!("CARGO_BIN_EXE_server"))
-        .env("DATABASE_URL", &db_url)
-        .env("REDIS_URL", &redis_url)
-        .env("PORT", port.to_string())
-        .env(
-            "SESSION_SECRET",
-            "e2e-secret-0123456789-0123456789-0123456789-0123456789",
-        )
-        .env("COOKIE_SECURE", "false")
-        .env("SETUP_TOKEN", SETUP_TOKEN)
-        .env("PUBLIC_DIR", public_dir.to_str().unwrap())
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn server");
-    let _guard = ServerGuard(child);
-    wait_healthy(&base).await;
+    // Port 0: the server binds a port nobody holds and the harness reads it
+    // from the server's log (no free-port-then-bind race, #79).
+    let server = common::Server::spawn_in(
+        &common::unique_dir("e2e_sse"),
+        0,
+        &db_url,
+        &redis_url,
+        &[
+            (
+                "SESSION_SECRET",
+                Some("e2e-secret-0123456789-0123456789-0123456789-0123456789"),
+            ),
+            ("SETUP_TOKEN", Some(SETUP_TOKEN)),
+            ("DB_MAX_CONNECTIONS", Some("10")),
+            ("RUST_LOG", Some("warn")),
+        ],
+    )
+    .await;
+    let base = server.base.clone();
 
     let anon = reqwest::Client::new();
     let session = reqwest::Client::builder()

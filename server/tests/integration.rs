@@ -21,8 +21,9 @@
 //! The target database's `public` schema is dropped and recreated at the start
 //! of the run, so each run begins from a clean, freshly-migrated state.
 
+mod common;
+
 use serde_json::{Value, json};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,24 +57,10 @@ fn test_env() -> Option<(String, String)> {
 }
 
 /// Kills the spawned server when the test ends (including on panic).
-struct ServerGuard(Child);
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// First-run setup token the spawned server is configured with.
 const SETUP_TOKEN: &str = "integration-setup-token-0123456789";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+/// Session secret of both spawned servers; a scenario forges a cookie with it.
+const SESSION_SECRET: &str = "test-secret-0123456789-0123456789-0123456789-0123456789-0123456789";
 
 async fn reset_schema(db_url: &str) {
     let pool = sqlx::PgPool::connect(db_url)
@@ -90,19 +77,6 @@ async fn reset_schema(db_url: &str) {
         .await
         .expect("create public schema");
     pool.close().await;
-}
-
-async fn wait_healthy(base: &str) {
-    let client = reqwest::Client::new();
-    for _ in 0..120 {
-        if let Ok(resp) = client.get(format!("{base}/health")).send().await
-            && resp.status().is_success()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    panic!("server did not become healthy at {base}");
 }
 
 /// A tiny helper bundling the base URL + a cookie-storing client (session) and a
@@ -127,34 +101,26 @@ async fn full_api_flow() {
 
     reset_schema(&db_url).await;
 
-    let port = free_port();
-    let base = format!("http://127.0.0.1:{port}");
-    let public_dir = std::env::temp_dir().join(format!("checkgate-test-public-{port}"));
-    std::fs::create_dir_all(&public_dir).unwrap();
-
-    let child = Command::new(env!("CARGO_BIN_EXE_server"))
-        .env("DATABASE_URL", &db_url)
-        .env("REDIS_URL", &redis_url)
-        .env("PORT", port.to_string())
-        .env(
-            "SESSION_SECRET",
-            "test-secret-0123456789-0123456789-0123456789-0123456789-0123456789",
-        )
-        .env("COOKIE_SECURE", "false")
-        .env("SETUP_TOKEN", SETUP_TOKEN)
-        // The test client stands in for a reverse proxy: some scenarios send
-        // X-Forwarded-For to get a rate-limit budget of their own, which the
-        // server honours only from a trusted peer.
-        .env("TRUSTED_PROXIES", "127.0.0.1")
-        .env("PUBLIC_DIR", public_dir.to_str().unwrap())
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn server binary");
-    let _guard = ServerGuard(child);
-
-    wait_healthy(&base).await;
+    // Port 0: the server binds a port nobody holds and the harness reads it
+    // from the server's log (no free-port-then-bind race, #79).
+    let server = common::Server::spawn_in(
+        &common::unique_dir("integration"),
+        0,
+        &db_url,
+        &redis_url,
+        &[
+            ("SESSION_SECRET", Some(SESSION_SECRET)),
+            ("SETUP_TOKEN", Some(SETUP_TOKEN)),
+            // The test client stands in for a reverse proxy: some scenarios
+            // send X-Forwarded-For to get a rate-limit budget of their own,
+            // which the server honours only from a trusted peer.
+            ("TRUSTED_PROXIES", Some("127.0.0.1")),
+            ("DB_MAX_CONNECTIONS", Some("10")),
+            ("RUST_LOG", Some("warn")),
+        ],
+    )
+    .await;
+    let base = server.base.clone();
 
     let ctx = Ctx {
         base,
@@ -1386,9 +1352,7 @@ async fn security_regressions(
         .fetch_one(&pool)
         .await
         .unwrap();
-    let key = cookie::Key::derive_from(
-        b"test-secret-0123456789-0123456789-0123456789-0123456789-0123456789",
-    );
+    let key = cookie::Key::derive_from(SESSION_SECRET.as_bytes());
     let mut jar = cookie::CookieJar::new();
     jar.private_mut(&key).add(cookie::Cookie::new("lg_session", json!({"user_id":admin_id,"expires_at":0,"email":"admin@acme.test","name":"Admin","role":"admin"}).to_string()));
     let expired = format!("lg_session={}", jar.get("lg_session").unwrap().value());
@@ -1433,24 +1397,20 @@ async fn security_regressions(
     regression_request(&deleted, &ctx.base, "GET", "/api/auth/me", None, 401).await;
 
     // Start a second replica BEFORE creating a key, then check creation and revocation there.
-    let port = free_port();
-    let second_base = format!("http://127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_server"))
-        .env("DATABASE_URL", db_url)
-        .env("REDIS_URL", redis_url)
-        .env("PORT", port.to_string())
-        .env(
-            "SESSION_SECRET",
-            "test-secret-0123456789-0123456789-0123456789-0123456789-0123456789",
-        )
-        .env("COOKIE_SECURE", "false")
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let _second = ServerGuard(child);
-    wait_healthy(&second_base).await;
+    let second = common::Server::spawn_in(
+        &common::unique_dir("integration-replica"),
+        0,
+        db_url,
+        redis_url,
+        &[
+            ("SESSION_SECRET", Some(SESSION_SECRET)),
+            ("SETUP_TOKEN", None),
+            ("DB_MAX_CONNECTIONS", Some("10")),
+            ("RUST_LOG", Some("warn")),
+        ],
+    )
+    .await;
+    let second_base = second.base.clone();
     let created = regression_request(
         &admin,
         &ctx.base,
