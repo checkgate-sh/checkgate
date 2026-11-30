@@ -27,6 +27,10 @@ if _, err := c.UpdateFlag(ctx, envID, "new-homepage", flag); err == checkgate.Er
 - **Flags**: `GetFlag`, `CreateFlag`, `UpdateFlag` (partial — empty fields are
   left unchanged), `ReplaceFlag` (sets every field, clearing what is empty),
   `DeleteFlag`
+- **Change requests**: `ListChangeRequests` (by status), `CancelChangeRequest`
+  (withdraw a pending request), and `CreateFlagOrPropose` / `ReplaceFlagOrPropose`,
+  which return the queued `*ChangeRequest` (ID, `RequestedBy`, stored patch) on
+  `202` instead of `ErrApprovalRequired`
 - **Segments**: `GetSegment`, `CreateSegment`, `UpdateSegment` (partial),
   `ReplaceSegment` (sets every field, clearing what is empty), `DeleteSegment`
 - **Errors**: `*APIError` (carries the HTTP status), `NotFound(err)`, `ErrApprovalRequired`
