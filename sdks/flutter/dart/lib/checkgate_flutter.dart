@@ -174,6 +174,10 @@ class CheckgateClient {
   /// disables it.
   final Duration? streamIdleTimeout;
 
+  /// How long [CheckgateClient.close] waits for its final impression and
+  /// event reports before it closes the HTTP client and abandons them.
+  final Duration closeTimeout;
+
   // Connection health (see [status]).
   CheckgateConnectionState _state = CheckgateConnectionState.idle;
   DateTime? _lastSyncAt;
@@ -254,6 +258,9 @@ class CheckgateClient {
   final List<Map<String, dynamic>> _events = [];
   Timer? _flushTimer;
 
+  /// The latest [close]: its final reports, then the HTTP client's close.
+  Future<void>? _shutdown;
+
   CheckgateClient({
     required this.serverUrl,
     required this.sdkKey,
@@ -268,6 +275,7 @@ class CheckgateClient {
     this.storage,
     this.connectTimeout = const Duration(seconds: 30),
     this.streamIdleTimeout,
+    this.closeTimeout = const Duration(seconds: 5),
     http.Client? httpClient,
     CheckgateBindings? bindings,
     CheckgateBindings Function()? bindingsLoader,
@@ -959,15 +967,18 @@ class CheckgateClient {
     });
   }
 
-  /// POST buffered impressions (up to the server's 500/batch limit).
-  void _flushImpressions() {
+  /// POST buffered impressions (up to the server's 500/batch limit). The
+  /// future completes when the request settles; it never fails.
+  Future<void> _flushImpressions() {
     final client = _httpClient;
-    if (client == null || _envId == null || _impressions.isEmpty) return;
+    if (client == null || _envId == null || _impressions.isEmpty) {
+      return Future<void>.value();
+    }
     final take = _impressions.length > 500 ? 500 : _impressions.length;
     final batch = _impressions.sublist(0, take);
     _impressions.removeRange(0, take);
 
-    client
+    return client
         .post(
           Uri.parse('$serverUrl/api/environments/$_envId/impressions'),
           headers: {
@@ -976,9 +987,8 @@ class CheckgateClient {
           },
           body: jsonEncode(batch),
         )
-        .catchError((Object err) {
+        .then<void>((_) {}, onError: (Object err) {
       // Best-effort: analytics loss is acceptable, never surface to the caller.
-      return http.Response('', 599);
     });
   }
 
@@ -1020,15 +1030,18 @@ class CheckgateClient {
     }
   }
 
-  /// POST buffered goal events (up to the server's 500/batch limit).
-  void _flushEvents() {
+  /// POST buffered goal events (up to the server's 500/batch limit). The
+  /// future completes when the request settles; it never fails.
+  Future<void> _flushEvents() {
     final client = _httpClient;
-    if (client == null || _envId == null || _events.isEmpty) return;
+    if (client == null || _envId == null || _events.isEmpty) {
+      return Future<void>.value();
+    }
     final take = _events.length > 500 ? 500 : _events.length;
     final batch = _events.sublist(0, take);
     _events.removeRange(0, take);
 
-    client
+    return client
         .post(
           Uri.parse('$serverUrl/api/environments/$_envId/events'),
           headers: {
@@ -1037,9 +1050,8 @@ class CheckgateClient {
           },
           body: jsonEncode(batch),
         )
-        .catchError((Object err) {
+        .then<void>((_) {}, onError: (Object err) {
       // Best-effort: analytics loss is acceptable, never surface to the caller.
-      return http.Response('', 599);
     });
   }
 
@@ -1094,20 +1106,30 @@ class CheckgateClient {
   /// Test-only: the raw flags the client currently evaluates against.
   Map<String, Map<String, dynamic>> get debugFlags => _flagCache;
 
-  /// Cancel the SSE stream and release the HTTP client.
-  void close() {
+  /// Cancels the SSE stream and polling, sends the queued impressions and
+  /// events, and releases the HTTP client.
+  ///
+  /// The stream stops at once. The returned future completes once the final
+  /// reports have settled, or after [closeTimeout] (they are then abandoned),
+  /// and the HTTP client is closed. Never fails. Safe to call more than once,
+  /// during [connect], or after a failed [connect]; a later [connect]
+  /// reconnects the same client.
+  Future<void> close() {
     _closed = true;
     _loopGeneration++;
     _abortStream?.call();
     _stopWatchdog();
     _state = CheckgateConnectionState.closed;
     _stopPollFallback();
-    _flushImpressions();
-    _flushEvents();
+    final client = _httpClient;
+    // Start the final reports on the client before it is detached: closing it
+    // right away aborted them (#87).
+    final sends = [_flushImpressions(), _flushEvents()];
     _flushTimer?.cancel();
     _flushTimer = null;
-    _httpClient?.close();
+    // A connect() from now on opens a new client; this one is closed below.
     _httpClient = null;
+    if (client != null) _shutdown = _closeAfter(client, sends);
     // Reset readiness so a later connect() re-establishes the stream.
     _ready = false;
     _hydrated = false;
@@ -1124,6 +1146,20 @@ class CheckgateClient {
     // Reset backoff state so a later connect() doesn't inherit a stale attempt
     // count from this session (which could trigger poll fallback prematurely).
     _reconnectAttempts = 0;
+    // A repeated close() waits for the shutdown already under way.
+    return _shutdown ?? Future<void>.value();
+  }
+
+  /// Waits (at most [closeTimeout]) for [sends], then closes [client], which
+  /// aborts whatever is still in flight.
+  Future<void> _closeAfter(http.Client client, List<Future<void>> sends) async {
+    try {
+      await Future.wait(sends).timeout(closeTimeout);
+    } on TimeoutException {
+      // The server is too slow: give up on the reports.
+    } finally {
+      client.close();
+    }
   }
 }
 

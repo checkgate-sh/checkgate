@@ -1,6 +1,7 @@
 // ignore_for_file: non_constant_identifier_names
-// Connection setup (#87): a failed engine load must settle connect() and
-// leave the client retryable.
+// Connection setup and shutdown (#87): a failed engine load must settle
+// connect() and leave the client retryable, and close() must let its final
+// reports reach the server before it closes the HTTP client.
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -60,7 +61,7 @@ class FakeServer {
 
   final HttpServer _server;
 
-  /// What happened, in order.
+  /// What happened, in order, on both sides (see [RecordingClient]).
   final List<String> log = [];
   final Map<String, List<dynamic>> bodies = {};
   int streams = 0;
@@ -108,6 +109,26 @@ class FakeServer {
   Future<void> close() => _server.close(force: true);
 }
 
+/// A real HTTP client that logs when the SDK closes it.
+class RecordingClient extends http.BaseClient {
+  RecordingClient(this.log);
+
+  final List<String> log;
+  final http.Client _inner = http.Client();
+  int closes = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _inner.send(request);
+
+  @override
+  void close() {
+    closes++;
+    log.add('client closed');
+    _inner.close();
+  }
+}
+
 /// Fails the test instead of hanging it when a future never completes.
 Future<T> settles<T>(Future<T> f) => f.timeout(const Duration(seconds: 5));
 
@@ -120,11 +141,13 @@ void main() {
   CheckgateClient client(
     Loader loader, {
     http.Client? httpClient,
+    Duration closeTimeout = const Duration(seconds: 5),
   }) =>
       CheckgateClient(
         serverUrl: server.url,
         sdkKey: 'sk_test',
         reconnectBaseDelay: const Duration(milliseconds: 10),
+        closeTimeout: closeTimeout,
         httpClient: httpClient,
         bindingsLoader: loader.call,
       );
@@ -151,7 +174,7 @@ void main() {
       expect(c.isReady, isTrue);
       expect(c.status.state, CheckgateConnectionState.streaming);
       expect(c.isEnabled('any', 'u1'), isTrue, reason: 'the loaded engine');
-      c.close();
+      await settles(c.close());
     });
 
     test('a caller that never awaits gets no uncaught error', () async {
@@ -160,7 +183,7 @@ void main() {
       await pumpEventQueue();
       await settles(c.connect());
       expect(c.isReady, isTrue);
-      c.close();
+      await settles(c.close());
     });
   });
 
@@ -178,7 +201,7 @@ void main() {
       expect(loader.calls, 2, reason: 'the third call joined the second');
       expect(server.streams, 1);
       expect(c.isReady, isTrue);
-      c.close();
+      await settles(c.close());
     });
 
     test('callers joining an attempt the server rejects all fail', () async {
@@ -189,17 +212,113 @@ void main() {
         await expectLater(settles(f), throwsA(isA<CheckgateAuthException>()));
       }
       expect(server.streams, 1);
-      c.close();
+      await settles(c.close());
     });
 
     test('callers joining an attempt that close() ends all fail', () async {
       final c = client(Loader());
       // Never reaches the stream: close() runs before the loop starts.
       final attempts = [c.connect(), c.connect()];
-      c.close();
+      await settles(c.close());
       for (final f in attempts) {
         await expectLater(settles(f), throwsA(isA<StateError>()));
       }
+      expect(c.status.state, CheckgateConnectionState.closed);
+    });
+  });
+
+  group('close()', () {
+    /// A client streaming from [server], with one impression and one goal
+    /// event queued (below the batch size, so only close() sends them).
+    Future<CheckgateClient> withQueuedReports(http.Client httpClient,
+        {Duration closeTimeout = const Duration(seconds: 5)}) async {
+      final c =
+          client(Loader(), httpClient: httpClient, closeTimeout: closeTimeout);
+      await settles(c.connect());
+      expect(c.isEnabled('checkout', 'u1'), isTrue); // queues an impression
+      c.track('purchase', 'u1', value: 9.5);
+      expect(server.log, isEmpty, reason: 'nothing sent before close()');
+      return c;
+    }
+
+    test('sends the final reports before it closes the HTTP client', () async {
+      server.reportDelay = const Duration(milliseconds: 200);
+      final recording = RecordingClient(server.log);
+      final c = await withQueuedReports(recording);
+
+      await settles(c.close());
+      expect(server.log.last, 'client closed');
+      expect(
+          server.log, containsAll(['impressions received', 'events received']));
+      expect(server.bodies['impressions']!.single['flag_key'], 'checkout');
+      expect(server.bodies['events']!.single['event_key'], 'purchase');
+      expect(server.bodies['events']!.single['value'], 9.5);
+      expect(recording.closes, 1);
+      expect(c.status.state, CheckgateConnectionState.closed);
+    });
+
+    test('a server that never answers is bounded by closeTimeout', () async {
+      server.hangReports = true;
+      final recording = RecordingClient(server.log);
+      final c = await withQueuedReports(recording,
+          closeTimeout: const Duration(milliseconds: 300));
+
+      final clock = Stopwatch()..start();
+      await settles(c.close());
+      clock.stop();
+      expect(clock.elapsed,
+          greaterThanOrEqualTo(const Duration(milliseconds: 250)));
+      expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+      expect(server.log.last, 'client closed');
+      expect(
+          server.log, containsAll(['impressions received', 'events received']));
+      expect(recording.closes, 1);
+    });
+
+    test('is idempotent', () async {
+      server.reportDelay = const Duration(milliseconds: 100);
+      final recording = RecordingClient(server.log);
+      final c = await withQueuedReports(recording);
+
+      // Twice in a row: the second waits for the same shutdown.
+      final first = c.close();
+      final second = c.close();
+      await settles(Future.wait([first, second]));
+      expect(recording.closes, 1);
+      expect(server.log.where((e) => e.endsWith('received')), hasLength(2),
+          reason: 'each report is sent once');
+      // Again after it finished.
+      await settles(c.close());
+      expect(recording.closes, 1);
+      expect(c.status.state, CheckgateConnectionState.closed);
+    });
+
+    test('is safe during connect() and after a failed connect()', () async {
+      final c = client(Loader(failOn: {1}));
+      final failed = c.connect();
+      await expectLater(settles(failed), throwsA(isA<ArgumentError>()));
+      // After the failed load: nothing to shut down, still completes.
+      await settles(c.close());
+      await settles(c.close());
+      expect(c.status.state, CheckgateConnectionState.closed);
+
+      // During: close() right after connect() ends the attempt before its
+      // stream opens.
+      final pending = c.connect();
+      await settles(Future.wait([c.close(), c.close()]));
+      await expectLater(settles(pending), throwsA(isA<StateError>()));
+
+      // A closed client reconnects.
+      await settles(c.connect());
+      expect(c.isReady, isTrue);
+      await settles(c.close());
+      expect(c.status.state, CheckgateConnectionState.closed);
+    });
+
+    test('on a client that never connected completes at once', () async {
+      final c = CheckgateClient(serverUrl: server.url, sdkKey: 'sk');
+      await settles(c.close());
+      await settles(c.close());
       expect(c.status.state, CheckgateConnectionState.closed);
     });
   });
