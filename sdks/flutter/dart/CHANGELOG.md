@@ -1,3 +1,17 @@
+## 0.2.1 (unreleased)
+
+- `connect()` completes with the error when the native engine cannot be
+  loaded, instead of throwing and leaving every later `connect()` waiting
+  forever. A later `connect()` retries the load (#87).
+- `close()` returns a `Future<void>` that completes once the final impression
+  and event reports are answered, or after the new `closeTimeout` (default
+  5 s); the HTTP client is closed only then. Before, closing the client right
+  away could abort those reports. `close()` never fails and is safe to call
+  more than once (#87).
+- New optional constructor parameter `bindingsLoader` replaces
+  `CheckgateBindings.open()` on `connect()` (used by the tests to simulate a
+  missing engine).
+
 ## 0.2.0 (2026-11-22)
 
 - Released in lockstep with Checkgate 0.2.0. The Dart API is unchanged from
