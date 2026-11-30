@@ -8,8 +8,8 @@ Express, Fastify and NestJS integrations for the Checkgate Node.js SDK
 ([`@checkgate/node`](https://www.npmjs.com/package/@checkgate/node)): flags
 bound to each request's user, and the client's startup and shutdown.
 
-**Current release: 0.2.0**, the first release of this package (new in Checkgate
-0.2.0). Changes are listed in the
+**Current release: 0.2.1.** The package was first released with Checkgate
+0.2.0. Changes are listed in the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does

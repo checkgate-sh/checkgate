@@ -26,22 +26,22 @@ Current version: **0.2.1**; the Python SDK was first released in 0.2.0
 ## Installation
 
 ```bash
-pip install checkgate==0.2.0
+pip install checkgate==0.2.1
 ```
 
 Wheels are published for the platforms under "Platform compatibility" below;
-0.2.0 is the package's first release. To build a wheel from source instead
+the package was first released in 0.2.0. To build a wheel from source instead
 (for example on a platform without a wheel), you need CPython 3.11 or newer
 and a Rust toolchain (with rustup, the version pinned in the repository's
 `rust-toolchain.toml` is installed automatically):
 
 ```bash
-git clone --branch v0.2.0 https://github.com/checkgate-sh/checkgate.git
+git clone --branch v0.2.1 https://github.com/checkgate-sh/checkgate.git
 cd checkgate
 python3 -m venv .venv
 .venv/bin/pip install "maturin>=1.9.4,<2"
 .venv/bin/maturin build --release --manifest-path sdks/python/Cargo.toml --out dist
-.venv/bin/pip install dist/checkgate-0.2.0-*.whl
+.venv/bin/pip install dist/checkgate-0.2.1-*.whl
 ```
 
 The last command installs into the clone's `.venv`; run the same

@@ -16,11 +16,11 @@ as in 0.1.31; only the version changed. What changed across Checkgate:
 ## Installation
 
 ```bash
-npm install -g @checkgate/cli@0.2.0
+npm install -g @checkgate/cli@0.2.1
 # or as a dev dependency of your project:
-npm install -D @checkgate/cli@0.2.0
+npm install -D @checkgate/cli@0.2.1
 # or run without installing:
-npx @checkgate/cli@0.2.0 typegen --help
+npx @checkgate/cli@0.2.1 typegen --help
 ```
 
 The package installs one command, `checkgate`, and has zero runtime dependencies.
@@ -128,7 +128,7 @@ jobs:
           CHECKGATE_ENV: ${{ vars.CHECKGATE_ENV }}
           CHECKGATE_TOKEN: ${{ secrets.CHECKGATE_TOKEN }}
         run: >
-          npx --yes @checkgate/cli@0.2.0 typegen --lang ts -o src/flags.ts
+          npx --yes @checkgate/cli@0.2.1 typegen --lang ts -o src/flags.ts
           --check --json > checkgate-typegen.json
       - name: Keep the report
         if: always()
@@ -145,7 +145,7 @@ jobs:
   ("Missing access token"). If you take fork PRs, commit a flags export and check against it
   with `--input flags.json` instead of `--url`.
 - The step's log names the stale files (stderr); the JSON report is the artifact.
-- Pin the CLI version (`@0.2.0` above) so generated output only changes when you bump it.
+- Pin the CLI version (`@0.2.1` above) so generated output only changes when you bump it.
 
 ## JSON result (`--json`)
 

@@ -5,8 +5,8 @@ paradigm). Flags are evaluated locally by the Checkgate Rust engine in
 [`@checkgate/node`](https://www.npmjs.com/package/@checkgate/node): no network
 request per evaluation.
 
-**Current release: 0.2.0**, the first release of this package (new in Checkgate
-0.2.0). Changes are listed in the
+**Current release: 0.2.1.** The package was first released with Checkgate
+0.2.0. Changes are listed in the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
 ## What it does
