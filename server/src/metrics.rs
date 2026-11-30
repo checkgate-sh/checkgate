@@ -301,6 +301,7 @@ pub struct Metrics {
     pub snapshot_requests: Family<SnapshotLabels, Counter>,
     pub playground_evaluations: Family<PlaygroundLabels, Counter>,
     pub playground_in_flight: Gauge,
+    pub readiness_db_probes: Counter,
 
     pub db_pool_connections: Gauge,
     pub db_pool_idle_connections: Gauge,
@@ -478,6 +479,12 @@ impl Metrics {
             "Evaluation playground requests, by outcome",
             playground_evaluations.clone(),
         );
+        let readiness_db_probes = Counter::default();
+        r.register(
+            p("readiness_db_probes"),
+            "Database queries run by /health/ready (cached for 1 s, shared by concurrent probes)",
+            readiness_db_probes.clone(),
+        );
         let playground_in_flight = Gauge::default();
         r.register(
             p("playground_in_flight"),
@@ -652,6 +659,7 @@ impl Metrics {
             snapshot_requests,
             playground_evaluations,
             playground_in_flight,
+            readiness_db_probes,
             db_pool_connections,
             db_pool_idle_connections,
             db_pool_max_connections,

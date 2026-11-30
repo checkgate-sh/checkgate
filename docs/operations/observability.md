@@ -77,6 +77,7 @@ to forward metrics to any OTel backend.
 | `checkgate_playground_in_flight` | gauge | Playground evaluations running now; at `PLAYGROUND_MAX_CONCURRENT`, further requests are rejected. |
 | `checkgate_db_pool_connections` / `_idle_connections` / `_max_connections` | gauge | PostgreSQL pool. |
 | `checkgate_database_up` | gauge | `1` if the last database check (readiness or reconciliation) succeeded. |
+| `checkgate_readiness_db_probes_total` | counter | Database queries run for `/health/ready`: at most one per second per instance, however many probes arrive (the result is cached for 1 s and shared). |
 | `checkgate_ready` | gauge | `1` while ready (not draining). |
 | `checkgate_analytics_rows_total{table,outcome}` | counter | Impression (`table="impressions"`) and event (`events`) rows sent for ingestion: `accepted` (stored), `invalid` (skipped inside an accepted batch: empty or over-long key), `quota` (in a batch refused by the per-key quota), `batch_too_large` (in a batch of more than 500). |
 | `checkgate_ingest_quota_rejections_total{limit}` | counter | Ingest requests refused with `429` by the per-key quota, by the budget that refused them: `requests` or `rows`. |
@@ -183,6 +184,16 @@ shows the current size and the rows kept for running experiments.
 reach this instance's clients; other instances recover by reconciliation), 
 `unavailable` (503) or `draining` (503). None of the health endpoints is rate
 limited.
+
+**Database probe caching (since 0.2.1).** The `SELECT 1` behind `/health/ready` is
+cached for 1 second, success and failure alike, and concurrent callers share one
+in-flight probe: however often load balancers, orchestrators or scripts call
+the endpoint, each instance runs at most one readiness query per second
+(`checkgate_readiness_db_probes_total` counts them). As a result, readiness
+reports a lost database within 3 seconds (1 s cache + 2 s probe timeout) and a
+recovered one within about a second. Draining is not cached: it fails
+readiness at once. `/health/live`, `/health` and the response format are
+unchanged.
 
 Why Redis does not fail readiness by default: PostgreSQL is authoritative, and
 every read path (bootstrap, snapshot, REST) works without Redis. Taking every

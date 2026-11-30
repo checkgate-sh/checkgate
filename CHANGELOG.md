@@ -5,6 +5,23 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- **Server:** the evaluation playground can no longer take capacity from SDK
+  traffic. It has its own unqueued concurrency limit
+  (`PLAYGROUND_MAX_CONCURRENT`, default a quarter of `DB_MAX_CONNECTIONS`,
+  1–4; beyond it `503` with `Retry-After`), and each evaluation reads only the
+  flag, its prerequisites and the segments they reference instead of the whole
+  environment. Results are unchanged. New metrics:
+  `playground_evaluations_total{outcome="rejected"}`, `playground_in_flight`
+  (#75).
+- **Server:** `/health/ready` caches its database probe for 1 s and shares it
+  between concurrent callers, so probe traffic costs at most one query per
+  second per instance; a lost database is still reported within 3 s. New
+  metric `readiness_db_probes_total` (#76).
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local
