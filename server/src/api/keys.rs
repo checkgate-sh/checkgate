@@ -392,23 +392,12 @@ async fn close_streams_of_environment(state: &AppState, env_id: String) {
     state
         .metrics
         .resync(crate::metrics::ResyncTrigger::key_revoked);
-    let mut conn = state.redis_conn.clone();
-    let published = tokio::time::timeout(
-        std::time::Duration::from_millis(1500),
-        redis::AsyncCommands::publish::<_, _, ()>(
-            &mut conn,
-            crate::sync::updates_channel(),
-            event.payload.as_str(),
-        ),
-    )
-    .await;
-    if !matches!(published, Ok(Ok(()))) {
+    if !crate::sync::publish_and_relay(state, event).await {
         tracing::warn!(
             "SDK key revoked, but the resync could not be published to Redis: \
              streams on other instances close on their next reconnect"
         );
     }
-    crate::sync::relay(state, event);
 }
 
 // ---------------------------------------------------------------------------
