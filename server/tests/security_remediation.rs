@@ -276,6 +276,92 @@ async fn private_targets_are_refused_when_the_setting_is_off() {
     );
 }
 
+/// Review finding 2 (0.2.1): a proxy from the environment resolves the
+/// destination itself, outside the resolver check. With
+/// `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` the delivery client must ignore
+/// `HTTP_PROXY`: a stored hook to an internal-only name (which only a proxy
+/// on the inside could resolve, e.g. to a private address) must never be
+/// handed to the proxy. With the default setting the proxy is still used
+/// (behaviour unchanged).
+#[tokio::test]
+async fn private_targets_setting_is_not_bypassed_through_an_env_proxy() {
+    let Some(env) = test_env() else { return };
+    for (allow_private, label) in [("false", "off"), ("true", "default")] {
+        let (proxy_port, proxy_hits) = counting_receiver().await;
+        let (target_port, target_hits) = counting_receiver().await;
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let db = env.fresh_database(&format!("cg_sec_proxy_{label}")).await;
+        let server = Server::spawn(
+            &db,
+            &env.redis_url,
+            &[
+                ("WEBHOOK_ALLOW_PRIVATE_TARGETS", Some(allow_private)),
+                ("HTTP_PROXY", Some(proxy.as_str())),
+                ("http_proxy", Some(proxy.as_str())),
+                ("HTTPS_PROXY", None),
+                ("https_proxy", None),
+                ("ALL_PROXY", None),
+                ("all_proxy", None),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ],
+        )
+        .await;
+        let (admin, _, env_id) = complete_setup(&server).await;
+        // Stored directly: the write-time check refuses the name when the
+        // setting is off, as tested above. Delivery must refuse it too.
+        let pool = sqlx::PgPool::connect(&db).await.unwrap();
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO webhooks (environment_id, name, url) VALUES ($1::uuid, 'via-proxy', $2) RETURNING id::text",
+        )
+        .bind(&env_id)
+        // `.test` is reserved (RFC 2606): it never resolves for the server,
+        // so only a proxy could deliver it.
+        .bind(format!("http://checkgate-internal.test:{target_port}/hook"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        request(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/environments/{env_id}/flags")),
+            Some(json!({ "key": "egress-proxy", "is_enabled": true })),
+            200,
+        )
+        .await;
+        let mut delivery: Option<(Option<String>, Option<i32>)> = None;
+        for _ in 0..80 {
+            delivery = sqlx::query_as::<_, (Option<String>, Option<i32>)>(
+                "SELECT error, status_code FROM webhook_deliveries WHERE webhook_id = $1::uuid LIMIT 1",
+            )
+            .bind(&id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if delivery.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let proxied = proxy_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let direct = target_hits.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!(
+            "proxy check, WEBHOOK_ALLOW_PRIVATE_TARGETS={allow_private}: delivery {delivery:?}, proxy hits {proxied}, direct hits {direct}"
+        );
+        if allow_private == "false" {
+            assert_eq!(proxied, 0, "the hook went through the proxy");
+            assert_eq!(direct, 0, "the hook reached the receiver");
+            let error = delivery.and_then(|(e, _)| e);
+            assert!(error.is_some(), "the delivery should fail: {error:?}");
+        } else {
+            assert!(
+                proxied >= 1,
+                "default setting: the env proxy is no longer used"
+            );
+        }
+    }
+}
+
 // ── N2 ───────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
