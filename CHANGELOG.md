@@ -141,6 +141,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- **Server:** the per-client login allowance groups IPv6 addresses by /64, as
+  the rate limits already do; keyed on the full address, one IPv6 host could
+  act as many clients and reach the per-account ceiling alone (#90).
+- **Server:** a stream opened with a personal access token closes at its next
+  access recheck once the token is revoked (#89).
+- **Server:** with `WEBHOOK_ALLOW_PRIVATE_TARGETS=false`, webhook and
+  integration deliveries ignore `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, which
+  would otherwise resolve destination names outside Checkgate's checks; the
+  setting also refuses IPv4-compatible and 6to4 forms of private addresses,
+  the local-use NAT64 prefix `64:ff9b:1::/48` and site-local `fec0::/10`
+  (#91). The default is unchanged: proxies from the environment are honoured.
+- **Dependencies:** `cookie` 0.18.3 (RUSTSEC-2026-0594: private cookie nonces
+  could repeat in forked processes) and `url` 2.5.9 (RUSTSEC-2026-0592: stack
+  overflow in `Url::origin()` on nested `blob:` URLs).
 - **Server:** removing a project member closes that user's open `/stream`
   connections for the project on every instance, through Redis, and nobody
   else's. Session- and token-authenticated streams also re-check their user's
