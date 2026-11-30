@@ -71,6 +71,98 @@ pub(crate) fn delivery_client() -> reqwest::Client {
 pub(crate) const DESTINATION_REFUSED: &str =
     "destination refused: link-local or unspecified address";
 
+/// The same, when `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses private and
+/// loopback ranges as well.
+pub(crate) const DESTINATION_REFUSED_PRIVATE: &str =
+    "destination refused: link-local, unspecified, loopback or private address";
+
+/// The reason recorded for a refused destination under the current policy.
+pub(crate) fn destination_refused_reason() -> &'static str {
+    if EgressPolicy::current().allow_private {
+        DESTINATION_REFUSED
+    } else {
+        DESTINATION_REFUSED_PRIVATE
+    }
+}
+
+/// Which destinations webhooks and integrations may reach, beyond the
+/// always-refused link-local and unspecified addresses
+/// (`WEBHOOK_ALLOW_PRIVATE_TARGETS`, default `true`: unchanged behaviour).
+///
+/// With `allow_private = false`, loopback (`127.0.0.0/8`, `::1`, the name
+/// `localhost`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT
+/// (`100.64.0.0/10`) and IPv6 ULA (`fc00::/7`) are refused too, including
+/// their IPv4-mapped (`::ffff:a.b.c.d`) and NAT64 (`64:ff9b::a.b.c.d`)
+/// spellings, on create/patch and in the connect-time resolver alike. It is
+/// defence in depth, not a substitute for egress rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressPolicy {
+    pub allow_private: bool,
+}
+
+impl Default for EgressPolicy {
+    fn default() -> Self {
+        Self {
+            allow_private: true,
+        }
+    }
+}
+
+static EGRESS_POLICY: std::sync::OnceLock<EgressPolicy> = std::sync::OnceLock::new();
+
+impl EgressPolicy {
+    /// Reads and validates `WEBHOOK_ALLOW_PRIVATE_TARGETS`; call once at startup.
+    pub fn init_from_env() -> Result<Self, String> {
+        let policy = Self::parse(
+            std::env::var("WEBHOOK_ALLOW_PRIVATE_TARGETS")
+                .ok()
+                .as_deref(),
+        )?;
+        Ok(*EGRESS_POLICY.get_or_init(|| policy))
+    }
+
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        let allow_private = match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                return Err(format!(
+                    "WEBHOOK_ALLOW_PRIVATE_TARGETS must be true or false, got {other:?}"
+                ));
+            }
+        };
+        Ok(Self { allow_private })
+    }
+
+    pub(crate) fn current() -> Self {
+        EGRESS_POLICY.get().copied().unwrap_or_default()
+    }
+}
+
+/// Loopback, RFC 1918, CGNAT or IPv6 ULA (after unwrapping IPv4-mapped and
+/// NAT64 forms).
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return private_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = seg {
+                let [a, b] = hi.to_be_bytes();
+                let [c, d] = lo.to_be_bytes();
+                return private_ip(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+            }
+            v6.is_loopback() || seg.first().is_some_and(|s| s & 0xfe00 == 0xfc00)
+        }
+    }
+}
+
 /// AWS's IPv6 instance metadata endpoint (`fd00:ec2::254`).
 const AWS_METADATA_V6: std::net::Ipv6Addr =
     std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -78,14 +170,19 @@ const AWS_METADATA_V6: std::net::Ipv6Addr =
 /// Addresses no webhook or integration may reach: link-local (where cloud
 /// metadata services answer, `169.254.169.254` and `fe80::/10`), AWS's IPv6
 /// metadata address, and the unspecified address `0.0.0.0/8` / `::` (which
-/// reaches the server's own host). Loopback and private ranges stay allowed:
-/// self-hosted operators deliver to internal receivers on purpose.
-pub(crate) fn refused_ip(ip: std::net::IpAddr) -> bool {
+/// reaches the server's own host). Loopback and private ranges stay allowed
+/// unless [`EgressPolicy`] refuses them: by default, self-hosted operators
+/// deliver to internal receivers on purpose.
+fn refused_ip_under(ip: std::net::IpAddr, policy: EgressPolicy) -> bool {
+    (!policy.allow_private && private_ip(ip)) || always_refused_ip(ip)
+}
+
+fn always_refused_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => v4.is_link_local() || matches!(v4.octets(), [0, ..]),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => refused_ip(IpAddr::V4(v4)),
+            Some(v4) => always_refused_ip(IpAddr::V4(v4)),
             None => v6.is_unspecified() || v6.is_unicast_link_local() || v6 == AWS_METADATA_V6,
         },
     }
@@ -96,15 +193,28 @@ pub(crate) fn refused_ip(ip: std::net::IpAddr) -> bool {
 /// an IP literal, so literals are checked here, on write and before sending.
 /// The URL parser normalizes alternative IPv4 spellings (`0xa9fea9fe`,
 /// `2852039166`) to the address they denote.
+///
+/// When private targets are refused, the name `localhost` (and any
+/// `*.localhost`, which resolvers map to loopback) is refused here too, so
+/// the obvious case fails on write rather than only at delivery.
 pub(crate) fn refused_destination(url: &str) -> bool {
+    refused_destination_under(url, EgressPolicy::current())
+}
+
+fn refused_destination_under(url: &str, policy: EgressPolicy) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
     // `host_str` is the parsed, normalized host: dotted IPv4, bracketed IPv6.
-    url.host_str()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-        .is_some_and(refused_ip)
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return refused_ip_under(ip, policy);
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !policy.allow_private && (host == "localhost" || host.ends_with(".localhost"))
 }
 
 /// Resolves delivery hostnames and drops refused addresses; a name that only
@@ -120,12 +230,24 @@ impl reqwest::dns::Resolve for DestinationFilter {
 async fn resolve_allowed(
     host: String,
 ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    resolve_allowed_under(host, EgressPolicy::current()).await
+}
+
+async fn resolve_allowed_under(
+    host: String,
+    policy: EgressPolicy,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
     let allowed: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
         .await?
-        .filter(|addr| !refused_ip(addr.ip()))
+        .filter(|addr| !refused_ip_under(addr.ip(), policy))
         .collect();
     if allowed.is_empty() {
-        return Err(DESTINATION_REFUSED.into());
+        return Err(if policy.allow_private {
+            DESTINATION_REFUSED
+        } else {
+            DESTINATION_REFUSED_PRIVATE
+        }
+        .into());
     }
     Ok(Box::new(allowed.into_iter()))
 }
@@ -204,7 +326,8 @@ async fn deliver_with_retry(
         // Stored before this check existed; never retried.
         warn!(
             webhook_id,
-            "Webhook destination refused (link-local or unspecified address)"
+            reason = destination_refused_reason(),
+            "Webhook destination refused"
         );
         log_delivery(
             &state.db,
@@ -212,7 +335,7 @@ async fn deliver_with_retry(
             payload,
             None,
             None,
-            Some(DESTINATION_REFUSED),
+            Some(destination_refused_reason()),
         )
         .await;
         return;
@@ -409,6 +532,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_targets_are_refused_only_when_the_policy_says_so() {
+        let allow = EgressPolicy {
+            allow_private: true,
+        };
+        let refuse = EgressPolicy {
+            allow_private: false,
+        };
+        let private = [
+            "http://127.0.0.1:8080/hook",
+            "http://127.9.9.9/",
+            "http://[::1]/hook",
+            "http://localhost/hook",
+            "http://LOCALHOST./hook",
+            "https://api.localhost/hook",
+            "http://10.0.0.5/hook",
+            "http://172.16.0.1/hook",
+            "http://172.31.255.255/hook",
+            "http://192.168.1.10/hook",
+            "https://100.64.0.1/",
+            "https://100.127.255.254/",
+            "https://[fc00::1]/",
+            "https://[fd12:3456::1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[64:ff9b::a00:1]/", // NAT64 of 10.0.0.1
+            "http://2130706433/",        // 127.0.0.1 as one decimal number
+            "http://0x0a000001/",        // 10.0.0.1 in hexadecimal
+        ];
+        for url in private {
+            assert!(
+                !refused_destination_under(url, allow),
+                "allowed by default: {url}"
+            );
+            assert!(
+                refused_destination_under(url, refuse),
+                "refused when off: {url}"
+            );
+        }
+        for url in [
+            "https://hooks.slack.com/services/T/B/x",
+            "https://100.63.255.255/", // just below CGNAT
+            "https://100.128.0.1/",    // just above
+            "https://172.32.0.1/",     // just above 172.16/12
+            "https://[fe00::1]/",      // outside fc00::/7 (and not link-local)
+            "https://[2001:db8::1]/",
+            "https://notlocalhost.example/",
+            "https://8.8.8.8/",
+        ] {
+            assert!(!refused_destination_under(url, refuse), "public: {url}");
+        }
+        // Link-local stays refused under both settings.
+        for policy in [allow, refuse] {
+            assert!(refused_destination_under("http://169.254.169.254/", policy));
+            assert!(refused_destination_under("https://[fe80::1]/", policy));
+        }
+    }
+
+    #[test]
+    fn egress_policy_parses_strictly() {
+        let parse = |v| EgressPolicy::parse(v).map(|p| p.allow_private);
+        assert_eq!(parse(None), Ok(true));
+        assert_eq!(parse(Some("")), Ok(true));
+        assert_eq!(parse(Some("TRUE")), Ok(true));
+        assert_eq!(parse(Some("false")), Ok(false));
+        assert_eq!(parse(Some("0")), Ok(false));
+        assert!(parse(Some("no")).is_err());
+    }
+
     #[tokio::test]
     async fn hostnames_resolving_only_to_refused_addresses_fail_to_connect() {
         use reqwest::dns::Resolve;
@@ -421,5 +613,27 @@ mod tests {
         assert_eq!(err, DESTINATION_REFUSED);
         let addrs: Vec<_> = resolve("127.0.0.1").await.unwrap().collect();
         assert_eq!(addrs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_resolver_drops_private_addresses_when_the_policy_refuses_them() {
+        let refuse = EgressPolicy {
+            allow_private: false,
+        };
+        // `localhost` resolves locally (hosts file), to loopback only: with
+        // private targets refused, nothing is left to connect to.
+        for host in ["localhost", "127.0.0.1", "10.0.0.1", "::ffff:192.168.0.1"] {
+            let err = match resolve_allowed_under(host.into(), refuse).await {
+                Ok(_) => panic!("{host} must not resolve when private targets are refused"),
+                Err(e) => e.to_string(),
+            };
+            assert_eq!(err, DESTINATION_REFUSED_PRIVATE, "{host}");
+        }
+        let allow = EgressPolicy::default();
+        assert!(
+            resolve_allowed_under("localhost".into(), allow)
+                .await
+                .is_ok()
+        );
     }
 }
