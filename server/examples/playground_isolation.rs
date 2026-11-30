@@ -195,6 +195,7 @@ async fn seed(a: &Args, admin: &reqwest::Client) {
 }
 
 struct Round {
+    reconnects: u64,
     snapshot_ms: Vec<f64>,
     propagation_ms: Vec<f64>,
     playground_ok: u64,
@@ -206,63 +207,81 @@ async fn round(a: &Args, admin: &reqwest::Client, with_playground: bool, nonce_b
     let stop = Arc::new(AtomicBool::new(false));
     let sdk = reqwest::Client::new();
 
-    // SSE streams; each records the arrival of every probe nonce.
-    let sent: Arc<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = Arc::default();
+    // SSE streams; each records the arrival of every probe nonce. A stream
+    // the server ends (a resync, say) reconnects, as an SDK would, and is
+    // counted.
+    let sent: Arc<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> = Arc::default();
     let arrivals: Arc<std::sync::Mutex<Vec<f64>>> = Arc::default();
+    let reconnects = Arc::new(AtomicU64::new(0));
+    let ready = Arc::new(tokio::sync::Barrier::new(a.streams + 1));
     let mut streams = Vec::new();
     for _ in 0..a.streams {
-        let mut resp = sdk
-            .get(format!("{}/stream", a.url))
-            .bearer_auth(&a.sdk_key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        // Wait for the bootstrap to finish.
-        let mut seen = String::new();
-        while !seen.contains("event: ready") {
-            let chunk = resp.chunk().await.unwrap().unwrap();
-            seen.push_str(&String::from_utf8_lossy(&chunk));
-            if seen.len() > 64 {
-                let keep = seen.len() - 64;
-                seen.drain(..keep);
-            }
-        }
+        let (sdk, url, key) = (sdk.clone(), format!("{}/stream", a.url), a.sdk_key.clone());
         let (sent, arrivals, stop) = (Arc::clone(&sent), Arc::clone(&arrivals), Arc::clone(&stop));
+        let (reconnects, ready) = (Arc::clone(&reconnects), Arc::clone(&ready));
         streams.push(tokio::spawn(async move {
-            let mut tail = String::new();
+            let mut first = true;
+            let mut newest: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
-                let Ok(Ok(Some(chunk))) =
-                    tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await
-                else {
+                let Ok(mut resp) = sdk.get(&url).bearer_auth(&key).send().await else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
-                let now = Instant::now();
-                tail.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(at) = tail.find("probe-nonce-") {
-                    let rest = &tail[at + 12..];
-                    let end = rest
-                        .find(|c: char| !c.is_ascii_digit())
-                        .unwrap_or(rest.len());
-                    if end == rest.len() {
-                        break; // nonce split across chunks
+                let mut tail = String::new();
+                let mut bootstrapped = false;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    let nonce = rest[..end].to_string();
-                    if let Some(t) = sent.lock().unwrap().get(&nonce) {
-                        arrivals
-                            .lock()
-                            .unwrap()
-                            .push(now.duration_since(*t).as_secs_f64() * 1e3);
+                    let chunk = match tokio::time::timeout(Duration::from_millis(500), resp.chunk())
+                        .await
+                    {
+                        Err(_) => continue,
+                        Ok(Ok(Some(chunk))) => chunk,
+                        Ok(_) => break, // ended or failed: reconnect
+                    };
+                    let now = Instant::now();
+                    tail.push_str(&String::from_utf8_lossy(&chunk));
+                    if !bootstrapped && tail.contains("event: ready") {
+                        bootstrapped = true;
+                        if first {
+                            first = false;
+                            ready.wait().await;
+                        }
                     }
-                    tail.drain(..at + 12 + end);
+                    while let Some(at) = tail.find("probe-nonce-") {
+                        let rest = &tail[at + 12..];
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_digit())
+                            .unwrap_or(rest.len());
+                        if end == rest.len() {
+                            break; // nonce split across chunks
+                        }
+                        if let Ok(n) = rest[..end].parse::<u64>()
+                            && n > newest
+                        {
+                            newest = n;
+                            if let Some(t) = sent.lock().unwrap().get(&n) {
+                                arrivals
+                                    .lock()
+                                    .unwrap()
+                                    .push(now.duration_since(*t).as_secs_f64() * 1e3);
+                            }
+                        }
+                        tail.drain(..at + 12 + end);
+                    }
+                    if tail.len() > 4096 {
+                        let keep = tail.len() - 64;
+                        tail.drain(..keep);
+                    }
                 }
-                if tail.len() > 4096 {
-                    let keep = tail.len() - 64;
-                    tail.drain(..keep);
-                }
+                reconnects.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }));
     }
+    // Every stream has bootstrapped once before measuring.
+    ready.wait().await;
 
     // Snapshot closed loops.
     let snapshot_ms: Arc<std::sync::Mutex<Vec<f64>>> = Arc::default();
@@ -330,7 +349,7 @@ async fn round(a: &Args, admin: &reqwest::Client, with_playground: bool, nonce_b
         let nonce = n.to_string();
         // From the start of the write: an event can arrive before the PATCH
         // response does.
-        sent.lock().unwrap().insert(nonce.clone(), Instant::now());
+        sent.lock().unwrap().insert(n, Instant::now());
         let r = admin
             .patch(&patch_url)
             .json(&json!({ "description": format!("probe-nonce-{nonce}") }))
@@ -350,6 +369,7 @@ async fn round(a: &Args, admin: &reqwest::Client, with_playground: bool, nonce_b
         s.abort();
     }
     let probes = sent.lock().unwrap().len();
+    let reconnects = reconnects.load(Ordering::Relaxed);
     let propagation_ms = std::mem::take(&mut *arrivals.lock().unwrap());
     let expected = probes * a.streams;
     if propagation_ms.len() < expected {
@@ -359,6 +379,7 @@ async fn round(a: &Args, admin: &reqwest::Client, with_playground: bool, nonce_b
         );
     }
     Round {
+        reconnects,
         snapshot_ms: std::mem::take(&mut *snapshot_ms.lock().unwrap()),
         propagation_ms,
         playground_ok: counts[0].load(Ordering::Relaxed),
@@ -390,6 +411,7 @@ async fn main() {
                 "playground_load": with,
                 "snapshot": summary(res.snapshot_ms.clone()),
                 "propagation": summary(res.propagation_ms.clone()),
+                "stream_reconnects": res.reconnects,
                 "playground": { "ok": res.playground_ok, "busy": res.playground_busy, "other": res.playground_other },
             });
             eprintln!("  {entry}");
