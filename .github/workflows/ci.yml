@@ -889,13 +889,17 @@ jobs:
       - name: Build and install the wheel
         run: |
           python -m venv sdks/python/.venv
-          sdks/python/.venv/bin/pip install "maturin>=1.9.4,<2" pytest
+          sdks/python/.venv/bin/pip install "maturin>=1.9.4,<2" pytest gunicorn django flask
           sdks/python/.venv/bin/maturin build --release --manifest-path sdks/python/Cargo.toml --out dist-python
           sdks/python/.venv/bin/pip install dist-python/*.whl
 
       # Unit tests, the shared evaluation vectors, the sync state machine
-      # against a local fake server, concurrency and fork safety.
+      # against a local fake server, concurrency and fork safety, and the
+      # Django and Flask examples under gunicorn --preload (which need the
+      # frameworks: not skipped here).
       - name: Tests
+        env:
+          CHECKGATE_REQUIRE_EXAMPLES: "1"
         run: sdks/python/.venv/bin/python -m pytest sdks/python/tests -q
 
       # The shared SSE fault-injection suite (sdks/conformance), driving the
