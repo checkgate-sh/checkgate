@@ -22,6 +22,9 @@
 //! - #89: removing a project member closes that user's open streams for the
 //!   project on every instance (and only theirs); a lost signal is caught by
 //!   the stream's periodic access recheck.
+//! - #90: login lockout is keyed on client and email: one client's failures
+//!   do not lock another client out, and a per-account ceiling still bounds
+//!   the passwords checked per window.
 
 mod common;
 
@@ -585,4 +588,99 @@ async fn concurrent_failed_logins_cannot_exceed_the_lockout_limit() {
         "{statuses:?}"
     );
     assert_eq!(locked, 429, "the account is locked after the burst");
+}
+
+// ── #90 ──────────────────────────────────────────────────────────────────────
+
+/// A client that presents as `ip` to a server trusting 127.0.0.1 as a proxy.
+fn client_from(ip: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("X-Checkgate-Request", "true".parse().unwrap());
+    headers.insert("X-Forwarded-For", ip.parse().unwrap());
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+async fn try_login(client: &reqwest::Client, url: &str, password: &str) -> (u16, Value) {
+    let r = client
+        .post(url)
+        .json(&json!({ "email": ADMIN_EMAIL, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn one_clients_failures_do_not_lock_out_another_client() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_sec_90").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("TRUSTED_PROXIES", Some("127.0.0.1")),
+            ("LOGIN_MAX_FAILURES_PER_ACCOUNT", Some("12")),
+        ],
+    )
+    .await;
+    complete_setup(&server).await;
+    let login = server.url("/api/auth/login");
+    let attacker = client_from("203.0.113.7");
+    let user = client_from("198.51.100.20");
+
+    // Client A: the sequential semantics are those of 0.2.0, per client.
+    for expected_remaining in [4, 3, 2, 1] {
+        let (status, body) = try_login(&attacker, &login, "wrong-password").await;
+        assert_eq!(status, 401);
+        assert_eq!(body["attempts_remaining"], expected_remaining);
+    }
+    let (status, _) = try_login(&attacker, &login, "wrong-password").await;
+    assert_eq!(status, 429, "the fifth failure locks client A out");
+    let (status, body) = try_login(&attacker, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429, "A stays locked, even with the right password");
+    assert!(body["retry_after_seconds"].as_i64().unwrap() > 0);
+
+    // Client B is unaffected: full allowance, and the right password works.
+    let (status, body) = try_login(&user, &login, "wrong-password").await;
+    assert_eq!(
+        (status, body["attempts_remaining"].as_i64()),
+        (401, Some(4))
+    );
+    let (status, _) = try_login(&user, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 200, "client B logs in while A is locked out");
+    // B's success clears only B's failures; A is still locked.
+    let (status, _) = try_login(&attacker, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429);
+
+    // The per-account ceiling (12 here) still bounds the passwords checked
+    // across many clients: 5 (A) + 5 + 2 more from new clients reach it, and
+    // then every client, B included, is refused.
+    for i in 0..7 {
+        let (status, _) = try_login(&client_from(&format!("192.0.2.{i}")), &login, "nope").await;
+        assert!(status == 401 || status == 429, "{status}");
+    }
+    let (status, body) = try_login(&user, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429, "account ceiling reached: {body}");
+    let checked = server
+        .log()
+        .matches("Login failed: invalid credentials")
+        .count();
+    // 5 (A) + 1 (B, then cleared by B's success) + 7 others = 13 checked;
+    // the failures standing in the window never exceed the ceiling.
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let standing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_attempts WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(checked, 13, "every password check accounted for");
+    assert!(
+        standing <= 12,
+        "failures in the window bounded by the ceiling: {standing}"
+    );
 }

@@ -200,6 +200,8 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `TRUSTED_PROXIES` | _(none)_ | IPs/CIDRs whose forwarding header is believed (see [Rate limits](#rate-limits)) |
 | `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | Header trusted proxies set: `x-forwarded-for`, or `forwarded` (RFC 7239). Only one is ever read. |
 | `RATE_LIMIT_AUTH_PER_MINUTE` | `20` | Per-client login/setup budget; `0` disables |
+| `LOGIN_MAX_FAILURES_PER_CLIENT` | `5` | Failed logins for one account from one client address per 10 minutes before that client is locked out of it (see [Login lockout](#login-lockout)) |
+| `LOGIN_MAX_FAILURES_PER_ACCOUNT` | `50` | Failed logins for one account from all clients per 10 minutes before the account is locked for everyone; at least the per-client value |
 | `RATE_LIMIT_API_PER_MINUTE` | `300` | Per-client REST API budget; `0` disables |
 | `RATE_LIMIT_SDK_PER_MINUTE` | `600` | Per-client `/flags/snapshot` budget; `0` disables |
 | `RATE_LIMIT_SSE_PER_MINUTE` | `120` | Per-client SSE connection budget; `0` disables |
@@ -303,6 +305,41 @@ Ingestion also has a [quota per SDK key](#per-key-ingest-quota), which holds
 however many addresses use the key.
 Limiter state holds only recently active clients (IPv6 clients are grouped by
 /64) and is pruned every minute.
+
+### Login lockout
+
+Failed password logins are counted per account (the normalized email) over a
+10-minute window, in two scopes, on top of the per-client
+`RATE_LIMIT_AUTH_PER_MINUTE` budget:
+
+- **Per client** (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5): reaching it
+  locks *that client address* out of *that account* for 15 minutes from its
+  oldest failure in the window. Other clients — the legitimate user on their
+  own network — can still sign in. A successful login clears that client's
+  failures only.
+- **Per account** (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50): failures
+  from all clients together. It bounds how many passwords anyone can test
+  against one account per window, however many addresses they use, and
+  reaching it locks the account for every client until failures leave the
+  window.
+
+Both limits are enforced atomically, so concurrent attempts cannot exceed
+them. Responses do not say whether the account exists, and
+`attempts_remaining` reports only the calling client's own allowance.
+
+**Trade-off.** The per-account ceiling is what still lets an attacker who
+controls many addresses (at least ceiling ÷ per-client, 10 by default) lock a
+legitimate user out for a while. Since 0.2.1 a single client can no longer do
+that; a distributed one still can. Raising the ceiling makes that harder and
+allows more guesses per window; Checkgate does not claim full resistance to
+lockout as a denial of service. Use long, unique passwords (or put the
+dashboard behind your identity-aware proxy) for accounts that are likely
+targets.
+
+**Behind a proxy**, set [`TRUSTED_PROXIES`](#behind-a-reverse-proxy-or-load-balancer) so each client
+is identified by its own address. Without it every client shares the proxy's
+address, and the per-client limit behaves like the per-account limit of
+0.2.0 (five failures lock the account for everyone).
 
 ### Per-key ingest quota
 

@@ -89,7 +89,11 @@ Sets an `HttpOnly` `SameSite=Strict` session cookie valid for 7 days. The server
 }
 ```
 
-**Response** `429 Too Many Requests` — account locked after 5 failures in 10 minutes.
+**Response** `429 Too Many Requests` — this client is locked out of the account after
+`LOGIN_MAX_FAILURES_PER_CLIENT` (default 5) failures in 10 minutes, or the account is locked
+for every client after `LOGIN_MAX_FAILURES_PER_ACCOUNT` (default 50); see
+[Login lockout](./self-hosting.md#login-lockout). `attempts_remaining` counts the calling
+client's own failures only.
 
 ```json
 {
