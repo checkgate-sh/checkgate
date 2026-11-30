@@ -405,6 +405,12 @@ DELETE /api/projects/{project_id}/members/{user_id}
 
 **Response** `204 No Content`
 
+Since 0.2.1, the removed user's open `/stream` connections (session or personal access
+token) that cover the project close on every instance, through Redis; nobody else's streams
+are affected. If Redis does not deliver the signal, each stream also re-checks its user's
+access every `SSE_SESSION_RECHECK_SECS` (default 30) and closes then. A reconnect is
+authorized again: a user left with access to no environment gets `403`.
+
 ---
 
 ## Environments
@@ -2141,7 +2147,8 @@ Servers before 0.1.31 sent the comment `: keep-alive-text` every 15 s instead.
 ### Errors
 
 `401` (unknown or revoked key) and `403` (key not allowed here) mean the key itself is
-rejected: retrying does not help, and the SDKs stop. `503` (instance draining, at
+rejected: retrying does not help, and the SDKs stop. A session or personal access token
+whose user can read no environment also gets `403` (since 0.2.1). `503` (instance draining, at
 `SSE_MAX_CONNECTIONS`, or bootstrap queue full) carries `Retry-After`; retry with backoff.
 
 ### Reconnection
