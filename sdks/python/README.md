@@ -90,10 +90,36 @@ directly from async handlers.
 | `connect_timeout_ms` | `30000` | A stream that has not sent `connected` within this time is abandoned and retried |
 | `stream_idle_timeout_ms` | `None` | A connected stream silent this long is replaced. `None`: 3 × the heartbeat interval the server announces (no idle timeout against servers older than 0.1.31, which announce none); `0` disables |
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
+| `max_stream_backlog_bytes` | `67108864` (64 MiB) | Most bytes of received stream events waiting for (or in) processing; at least 1 MiB. See "Stream backlog" below |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` and `set_item(key, value)` |
 
 Invalid values raise `ValueError` (or `TypeError` for a `storage` without
 those two methods) from the constructor.
+
+### Stream backlog
+
+The stream is read on its own thread and applied on the sync thread. If
+events arrive faster than the client applies them (a misbehaving server or
+network path, or a process too busy to keep up), the events waiting in
+between are capped at `max_stream_backlog_bytes`: each counts its decoded
+size plus a small fixed overhead, from the moment it is read until it has
+been applied (and its `on_change` callbacks have run). A partly received
+event is not counted; one event is at most 16 MiB.
+
+When an event does not fit, the client stops reading that stream for up to
+250 ms (so TCP flow control slows the server down) while the backlog drains.
+If it still does not fit, the client drops the stream and the events still
+waiting, and reconnects with the usual backoff. The new stream's replay
+brings the flags up to date from what the client holds: flags already
+applied stay in place, and no change is applied out of order or from the
+dropped connection. A single event larger than the whole budget is accepted
+when nothing else is waiting, so one large flag cannot make every reconnect
+fail.
+
+A dropped stream shows in `get_health()` as a reconnect (`reconnect_count`)
+and as `last_error` with `kind` `"network"` and a message naming
+`max_stream_backlog_bytes`, and it is logged as a warning on the `checkgate`
+logger.
 
 ## API overview
 

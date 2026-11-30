@@ -102,3 +102,6 @@ class Loop:
                 fn()
             except Exception:  # a bug in a task must not end syncing
                 log.exception("[Checkgate] internal task failed")
+            # Do not keep the task (and the stream event it may carry) alive
+            # while waiting for the next one.
+            del fn

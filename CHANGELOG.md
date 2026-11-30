@@ -5,6 +5,18 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- **Python SDK: the stream's event backlog is bounded** (#74). Events read
+  from the stream but not yet applied were queued without limit, so a server
+  or network path sending faster than the client applied them could grow
+  memory without bound. A new `max_stream_backlog_bytes` option (default
+  64 MiB) caps them; a stream that stays over it is dropped and the client
+  reconnects, resuming from the flags it holds (nothing applied out of order).
+  `get_health()` reports it as a reconnect and a `network` `last_error`.
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local

@@ -73,6 +73,7 @@ microseconds and does no I/O, so call it directly from async handlers.
 | `connect_timeout_ms` | `30000` | A stream that sends no `connected` event in this time is abandoned and retried |
 | `stream_idle_timeout_ms` | 3 × heartbeat | A connected stream silent this long is replaced; `0` disables |
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
+| `max_stream_backlog_bytes` | 64 MiB | Most bytes of received stream events waiting to be applied (at least 1 MiB). A stream that stays over it for 250 ms is dropped and the client reconnects; reported in `get_health()` as a reconnect and a `network` `last_error`. Since 0.2.1 |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` / `set_item(key, value)` |
 
 ### Evaluating flags

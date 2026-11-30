@@ -49,7 +49,7 @@ from ._revisions import (
     parse_snapshot,
 )
 from ._storage import Storage, cache_namespace
-from ._transport import Endpoint, PollRequest, Request, StreamRequest
+from ._transport import DEFAULT_MAX_STREAM_BACKLOG_BYTES, Endpoint, PollRequest, Request, StreamRequest
 
 __version__ = "0.2.0"
 
@@ -65,6 +65,9 @@ AUTH_FAILURE_STATUSES = frozenset({401, 403})
 #: A healthy stream is never silent for longer than the server's heartbeat
 #: interval; it is declared dead after this many intervals without an event.
 IDLE_HEARTBEATS = 3
+
+#: Smallest accepted ``max_stream_backlog_bytes``.
+MIN_STREAM_BACKLOG_BYTES = 1024 * 1024
 
 #: Stream events that prove a stream alive (what the Node client listens to).
 _KNOWN_EVENTS = frozenset({"connected", "heartbeat", "ready", "update"})
@@ -246,6 +249,14 @@ class CheckgateClient:
             interval the server announces; no idle timeout against servers
             older than 0.1.31. ``0`` disables it.
         request_timeout_ms: Socket timeout of a poll request.
+        max_stream_backlog_bytes: Most bytes of received stream events that
+            may wait for (or be in) processing on the sync thread (default
+            64 MiB, at least 1 MiB). A stream whose events arrive faster than
+            the client applies them is paused when over this, and dropped if
+            it still is 250 ms later; the client then reconnects, and the new
+            stream's replay brings it up to date from the flags it holds.
+            Reported in ``get_health()`` (a reconnect and a ``network``
+            ``last_error``).
         storage: Optional persistence adapter (``get_item``/``set_item``, e.g.
             ``FileStorage``): the last flag set is saved and loaded on the next
             start, so flags evaluate before or without a connection.
@@ -264,6 +275,7 @@ class CheckgateClient:
         stream_idle_timeout_ms: Optional[float] = None,
         request_timeout_ms: float = 30000,
         storage: Optional[Storage] = None,
+        max_stream_backlog_bytes: int = DEFAULT_MAX_STREAM_BACKLOG_BYTES,
     ) -> None:
         for name, value in (
             ("reconnect_delay_ms", reconnect_delay_ms),
@@ -281,6 +293,9 @@ class CheckgateClient:
             # Infinity used to pass and then stop the sync thread for good
             # (a timer beyond threading.TIMEOUT_MAX): 0 disables the timeout.
             raise ValueError(f"stream_idle_timeout_ms must be 0 (disabled) to {MAX_DELAY_MS}, or None")
+        if (not isinstance(max_stream_backlog_bytes, int) or isinstance(max_stream_backlog_bytes, bool)
+                or max_stream_backlog_bytes < MIN_STREAM_BACKLOG_BYTES):
+            raise ValueError(f"max_stream_backlog_bytes must be an int of at least {MIN_STREAM_BACKLOG_BYTES}")
         if storage is not None and not isinstance(storage, Storage):
             raise TypeError("storage must have get_item(key) and set_item(key, value)")
 
@@ -296,6 +311,7 @@ class CheckgateClient:
         self.connect_timeout_ms = float(connect_timeout_ms)
         self.stream_idle_timeout_ms = stream_idle_timeout_ms
         self.request_timeout_ms = float(request_timeout_ms)
+        self.max_stream_backlog_bytes = max_stream_backlog_bytes
 
         self._epoch = _ForkEpoch.value
         self._engine = _core.Engine()
@@ -788,9 +804,22 @@ class CheckgateClient:
         holder: list[StreamRequest] = []
 
         def report(kind: str, *args: Any) -> None:
-            self._soon(lambda: self._on_stream(holder[0], kind, *args))
+            if kind != "event":
+                self._soon(lambda: self._on_stream(holder[0], kind, *args))
+                return
 
-        stream = StreamRequest(self._endpoint, self._headers, self.connect_timeout_ms / 1000.0, report)
+            # The event's bytes count against the stream's backlog budget
+            # until its task is over (listeners and snapshot write included).
+            def run() -> None:
+                try:
+                    self._task(lambda: self._on_stream(holder[0], kind, *args))
+                finally:
+                    holder[0].release(args[-1])
+
+            self._loop.call_soon(run)
+
+        stream = StreamRequest(self._endpoint, self._headers, self.connect_timeout_ms / 1000.0, report,
+                               self.max_stream_backlog_bytes)
         holder.append(stream)
         self._stream = stream
         # Until "connected" arrives, only the connect deadline applies.
@@ -799,15 +828,28 @@ class CheckgateClient:
         self._spawn(stream.run, "checkgate-stream")
 
     def _on_stream(self, stream: StreamRequest, kind: str, *args: Any) -> None:
-        # Every handler ignores a stream that has been replaced or closed.
+        # Every handler ignores a stream that has been replaced or closed:
+        # each connection is its own StreamRequest, so nothing an older one
+        # queued can be applied once a newer one has started.
         if self._stream is not stream:
             return
         if kind == "event":
-            name, data = args
-            if name not in _KNOWN_EVENTS:
+            name, data, _cost = args
+            # Over its budget: the events it still has queued are dropped
+            # (the overflow report behind them reconnects; the new stream's
+            # replay brings them again).
+            if name not in _KNOWN_EVENTS or stream.overflowed:
                 return
             self._touch()
             getattr(self, f"_on_{name}")(data)
+        elif kind == "overflow":
+            backlog, cost = args
+            log.warning("[Checkgate] Stream events arrive faster than they are applied (%d bytes pending, "
+                        "max_stream_backlog_bytes=%d); dropping the stream and reconnecting.",
+                        backlog + cost, self.max_stream_backlog_bytes)
+            self._record_error("network", f"stream: event backlog over max_stream_backlog_bytes "
+                                          f"({self.max_stream_backlog_bytes}); reconnecting")
+            self._schedule_reconnect()
         elif kind == "status":
             (status,) = args
             if status in AUTH_FAILURE_STATUSES:
