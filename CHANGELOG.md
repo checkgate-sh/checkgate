@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so handlers registered before `setProviderAndWait()` ran twice. The provider
   now leaves the startup READY to the SDK; STALE → READY and ERROR → READY
   (after an `initTimeoutMs` timeout) still emit exactly one READY.
+- **`@checkgate/edge`: `refresh()` keeps the last-known-good snapshot on an
+  invalid body** (#84). After the first load, a body that is not valid JSON,
+  or JSON that is not an array of flag objects, now resolves with
+  `refreshed: false` and an `error` instead of rejecting; a flag the core
+  rejects part-way through a load puts the previous snapshot back. The first
+  load still rejects. Network errors and non-2xx answers are unchanged.
 
 ## [0.2.0] - 2026-11-22
 

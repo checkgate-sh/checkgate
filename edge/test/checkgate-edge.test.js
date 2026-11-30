@@ -42,6 +42,9 @@ function fakeFetch(handler) {
     calls.push({ url, init })
     const r = handler(i, url, init)
     if (r instanceof Error) throw r
+    // `text`: a raw body, parsed by a real Response (so invalid JSON rejects
+    // exactly as it does with the platform fetch).
+    if (r.text !== undefined) return new Response(r.text, { status: r.status ?? 200 })
     return {
       ok: r.ok ?? true,
       status: r.status ?? 200,
@@ -199,6 +202,114 @@ test('a non-2xx first response throws with the status', async () => {
   const fetchImpl = fakeFetch(() => ({ ok: false, status: 401, body: null }))
   const { edge } = make({ fetchImpl })
   await assert.rejects(() => edge.refresh(), /HTTP 401/)
+})
+
+// --- Invalid bodies (#84) ---------------------------------------------------
+
+// Bodies that are not a usable snapshot: not JSON at all, and JSON that is not
+// an array of flag objects.
+const BAD_BODIES = {
+  'a non-JSON body': { text: '<html>502 Bad Gateway</html>' },
+  'a truncated JSON body': { text: '[{"key":"new-homepage","is_ena' },
+  'a JSON object instead of an array': { body: { flags: FLAGS } },
+  'JSON null': { body: null },
+  'an array with a non-object entry': { body: [FLAGS[0], 'oops'] },
+  'an array with an entry without a key': { body: [FLAGS[0], { is_enabled: true }] },
+}
+
+/** Loads FLAGS once, then answers every later request with `bad`. */
+function loadedThen(bad) {
+  let call = 0
+  const fetchImpl = fakeFetch(() => (call++ === 0 ? { body: FLAGS } : bad))
+  return make({ fetchImpl })
+}
+
+function assertLastKnownGood({ edge, core }, loadedAt) {
+  assert.equal(edge.isLoaded, true)
+  assert.equal(edge.flagCount, 2)
+  assert.equal(core.flags.size, 2)
+  assert.equal(edge.lastLoadedAt, loadedAt, 'a rejected body is not a successful load')
+  assert.deepEqual(edge.snapshotFlags(), FLAGS)
+  assert.equal(edge.isEnabled('new-homepage', 'u1'), true)
+  assert.equal(edge.getValue('checkout-color', 'u1', {}, 'green'), 'blue')
+}
+
+for (const [name, bad] of Object.entries(BAD_BODIES)) {
+  test(`refresh() after the first load resolves and keeps last-known-good on ${name}`, async () => {
+    const env = loadedThen(bad)
+    await env.edge.refresh()
+    const loadedAt = env.edge.lastLoadedAt
+    env.clk.advance(31_000)
+    const result = await env.edge.refresh()
+    assert.equal(result.refreshed, false)
+    assert.equal(result.count, 2)
+    assert.ok(result.error instanceof Error, 'the reason is reported in `error`')
+    assertLastKnownGood(env, loadedAt)
+  })
+
+  test(`ensureFresh() after the first load keeps last-known-good on ${name}`, async () => {
+    const env = loadedThen(bad)
+    await env.edge.ensureFresh()
+    const loadedAt = env.edge.lastLoadedAt
+    env.clk.advance(31_000)
+    await env.edge.ensureFresh()
+    assertLastKnownGood(env, loadedAt)
+    assert.equal(env.fetchImpl.calls.length, 2)
+  })
+
+  test(`the first refresh() and ensureFresh() reject on ${name}`, async () => {
+    const { edge, core } = make({ fetchImpl: fakeFetch(() => bad) })
+    await assert.rejects(() => edge.refresh(), /snapshot response was not (valid JSON|a JSON array of flags)/)
+    await assert.rejects(() => edge.ensureFresh(), /snapshot response was not/)
+    assert.equal(edge.isLoaded, false)
+    assert.equal(core.flags.size, 0)
+  })
+}
+
+test('a flag the core rejects mid-load restores the previous snapshot', async () => {
+  const core = fakeCore()
+  const upsert = core.upsertFlag
+  core.upsertFlag = function (json) {
+    if (JSON.parse(json).key === 'poison') throw new Error('invalid flag')
+    upsert.call(this, json)
+  }
+  let call = 0
+  const next = [{ key: 'other', is_enabled: true }, { key: 'poison', is_enabled: true }]
+  const fetchImpl = fakeFetch(() => ({ body: call++ === 0 ? FLAGS : next }))
+  const env = make({ core, fetchImpl })
+  await env.edge.refresh()
+  const loadedAt = env.edge.lastLoadedAt
+  env.clk.advance(31_000)
+  const result = await env.edge.refresh()
+  assert.equal(result.refreshed, false)
+  assert.match(result.error.message, /invalid flag/)
+  assert.equal(core.flags.has('other'), false, 'no half-loaded snapshot')
+  assertLastKnownGood(env, loadedAt)
+})
+
+test('a first snapshot the core rejects fails and leaves the core empty', async () => {
+  const core = fakeCore()
+  const upsert = core.upsertFlag
+  core.upsertFlag = function (json) {
+    if (JSON.parse(json).key === 'poison') throw new Error('invalid flag')
+    upsert.call(this, json)
+  }
+  const fetchImpl = fakeFetch(() => ({ body: [FLAGS[0], { key: 'poison' }] }))
+  const { edge } = make({ core, fetchImpl })
+  await assert.rejects(() => edge.refresh(), /core rejected the snapshot \(invalid flag\)/)
+  assert.equal(edge.isLoaded, false)
+  assert.equal(core.flags.size, 0)
+})
+
+test('network errors and non-2xx answers after the first load are unchanged', async () => {
+  let call = 0
+  const answers = [{ body: FLAGS }, new Error('network down'), { ok: false, status: 503, body: null }]
+  const { edge } = make({ fetchImpl: fakeFetch(() => answers[call++]) })
+  await edge.refresh()
+  const down = await edge.refresh()
+  assert.equal(down.refreshed, false)
+  assert.equal(down.error.message, 'network down')
+  assert.deepEqual(await edge.refresh(), { count: 2, refreshed: false, status: 503 })
 })
 
 // --- Evaluation delegation -------------------------------------------------
