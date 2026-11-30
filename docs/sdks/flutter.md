@@ -93,10 +93,14 @@ final enabled = client.isEnabled(
 );
 ```
 
-### `client.close(): void`
+### `client.close(): Future<void>` <Since v="0.2.1" />
 
-Closes the SSE connection, flushes buffered impressions and events, and resets readiness:
-evaluations return `false` until the next `connect()`.
+Stops the SSE connection and polling at once, sends the buffered impressions and events, and
+closes the HTTP client once they are answered or `closeTimeout` (default 5 seconds) has passed.
+Never fails and is safe to call more than once. Readiness is reset: evaluations return `false`
+until the next `connect()`. Before 0.2.1 `close()` returned `void` and could abort the final
+reports; existing `client.close();` calls still compile — `await` it where the final reports
+matter (for example before the app exits).
 
 ## Usage with Provider
 
