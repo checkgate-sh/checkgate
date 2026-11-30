@@ -33,6 +33,9 @@ reconnects, a polling fallback and the last known flags if the server is unreach
 server, PostgreSQL and Redis on your own infrastructure.
 
 > [!IMPORTANT]
+> Upgrading from 0.2.0 to 0.2.1? No database migration and a rolling upgrade works, but read
+> [Upgrading to 0.2.1](docs/operations/upgrading-to-0-2-1.md): Kubernetes operator users re-apply
+> the CRD, and token Secrets in another namespace are refused by default.
 > Upgrading a 0.1.31 server to 0.2.0? Read [Upgrading to 0.2.0](docs/operations/upgrading-to-0-2-0.md)
 > first: two database migrations, no rolling upgrade, back up the database before you start.
 
@@ -173,7 +176,7 @@ Prices are dated list prices, not a quote. Method, assumptions and sources:
 
 - **Start:** [What is Checkgate?](docs/guide/what-is-checkgate.md) · [Quickstart](docs/guide/quickstart.md) · [Getting started](docs/guide/getting-started.md) · [Core concepts](docs/guide/concepts.md)
 - **Build:** [SDKs](docs/sdks/index.md) · [Integrations](docs/ecosystem/ssr.md) · [REST API and SSE reference](docs/api-reference.md)
-- **Operate:** [Self-hosting](docs/self-hosting.md) · [Upgrading to 0.2.0](docs/operations/upgrading-to-0-2-0.md) · [Reliability](docs/operations/reliability.md) · [Observability](docs/operations/observability.md) · [Production security settings](docs/self-hosting.md#security)
+- **Operate:** [Self-hosting](docs/self-hosting.md) · [Upgrading to 0.2.1](docs/operations/upgrading-to-0-2-1.md) · [Upgrading to 0.2.0](docs/operations/upgrading-to-0-2-0.md) · [Reliability](docs/operations/reliability.md) · [Observability](docs/operations/observability.md) · [Production security settings](docs/self-hosting.md#security)
 - **Project:** [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md)
 
 ## Contributing

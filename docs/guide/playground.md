@@ -6,8 +6,8 @@ description: "See what a Checkgate SDK would answer for a given user and why: ma
 # Evaluation playground <Since v="0.2.0" />
 
 ::: info Needs a 0.2.0 server
-The playground is part of the 0.2.0 server and dashboard; the published 0.1.31 image does not
-have it. The [quickstart](./quickstart) shows how to run 0.2.0 from a checkout.
+The playground is part of the server and dashboard since 0.2.0; 0.1.31 and earlier do not have
+it. The [quickstart](./quickstart) runs the latest published image, which includes it.
 :::
 
 **Playground** in the dashboard sidebar answers one question: *what would an SDK return for

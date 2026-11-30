@@ -251,7 +251,7 @@ export default defineConfig({
         items: [
           { text: `Release notes (v${release.latest})`, link: `${release.repo}/releases/latest` },
           { text: "Changelog", link: `${release.repo}/blob/main/CHANGELOG.md` },
-          ...(release.next ? [{ text: `Upgrading to ${release.next}`, link: "/operations/upgrading-to-0-2-0" }] : []),
+          ...(release.next ? [{ text: `Upgrading to ${release.next}`, link: `/operations/upgrading-to-${release.next.replaceAll(".", "-")}` }] : []),
           { text: "Roadmap", link: "/roadmap" },
         ],
       },

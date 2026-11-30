@@ -52,8 +52,8 @@ SDKs. Check any vendor's current documentation before comparing it with Checkgat
 | Hosting | Self-hosted, Apache 2.0 | Varies |
 
 Checkgate's own limits: experiments are a beta (goal events and a two-proportion significance
-test), React Native's iOS build is not certified, the Flutter SDK ships no compiled engine, and
-several 0.2.0 packages are not published yet — see [Which SDK do I need?](/sdks/#status-by-package).
+test), React Native's iOS build is not certified and the Flutter SDK ships no compiled engine.
+Each package's registry status is in [Which SDK do I need?](/sdks/#status-by-package).
 
 ## What Checkgate Is Not
 
