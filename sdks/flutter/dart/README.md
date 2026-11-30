@@ -4,9 +4,10 @@ Flutter and Dart client for [Checkgate](https://github.com/checkgate-sh/checkgat
 feature flags. Flags are evaluated in-process by Checkgate's Rust engine,
 called through Dart FFI; the client keeps them current over Server-Sent Events.
 
-Current version: **0.2.0**
+Current version: **0.2.1**
 ([changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)).
-The Dart API is the same as in 0.1.31.
+The Dart API is the same as in 0.1.31, except that 0.2.1 adds `closeTimeout` and makes
+`close()` awaitable (`Future<void>`).
 
 > **The package does not bundle a compiled engine.** It contains the Dart
 > client and the engine's Rust source, but no prebuilt library and no Flutter

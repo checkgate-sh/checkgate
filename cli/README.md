@@ -9,7 +9,7 @@ definitions — straight from a running server or a local JSON export — and em
 typed module so a wrong key or a mis-typed value is a **compile error**, not a
 production surprise.
 
-**Current version: 0.2.0.** The commands, options, exit codes and `--json` report are the same
+**Current version: 0.2.1.** The commands, options, exit codes and `--json` report are the same
 as in 0.1.31; only the version changed. What changed across Checkgate:
 [CHANGELOG](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
@@ -156,7 +156,7 @@ cannot share stdout.
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "@checkgate/cli", "version": "0.2.0" },
+  "tool": { "name": "@checkgate/cli", "version": "0.2.1" },
   "command": "typegen",
   "mode": "check",
   "status": "out_of_date",
