@@ -26,6 +26,9 @@ spec:
     - jsonPath: .status.synced
       name: Synced
       type: boolean
+    - jsonPath: .status.pendingChangeRequestId
+      name: Pending Request
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -205,6 +208,35 @@ spec:
                 description: ObservedGeneration is the spec generation last reconciled.
                 format: int64
                 type: integer
+              pendingChangeRequestId:
+                description: |-
+                  PendingChangeRequestID is the Checkgate change request the operator
+                  proposed for the current spec and is waiting on, in an environment that
+                  requires approval. Cleared once the request is approved, rejected or
+                  withdrawn.
+                format: int64
+                type: integer
+              rejectedChangeRequestId:
+                description: |-
+                  RejectedChangeRequestID is the operator's last change request for this
+                  spec that a reviewer rejected. The operator does not propose the same
+                  spec again: change the spec to propose anew.
+                format: int64
+                type: integer
+              rejectedGeneration:
+                description: |-
+                  RejectedGeneration is the spec generation RejectedChangeRequestID was
+                  proposed for.
+                format: int64
+                type: integer
+              requestedBy:
+                description: |-
+                  RequestedBy is the requester the Checkgate server records for the
+                  operator's token (the token owner's email), learned from the server's
+                  reply to the operator's last proposal. Pending change requests for this
+                  flag with this requester are treated as the operator's own: reused when
+                  they match the spec, withdrawn when they do not.
+                type: string
               synced:
                 description: Synced is true when the flag in Checkgate matches this
                   spec.
