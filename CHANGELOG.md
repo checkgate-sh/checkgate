@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   evaluations on other threads are not stalled for a whole encode) and
   written outside it. An older snapshot never overwrites a newer one,
   `close()` flushes a pending write, and writes stay atomic.
+- **Python examples: Django under `gunicorn --preload`, and Flask's gunicorn
+  command** (#86). The Django example created its client in
+  `AppConfig.ready()`, which runs in the gunicorn master with `--preload`, so
+  every worker raised `CheckgateForkError`; it now creates the client on first
+  use in each worker (`flags.get_client()`), connects it in
+  `post_worker_init` and closes it in `worker_exit`. The Django gunicorn
+  settings moved from `examples/gunicorn.conf.py` (which gunicorn loads
+  implicitly, breaking the Flask command run from `examples/`) to
+  `gunicorn_django.conf.py`, next to a new `gunicorn_flask.conf.py`. Both
+  examples are now tested under `gunicorn -w 2 --preload`.
 
 ## [0.2.0] - 2026-11-22
 

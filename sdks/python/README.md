@@ -205,9 +205,11 @@ serving flags that never update.
   each worker imports the app, so creating the client at app startup works
   (one stream per worker).
 - **gunicorn `--preload` / `preload_app = True`**: the app is imported in the
-  master before the fork. Create the client in gunicorn's `post_fork` hook, or
-  lazily on first use (as the Flask example below does), and do not also
-  create it in code that runs in the master.
+  master before the fork. Create the client lazily on first use (as the
+  Django and Flask examples below do), or in a hook that runs in the worker
+  (`post_fork`, or `post_worker_init`, which also works without
+  `--preload`), and do not also create it in code that runs in the master,
+  such as Django's `AppConfig.ready()`.
 - **uWSGI**: the default `lazy-apps = false` loads the app in the master and
   forks. Set `lazy-apps = true`, or create the client in a `@postfork`
   function.
@@ -259,54 +261,86 @@ def checkout(request: Request, user_id: str, plan: str = "free"):
 
 ### Django
 
-Create the client in `AppConfig.ready()` and close it at exit:
+Create the client in the process that uses it, on first use, and not in
+`AppConfig.ready()`: with gunicorn `--preload` (or uWSGI's default
+`lazy-apps = false`) `ready()` runs once in the master, before the workers
+fork, and a client created there raises `CheckgateForkError` in every worker.
 
 ```python
 # myapp/flags.py
 import atexit
+import os
+import threading
 from typing import Optional
 
 from django.conf import settings
 
 from checkgate import CheckgateClient, CheckgateTimeoutError
 
-client: Optional[CheckgateClient] = None
+_lock = threading.Lock()
+_client: Optional[CheckgateClient] = None
+_pid: Optional[int] = None
 
 
-def start() -> CheckgateClient:
-    global client
-    if client is None:
-        client = CheckgateClient(settings.CHECKGATE_URL, settings.CHECKGATE_SDK_KEY)
-        try:
-            client.connect(timeout=5)
-        except CheckgateTimeoutError:
-            pass
-        atexit.register(client.close)
-    return client
+def get_client() -> CheckgateClient:
+    """This process's client, created on first use (after any fork)."""
+    global _client, _pid
+    with _lock:
+        if _client is None or _pid != os.getpid():
+            _client = CheckgateClient(settings.CHECKGATE_URL, settings.CHECKGATE_SDK_KEY)
+            _pid = os.getpid()
+            try:
+                _client.connect(timeout=5)
+            except CheckgateTimeoutError:
+                pass
+            atexit.register(_client.close)
+        return _client
 
 
-# myapp/apps.py
-from django.apps import AppConfig
-
-
-class MyAppConfig(AppConfig):
-    name = "myapp"
-
-    def ready(self) -> None:
-        from . import flags
-
-        flags.start()
+def stop() -> bool:
+    """Closes this process's client, if it has one."""
+    global _client
+    with _lock:
+        client = _client if _pid == os.getpid() else None
+        _client = None
+    if client is not None:
+        client.close()
+    return client is not None
 ```
 
-In views, use `flags.client.is_enabled(...)`. With gunicorn `--preload` or
-uWSGI's default `lazy-apps = false`, `ready()` runs in the master: call
-`flags.start()` from a post-fork hook instead of from `ready()`.
+In views, use `flags.get_client().is_enabled(...)`. To connect when each
+worker starts rather than on its first request, and to close the client on a
+graceful shutdown, use gunicorn hooks (the example's
+`gunicorn_django.conf.py`, which works with and without `--preload`):
+
+```python
+# gunicorn_django.conf.py:  gunicorn -c gunicorn_django.conf.py mysite.wsgi
+preload_app = True
+
+
+def post_worker_init(worker):  # in the worker, after the fork and Django setup
+    from myapp import flags
+
+    flags.get_client()
+
+
+def worker_exit(server, worker):
+    from myapp import flags
+
+    flags.stop()
+```
+
+With uWSGI, call `flags.get_client()` from a `@uwsgidecorators.postfork`
+function.
 
 ### Flask
 
 Flask's `teardown_appcontext` runs after every request, so close the client at
 process exit. Creating it lazily on first use works with or without gunicorn
-`--preload`:
+`--preload`. From `sdks/python/examples`, run the example with
+`gunicorn -w 4 'flask_app:create_app()'`, or with
+`gunicorn -c gunicorn_flask.conf.py 'flask_app:create_app()'` (preloads, and
+closes the client in `worker_exit` on a graceful shutdown):
 
 ```python
 import atexit
@@ -443,6 +477,7 @@ needed):
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install "maturin>=1.9.4,<2" pytest
+.venv/bin/pip install gunicorn django flask   # optional: the example tests under gunicorn
 VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop --release
 .venv/bin/python -m pytest tests -q
 node --test --test-concurrency=1 ../conformance/python.mjs   # SSE fault-injection suite

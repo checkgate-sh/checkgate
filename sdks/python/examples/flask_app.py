@@ -1,9 +1,11 @@
 """Flask: app factory, one client per process, closed at exit.
 
     pip install checkgate flask
-    CHECKGATE_URL=https://flags.example.com CHECKGATE_SDK_KEY=sk_live_... \
-        flask --app flask_app run
-    # or: gunicorn -w 4 'flask_app:create_app()'   (without --preload; see below)
+    export CHECKGATE_URL=https://flags.example.com CHECKGATE_SDK_KEY=sk_live_...
+    flask --app flask_app run
+    # or, from this directory:
+    gunicorn -w 4 'flask_app:create_app()'
+    gunicorn -c gunicorn_flask.conf.py 'flask_app:create_app()'   # --preload, closes on worker exit
 
 Flask's ``teardown_appcontext`` runs after every request, so it is the wrong
 place to close a long-lived client: close it when the process exits. With
@@ -41,6 +43,16 @@ def get_flags() -> CheckgateClient:
                 atexit.register(client.close)
                 app.extensions["checkgate"] = client
     return client
+
+
+def close_flags(app: Flask) -> bool:
+    """Closes the app's client, if this process created one (e.g. from
+    gunicorn's ``worker_exit``). Returns whether it did."""
+    client = app.extensions.pop("checkgate", None)
+    if client is None:
+        return False
+    client.close()
+    return True
 
 
 def create_app() -> Flask:
