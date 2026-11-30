@@ -5,7 +5,7 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-11-30
 
 Stabilization release: security hardening of the server, resource isolation,
 SDK reliability fixes, a Kubernetes operator fix and a core performance fix.
@@ -61,6 +61,11 @@ No breaking API change and no database migration.
   evaluation, so none is included.
 - Performance results for this release have not yet been confirmed on the
   dedicated benchmark host; no new performance figures are published.
+- **Kubernetes operator:** within one namespace, permission to create a
+  `FeatureFlag` still amounts to permission to have that namespace's Secrets
+  sent to a server URL of the author's choosing (see Security). A stricter
+  model is planned for 0.3.0 (#111). Conflict arbitration between two
+  `FeatureFlag` objects for one flag is by age across namespaces (#112).
 
 ### Changed
 
@@ -109,7 +114,6 @@ No breaking API change and no database migration.
   servers on port 0 through the shared harness instead of picking a free port
   and binding it later, which could race on busy CI runners (#79).
 
-
 - **Flutter: `connect()` no longer hangs after a failed engine load** (#87).
   If the native engine could not be loaded (for example, it was not linked),
   `connect()` threw synchronously and left the client marked as connecting, so
@@ -123,7 +127,6 @@ No breaking API change and no database migration.
   `closeTimeout` (default 5 s) has passed. It never fails and is safe to call
   more than once. Code that calls `close()` without awaiting it still
   compiles.
-
 
 - **Kubernetes operator: no duplicate change requests in environments that
   require approval** (#78). Every retry and resync used to propose the same
@@ -148,7 +151,6 @@ No breaking API change and no database migration.
   (`config/crd/bases`) when upgrading. The Go client adds
   `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
   `ReplaceFlagOrPropose`.
-
 
 - **Python SDK: the stream's event backlog is bounded** (#74). Events read
   from the stream but not yet applied were queued without limit, so a server
@@ -198,7 +200,6 @@ No breaking API change and no database migration.
   and `.cts` consumers. Runtime exports are unchanged. The README, docs and
   example use the default import again.
 
-
 ### Security
 
 - **Kubernetes operator: a `FeatureFlag` can no longer use a token Secret
@@ -246,7 +247,6 @@ No breaking API change and no database migration.
 - **Server:** `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, RFC 1918,
   CGNAT and IPv6 ULA webhook and integration destinations on write and at
   connect time. The default (`true`) is unchanged (#91).
-
 
 ## [0.2.0] - 2026-11-22
 

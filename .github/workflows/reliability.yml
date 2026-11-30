@@ -116,6 +116,13 @@ jobs:
         if: matrix.sdk == 'web' || matrix.sdk == 'react-native'
         working-directory: sdks/${{ matrix.sdk }}
         run: npm install
+      # The suite runs the real `eventsource` transport (with the engine
+      # stand-in: no native addon is built here), so the package's own
+      # dependencies must be installed.
+      - name: Install dependencies (Node SDK)
+        if: matrix.sdk == 'nodejs'
+        working-directory: sdks/nodejs
+        run: npm ci --ignore-scripts
       - name: Node SDK
         if: matrix.sdk == 'nodejs'
         working-directory: sdks/nodejs

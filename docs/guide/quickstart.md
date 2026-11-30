@@ -14,10 +14,9 @@ for development only. For a deployment, follow [Getting Started](./getting-start
 also Python 3.11 or newer and a Rust toolchain.
 
 ::: info Which version this runs
-The script runs the latest published image (`ghcr.io/checkgate-sh/checkgate:latest`, currently
-0.1.31). Everything below works with it except the **Playground** in step 3, which is new in 0.2.0.
-To try 0.2.0 before it is published, build the image from this checkout first:
-`docker compose build` at the repository root, then
+The script runs the latest published image (`ghcr.io/checkgate-sh/checkgate:latest`). The
+**Playground** in step 3 needs 0.2.0 or later. To run the code in this checkout instead, build
+the image first: `docker compose build` at the repository root, then
 `CHECKGATE_IMAGE=checkgate:latest ./quickstart/start.sh --seed`.
 :::
 
