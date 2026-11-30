@@ -81,7 +81,6 @@ No breaking API change and no database migration.
   `explain()`, and the compiler stopped inlining rule matching into it; it is
   now always inlined, as in 0.1.31. Results are unchanged (#72).
 - **Server:** the evaluation playground can no longer take capacity from SDK
-
   traffic. It has its own unqueued concurrency limit
   (`PLAYGROUND_MAX_CONCURRENT`, default a quarter of `DB_MAX_CONNECTIONS`,
   1–4; beyond it `503` with `Retry-After`), and each evaluation reads only the
@@ -95,7 +94,6 @@ No breaking API change and no database migration.
   metric `readiness_db_probes_total` (#76).
 
 - **Docker:** every `docker run` example of the image now passes
-
   `--stop-timeout 30` (ECS: `stopTimeout: 30`), and the docs show
   `docker stop -t 30` / `docker restart -t 30`. Docker's 10 s default is
   shorter than the server's 20 s drain plus the bundled PostgreSQL's shutdown,
@@ -109,7 +107,6 @@ No breaking API change and no database migration.
 
 
 - **Flutter: `connect()` no longer hangs after a failed engine load** (#87).
-
   If the native engine could not be loaded (for example, it was not linked),
   `connect()` threw synchronously and left the client marked as connecting, so
   every later `connect()` returned a future that never completed. It now
@@ -125,7 +122,6 @@ No breaking API change and no database migration.
 
 
 - **Kubernetes operator: no duplicate change requests in environments that
-
   require approval** (#78). Every retry and resync used to propose the same
   update again, opening another pending change request each time (also when
   the flag already matched). The operator now writes nothing to a flag that
@@ -151,7 +147,6 @@ No breaking API change and no database migration.
 
 
 - **Python SDK: the stream's event backlog is bounded** (#74). Events read
-
   from the stream but not yet applied were queued without limit, so a server
   or network path sending faster than the client applied them could grow
   memory without bound. A new `max_stream_backlog_bytes` option (default
