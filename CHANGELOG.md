@@ -5,6 +5,24 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- **Kubernetes operator: no duplicate change requests in environments that
+  require approval** (#78). Every retry and resync used to propose the same
+  update again, opening another pending change request each time (also when
+  the flag already matched). The operator now writes nothing to a flag that
+  matches its spec, reuses its own pending request when it would produce the
+  spec (compared by effect, not JSON text), withdraws its own stale request
+  when the spec changes, and never approves or applies. `FeatureFlag` status
+  gains `pendingChangeRequestId` (cleared once the request is approved,
+  rejected or withdrawn), `requestedBy`, and `rejectedChangeRequestId` (a
+  rejected spec is not proposed again until it changes). Re-apply the CRD
+  (`config/crd/bases`) when upgrading. The Go client adds
+  `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
+  `ReplaceFlagOrPropose`.
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local
