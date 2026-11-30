@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **CI runs every npm package's declared `engines.node` minimum** (#80). No
+  range changes: a new `node-minimums` job runs `@checkgate/cli`,
+  `@checkgate/edge` and `@checkgate/ssr` on Node.js 18 and
+  `@checkgate/mcp-server` on 20; the native Node SDK + OpenFeature provider
+  matrix adds 20 and the framework integrations matrix adds 22.12.0.
+  `scripts/check-versions.mjs` (the `hygiene` job) fails when a publishable
+  package declares a minimum that no CI job runs. Node.js 18 and 20 are past
+  end of life: tested for compatibility, not supported. Package READMEs and
+  `docs/` state the declared range, the tested versions and that status.
 - `scripts/check-npm-packages.mjs` type-checks an ES module and a CommonJS
   consumer that register the Fastify plugin through both its default and its
   named import, and registers it at runtime through every import form, from
