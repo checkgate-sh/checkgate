@@ -41,17 +41,21 @@ also for creating a flag unless it is disabled with the default off value). The
 operator proposes each desired state **once** and never approves, rejects or
 applies anything itself:
 
-- **One request per desired state.** Before proposing, the operator lists the
-  environment's pending change requests and picks out its own for the flag:
-  those whose requester is the identity Checkgate records for the operator's
-  token (the token owner's email). If one of them would produce the spec, it is
-  reused instead of proposing again. Retries, resyncs and restarts add no
+- **One request per desired state.** The operator records the ID of each
+  change request it proposes in `status.pendingChangeRequestId` and keeps
+  waiting on it while it would produce the spec. If someone else's pending
+  request already makes exactly the spec's change, the operator waits on that
+  one instead of proposing a duplicate. Retries, resyncs and restarts add no
   duplicates.
-- **Spec changed while pending.** The operator withdraws its own stale request
-  (`DELETE …/change-requests/:id`), then proposes the new state. It withdraws
-  only its own requests, even with an admin token; other people's pending
-  requests for the flag are left alone. If the spec goes back to what Checkgate
-  already has, the pending request is withdrawn and nothing is proposed.
+- **Only its own requests are withdrawn.** A request is the operator's own only
+  when the operator recorded its ID (`status.pendingChangeRequestOwned: true`).
+  Sharing the operator's Checkgate account is not enough: requests made by hand
+  or by another tool with the same user (another token, or a person signed in
+  as that user) are never withdrawn, even with an admin token. When the spec
+  changes, the operator withdraws its own stale request
+  (`DELETE …/change-requests/:id`) and proposes the new state. If the spec goes
+  back to what Checkgate already has, its own request is withdrawn and nothing
+  is proposed.
 - **Compared by effect, not by text.** A request matches when approving it
   would leave the flag exactly as the spec says: key order, number spelling
   (`1` / `1.0`) and omitted-vs-default values (no rules = `[]`, no description =
@@ -65,32 +69,49 @@ applies anything itself:
   `ChangeRequestRejected` — and the operator does not propose that spec again:
   change the spec to propose anew. A request someone **withdraws** is proposed
   again on the next check (reject it to stop the operator).
-- **Restarts and timeouts.** The operator's identity is learned from the
-  server's reply to its first proposal and kept in `status.requestedBy`, so
-  after a restart its pending request is found again from the server, not from
-  memory. A proposal whose reply was lost (timeout) is found by the next
-  reconcile's list instead of being sent twice. If the identity is not known yet
-  (first proposal ever, or status lost), one proposal is made and any older
-  matching request of the operator's that it reveals is kept while the newer one
-  is withdrawn at once. This also cleans up duplicates left by operator 0.2.0.
-- **Deleting a `FeatureFlag`** first withdraws the operator's pending requests
-  for the flag, so an approved creation cannot bring it back. (Deleting a flag
-  in an environment that requires approval is refused by the server with `409`,
-  so the finalizer keeps such a `FeatureFlag` until the flag is deleted in
-  Checkgate or the environment's approval requirement is lifted.)
+- **Restarts, timeouts and lost status.** Before sending a proposal the
+  operator writes `status.proposal` (the spec generation, and the highest
+  pending request ID it saw). If the reply is lost (timeout, crash), the next
+  reconcile recognises the request the proposal produced — newer than that ID,
+  same requester, same flag, making the spec's change — and claims it as its
+  own instead of proposing again (`Ready` reason `ProposalUnconfirmed` while it
+  waits up to 45 s for the request to appear). After a restart the recorded
+  status is used. If the status itself is lost (e.g. restored from a backup
+  without status), a pending request that makes the spec's change is waited on,
+  so nothing is proposed again; the operator can no longer prove it is its own,
+  so it will not withdraw it. Requests the operator cannot prove are its own —
+  including duplicates left by operator 0.2.0 — are left for a reviewer.
+- **Deleting a `FeatureFlag`** first withdraws the operator's own pending
+  request for the flag, so an approved creation cannot bring it back. (Deleting
+  a flag in an environment that requires approval is refused by the server with
+  `409`, so the finalizer keeps such a `FeatureFlag` until the flag is deleted
+  in Checkgate or the environment's approval requirement is lifted.)
 
-Use a **dedicated Checkgate user** for the operator's token. Checkgate records
-the requesting *user*, not the token, so pending requests that person makes by
-hand for an operator-managed flag would count as the operator's own (and be
-withdrawn when they do not match the spec).
+### Two `FeatureFlag` objects for one flag
+
+If two `FeatureFlag` objects (in any namespaces) name the same server,
+environment and key, exactly one manages the flag: the one created first (ties
+broken by namespace, then name). The other reports `Conflict=True` (and
+`Ready=False`, reason `Conflict`) naming the manager, withdraws any request of
+its own, and changes nothing in Checkgate — also not when it is deleted. When
+the manager is deleted or points elsewhere, the next one takes over
+immediately and its `Conflict` condition turns `False`. Detection covers the
+objects this operator can see, with server URLs compared after case-folding
+the host and dropping trailing slashes: the same server reached through two
+different URLs, or the same flag managed from two clusters, is not detected.
+
+### Replicas
 
 Run **one replica**, or enable `--leader-elect` (which needs `leases` access in
 the `coordination.k8s.io` API group in the operator's namespace) when running
 more. Within one replica, controller-runtime never reconciles the same object
-concurrently. Two replicas without leader election can both propose at the same
-moment; each lists again right after proposing and keeps the lowest-ID request,
-so they converge on one request within a reconcile or two. Two `FeatureFlag`
-objects must not manage the same environment and key.
+concurrently. Two replicas without leader election cannot both propose for one
+object: the `status.proposal` write before proposing is a Kubernetes optimistic
+concurrency check, so only the replica holding the latest object version
+proposes.
+
+A dedicated Checkgate user for the operator's token is still recommended: it
+makes the operator's requests easy to tell apart for reviewers.
 
 ## Spec reference
 

@@ -32,7 +32,10 @@ type stubCheckgate struct {
 	nextID     int64
 
 	// Counters of mutating calls, and of list calls.
-	posts, patches, cancels, lists int
+	posts, patches, cancels, lists, gets int
+	// reviews counts approve/reject calls; the operator must never make one
+	// (checked when the test ends).
+	reviews int
 	// stallNext makes the next proposal stall after it is stored, past the
 	// client's timeout: the request exists, the reply never arrives.
 	stallNext time.Duration
@@ -60,6 +63,12 @@ const (
 	operatorEmail = "operator@example.com"
 	humanToken    = "tok_human"
 	humanEmail    = "human@example.com"
+	// sameAccountToken is a second token of the operator's user: a person or
+	// another tool acting with the same Checkgate account.
+	sameAccountToken = "tok_rw_2"
+	// otherToken belongs to a different user (a rotation to another account).
+	otherToken = "tok_other"
+	otherEmail = "other@example.com"
 )
 
 func newStubCheckgate(t *testing.T, requireApproval bool) *stubCheckgate {
@@ -67,14 +76,24 @@ func newStubCheckgate(t *testing.T, requireApproval bool) *stubCheckgate {
 	s := &stubCheckgate{
 		t:               t,
 		requireApproval: requireApproval,
-		identities:      map[string]string{operatorToken: operatorEmail, humanToken: humanEmail},
-		admins:          map[string]bool{},
-		flags:           map[string]map[string]any{},
-		crs:             map[int64]*stubCR{},
-		nextID:          100,
+		identities: map[string]string{
+			operatorToken: operatorEmail, humanToken: humanEmail,
+			sameAccountToken: operatorEmail, otherToken: otherEmail,
+		},
+		admins: map[string]bool{},
+		flags:  map[string]map[string]any{},
+		crs:    map[int64]*stubCR{},
+		nextID: 100,
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.srv.Close)
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.reviews != 0 {
+			t.Errorf("the operator approved or rejected %d change request(s)", s.reviews)
+		}
+	})
 	return s
 }
 
@@ -131,6 +150,14 @@ func (s *stubCheckgate) listCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lists
+}
+
+// getCount counts flag reads: one per reconcile that gets past the
+// finalizer and token checks.
+func (s *stubCheckgate) getCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gets
 }
 
 func (s *stubCheckgate) flag(key string) map[string]any {
@@ -215,6 +242,11 @@ func (s *stubCheckgate) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	switch {
+	case parts[1] == "change-requests" && len(parts) == 4 && r.Method == http.MethodPost &&
+		(parts[3] == "approve" || parts[3] == "reject"):
+		s.reviews++
+		w.WriteHeader(http.StatusForbidden)
+
 	case parts[1] == "change-requests" && len(parts) == 2 && r.Method == http.MethodGet:
 		s.lists++
 		status := r.URL.Query().Get("status")
@@ -279,6 +311,7 @@ func (s *stubCheckgate) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, body)
 
 	case parts[1] == "flags" && len(parts) == 3 && r.Method == http.MethodGet:
+		s.gets++
 		f, ok := s.flags[parts[2]]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)

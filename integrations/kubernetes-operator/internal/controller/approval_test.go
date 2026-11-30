@@ -269,9 +269,9 @@ func TestApprovalRestartWithStatusLostRediscovers(t *testing.T) {
 	cr := onePending(t, cg)
 
 	// A new process and a FeatureFlag whose status was lost (e.g. restored
-	// from a backup without status). The operator's identity is unknown until
-	// the server names it, so one proposal is made, and the duplicate it
-	// reveals is withdrawn at once.
+	// from a backup without status). The pending request already makes the
+	// spec's change, so the operator waits on it and proposes nothing. It can
+	// no longer prove the request is its own, so it would not withdraw it.
 	ff := getFF(t, r)
 	ff.Status = flagsv1alpha1.FeatureFlagStatus{}
 	if err := r.Status().Update(context.Background(), ff); err != nil {
@@ -283,11 +283,11 @@ func TestApprovalRestartWithStatusLostRediscovers(t *testing.T) {
 	if p := onePending(t, cg); p.ID != cr.ID {
 		t.Fatalf("want the original request %d kept, got %d", cr.ID, p.ID)
 	}
-	if got := getFF(t, fresh); got.Status.PendingChangeRequestID != cr.ID || got.Status.RequestedBy != operatorEmail {
+	if got := getFF(t, fresh); got.Status.PendingChangeRequestID != cr.ID || got.Status.PendingChangeRequestOwned {
 		t.Fatalf("status = %+v", got.Status)
 	}
-	if cg.patches != 2 || cg.cancels != 1 {
-		t.Fatalf("want exactly one extra proposal, withdrawn: %d PATCHes, %d withdrawals", cg.patches, cg.cancels)
+	if cg.patches != 1 || cg.cancels != 0 {
+		t.Fatalf("want no extra proposal: %d PATCHes, %d withdrawals", cg.patches, cg.cancels)
 	}
 }
 
@@ -327,15 +327,24 @@ func TestApprovalTimeoutOnFirstProposalConverges(t *testing.T) {
 	}
 	stored := onePending(t, cg)
 
-	// The identity was never learned, so one more proposal is made; its
-	// reply names the identity and the newer duplicate is withdrawn.
+	// The proposal record written before sending identifies the stored
+	// request: it is claimed as the operator's own, nothing is re-proposed.
 	reconcileN(t, r, 5)
 
 	if p := onePending(t, cg); p.ID != stored.ID {
 		t.Fatalf("want request %d kept, got %d", stored.ID, p.ID)
 	}
-	if cg.patches != 2 || cg.cancels != 1 {
+	if cg.patches != 1 || cg.cancels != 0 {
 		t.Fatalf("%d PATCHes, %d withdrawals", cg.patches, cg.cancels)
+	}
+	if st := getFF(t, r).Status; st.PendingChangeRequestID != stored.ID || !st.PendingChangeRequestOwned || st.Proposal != nil {
+		t.Fatalf("status = %+v", st)
+	}
+	// Claimed as its own, it is withdrawn when the spec moves on.
+	setSpec(t, r, func(s *flagsv1alpha1.FeatureFlagSpec) { s.RolloutPercentage = ptrInt(35) })
+	reconcileN(t, r, 2)
+	if cg.exists(stored.ID) || len(cg.pending()) != 1 {
+		t.Fatalf("claimed request not withdrawn on spec change: %+v", cg.pending())
 	}
 }
 
@@ -343,11 +352,15 @@ func TestApprovalLeavesOthersRequestsAlone(t *testing.T) {
 	cg, r := approvalFixture(t)
 	cg.admins[operatorEmail] = true // an admin token could withdraw anyone's
 	humanID := cg.seedRequest("my-flag", "update", humanEmail, `{"description":"by hand"}`)
-	// Identical in effect to the spec, but not the operator's: not reused.
+	// Identical in effect to the spec, but not the operator's: waited on
+	// (no duplicate is proposed), never withdrawn.
 	humanSame := cg.seedRequest("my-flag", "update", humanEmail,
 		`{"is_enabled":true,"default_value":true,"flag_type":"boolean"}`)
 
 	reconcileN(t, r, 3)
+	if cg.patches != 0 || getFF(t, r).Status.PendingChangeRequestID != humanSame {
+		t.Fatalf("want the equivalent request waited on: %d PATCHes, status %+v", cg.patches, getFF(t, r).Status)
+	}
 	setSpec(t, r, func(s *flagsv1alpha1.FeatureFlagSpec) { s.RolloutPercentage = ptrInt(5) })
 	reconcileN(t, r, 3)
 
@@ -365,30 +378,34 @@ func TestApprovalLeavesOthersRequestsAlone(t *testing.T) {
 	}
 }
 
-func TestApprovalSettlesDuplicatesOldestWins(t *testing.T) {
+// Duplicates under the operator's account, as 0.2.0 operators left behind,
+// cannot be told apart from requests a person made with that account: they
+// are left for a reviewer, and the operator neither withdraws them nor adds
+// another.
+func TestApprovalLegacyDuplicatesAreLeftAlone(t *testing.T) {
 	cg, r := approvalFixture(t)
 	reconcileOnce(t, r)
 	first := onePending(t, cg)
-	// Duplicates of the operator's own, as 0.2.0 operators left behind, with
-	// the same effect but different key order and explicit defaults.
+	// Same effect, different key order and explicit defaults.
 	dup1 := cg.seedRequest("my-flag", "update", operatorEmail, string(first.Patch))
 	dup2 := cg.seedRequest("my-flag", "update", operatorEmail,
 		`{"tags":[],"variants":null,"rules":[],"prerequisites":[],"owner_email":null,"disabled_value":null,
 		  "default_value":true,"description":"","rollout_percentage":null,"flag_type":"boolean","is_enabled":true}`)
 
-	reconcileOnce(t, r)
+	reconcileN(t, r, 3)
 
-	if p := onePending(t, cg); p.ID != first.ID {
-		t.Fatalf("want the oldest (%d) kept, got %d", first.ID, p.ID)
+	if !cg.exists(first.ID) || !cg.exists(dup1) || !cg.exists(dup2) || cg.cancels != 0 || cg.patches != 1 {
+		t.Fatalf("pending %+v, %d withdrawals, %d PATCHes", cg.pending(), cg.cancels, cg.patches)
 	}
-	if cg.exists(dup1) || cg.exists(dup2) {
-		t.Fatal("duplicates not withdrawn")
+	if st := getFF(t, r).Status; st.PendingChangeRequestID != first.ID || !st.PendingChangeRequestOwned {
+		t.Fatalf("status = %+v", st)
 	}
 }
 
 // Two reconcilers that do not coordinate (two replicas without leader
-// election) list at the same moment, both see nothing pending and both
-// propose. The re-list after proposing makes them converge on one request.
+// election) list at the same moment and both see nothing pending. Each writes
+// its proposal record to status before proposing; holding the same object
+// version, only one write succeeds, so only one proposes.
 func TestApprovalConcurrentReconcilersConverge(t *testing.T) {
 	cg, r1 := approvalFixture(t)
 	r1.PendingPollInterval = time.Millisecond
@@ -427,8 +444,11 @@ func TestApprovalConcurrentReconcilersConverge(t *testing.T) {
 		}(r)
 	}
 	wg.Wait()
-	if got := cg.patches - before; got != 2 {
-		t.Fatalf("the race did not happen: %d proposals, want 2", got)
+	if lists < 2 {
+		t.Fatalf("the race did not happen: %d concurrent lists", lists)
+	}
+	if got := cg.patches - before; got != 1 {
+		t.Fatalf("%d proposals from two racing reconcilers, want 1", got)
 	}
 
 	for _, r := range []*FeatureFlagReconciler{r1, r2, r1} {
