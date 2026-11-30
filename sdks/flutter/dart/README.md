@@ -101,6 +101,7 @@ class MyApp extends StatelessWidget {
 | `impressionBatchSize` | `50` | Flush buffered impressions and events once this many are queued |
 | `impressionFlushInterval` | `Duration(seconds: 10)` | Periodic flush interval |
 | `sendEvaluationContext` | `false` | Include user attributes in reported impressions |
+| `closeTimeout` | `Duration(seconds: 5)` | How long `close()` waits for its final impression and event reports before it closes the HTTP client and abandons them |
 
 ## API overview
 
@@ -115,7 +116,7 @@ class MyApp extends StatelessWidget {
 | `bool isReady` | Whether a full flag set from the server has been applied |
 | `bool isPolling` | Whether the poll fallback is active |
 | `CheckgateStatus status` | `state` (`CheckgateConnectionState`: `idle`, `connecting`, `streaming`, `reconnecting`, `polling`, `authFailed`, `closed`), `lastSyncAt`, `error` |
-| `void close()` | Ends the stream and polling, hands queued impressions and events to a final best-effort send, and closes the HTTP client |
+| `Future<void> close()` | Ends the stream and polling at once, sends queued impressions and events, and closes the HTTP client once they are answered or `closeTimeout` has passed. Never fails; safe to call more than once |
 
 `attributes` is a `Map<String, String>` used by targeting rules, for example
 `{'plan': 'pro', 'country': 'US'}`.
@@ -137,6 +138,10 @@ flags.track('checkout_complete', 'user-123', value: 49.99);
   `connect()` again retries.
 - `connect()` completes with a `StateError` if `close()` is called before it
   completes.
+- `connect()` completes with the loader's error (for example an
+  `ArgumentError` naming a missing symbol) when the native engine cannot be
+  loaded. The client is left as it was, and calling `connect()` again retries
+  the load.
 - While the server is unreachable, `connect()` does not fail: it keeps
   retrying. Use `.timeout(...)` if the caller cannot wait.
 - Evaluations never throw for an unknown flag or a missing connection; they
@@ -145,7 +150,9 @@ flags.track('checkout_complete', 'user-123', value: 49.99);
   exceptions from `onChange` callbacks are swallowed; they never reach the
   caller.
 - `close()` resets readiness: evaluations return `false` / `null` until the
-  next `connect()`, which reconnects the same client.
+  next `connect()`, which reconnects the same client. Await it (for example
+  when the app is detached) so the final reports are sent before the process
+  ends; it waits at most `closeTimeout`.
 - Impressions and `track()` events are only queued after the stream's
   `connected` event has named the environment; earlier ones are dropped.
   Reports are best-effort, at most 500 per request, and at most 10,000 are
