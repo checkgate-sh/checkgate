@@ -47,6 +47,10 @@ import (
 //     the same object version (two replicas without leader election), only
 //     one can write it, so only one proposes.
 
+// proposalClockSkew is the tolerated difference between the operator's clock
+// (status.proposal.startedAt) and the server's (a request's created_at).
+const proposalClockSkew = 2 * time.Minute
+
 // defaultProposalGrace is how long an unconfirmed proposal is waited for
 // before it is presumed lost: the client timeout plus a margin, since the
 // server can store a request just before the client gives up.
@@ -109,8 +113,15 @@ func (r *FeatureFlagReconciler) resolveProposal(ctx context.Context, ff *flagsv1
 		return 0
 	}
 	sameTarget := p.EnvironmentID == ff.Spec.EnvironmentID && p.Key == ff.Spec.Key && p.Generation == ff.Generation
-	if sameTarget && ds != nil {
+	// Only a recent record is resolved by claiming: the proposal's request is
+	// created within the client timeout of startedAt. An old record (the
+	// operator was down) is forgotten rather than matched against whatever
+	// was proposed since.
+	window := r.proposalGrace() + proposalClockSkew
+	recent := time.Since(p.StartedAt.Time) <= window
+	if sameTarget && ds != nil && recent {
 		var claim *checkgate.ChangeRequest
+		candidates := 0
 		for i := range pending {
 			cr := &pending[i]
 			if cr.FlagKey != p.Key || cr.Status != checkgate.ChangeRequestPending || cr.ID <= p.AfterChangeRequestID {
@@ -119,12 +130,18 @@ func (r *FeatureFlagReconciler) resolveProposal(ctx context.Context, ff *flagsv1
 			if p.RequestedBy != "" && cr.RequestedBy != p.RequestedBy {
 				continue
 			}
-			if !requestMatches(*ds, cr, current) {
+			if !createdNear(cr, p.StartedAt.Time, window) || !requestMatches(*ds, cr, current) {
 				continue
 			}
+			candidates++
 			if claim == nil || cr.ID < claim.ID {
 				claim = cr
 			}
+		}
+		// With the requester unknown (the first proposal ever), claim only an
+		// unambiguous match.
+		if p.RequestedBy == "" && candidates > 1 {
+			claim = nil
 		}
 		if claim != nil {
 			log.FromContext(ctx).Info("recognised the change request of an unconfirmed proposal",
@@ -145,6 +162,17 @@ func (r *FeatureFlagReconciler) resolveProposal(ctx context.Context, ff *flagsv1
 	// it did produce is left for a reviewer (it is never withdrawn unproven).
 	ff.Status.Proposal = nil
 	return 0
+}
+
+// createdNear reports whether cr was created within window after start
+// (allowing for clock skew between the operator and the server). A request
+// whose creation time cannot be read is not claimed.
+func createdNear(cr *checkgate.ChangeRequest, start time.Time, window time.Duration) bool {
+	created, err := time.Parse(time.RFC3339Nano, cr.CreatedAt)
+	if err != nil {
+		return false
+	}
+	return !created.Before(start.Add(-proposalClockSkew)) && !created.After(start.Add(window))
 }
 
 // withdraw cancels one of the operator's own pending requests. One that is

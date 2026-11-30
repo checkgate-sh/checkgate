@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -57,7 +58,17 @@ type FeatureFlagReconciler struct {
 	ResyncInterval      time.Duration
 	PendingPollInterval time.Duration
 	ProposalGrace       time.Duration
+	// AllowCrossNamespaceSecrets lets a FeatureFlag use a token Secret from
+	// another namespace (spec.server.tokenSecretRef.namespace). Off by
+	// default: the operator can read every Secret, and the FeatureFlag also
+	// names the URL the token is sent to, so anyone allowed to create a
+	// FeatureFlag could otherwise send any Secret in the cluster to a server
+	// of their choosing.
+	AllowCrossNamespaceSecrets bool
 }
+
+// errSecretNotAllowed refuses a token Secret in another namespace.
+var errSecretNotAllowed = errors.New("cross-namespace token Secret refused")
 
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags/status,verbs=get;update;patch
@@ -76,7 +87,7 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	api, err := r.buildClient(ctx, &ff)
 
 	// Another FeatureFlag may manage the same Checkgate flag (conflicts.go).
-	manager, merr := r.managerOf(ctx, &ff)
+	manager, livePeers, merr := r.managerOf(ctx, &ff)
 	if merr != nil {
 		return ctrl.Result{}, merr
 	}
@@ -93,7 +104,10 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 					logger.Error(werr, "withdrawing pending change requests")
 					return ctrl.Result{}, werr
 				}
-				if manager == nil {
+				// Delete the flag only when no other FeatureFlag will take it
+				// over: deleting it first would make SDKs drop the flag until
+				// the next manager recreates it.
+				if manager == nil && livePeers == 0 {
 					if derr := api.DeleteFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key); derr != nil && !checkgate.NotFound(derr) {
 						logger.Error(derr, "deleting flag in Checkgate")
 						return ctrl.Result{}, derr
@@ -116,6 +130,10 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{Requeue: true}, nil
 	}
 
+	if errors.Is(err, errSecretNotAllowed) {
+		// A configuration problem only a person can fix: no backoff loop.
+		return r.markWaitingFor(ctx, &ff, "SecretNotAllowed", err.Error(), r.resyncInterval())
+	}
 	if err != nil {
 		return r.markFailed(ctx, &ff, "ClientError", err)
 	}
@@ -204,6 +222,11 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 	ns := ref.Namespace
 	if ns == "" {
 		ns = ff.Namespace
+	}
+	if ns != ff.Namespace && !r.AllowCrossNamespaceSecrets {
+		return nil, fmt.Errorf("%w: spec.server.tokenSecretRef.namespace is %q, not the FeatureFlag's namespace %q; "+
+			"put the token Secret in %q, or run the operator with --allow-cross-namespace-secrets",
+			errSecretNotAllowed, ns, ff.Namespace, ff.Namespace)
 	}
 	secretKey := ref.Key
 	if secretKey == "" {

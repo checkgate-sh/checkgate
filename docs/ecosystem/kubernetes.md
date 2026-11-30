@@ -125,6 +125,10 @@ spec:
 - **One `FeatureFlag` per flag** <Since v="0.2.1" />: if two `FeatureFlag` objects name the same
   server, environment and key, the one created first manages the flag; the other reports a
   `Conflict` condition and changes nothing until the first is deleted.
+- **Token Secret in the FeatureFlag's namespace** <Since v="0.2.1" />: a `tokenSecretRef` naming
+  another namespace is refused (`Ready=False`, reason `SecretNotAllowed`) unless the operator runs
+  with `--allow-cross-namespace-secrets` — otherwise anyone who may create a FeatureFlag could have
+  the operator send any Secret to a server URL of their choosing.
 - **Upgrading the operator:** re-apply the CRD (`kubectl apply -f config/crd/bases/`) before
   starting a newer operator; older CRDs drop the status fields newer operators record.
 - Run one replica, or several with `--leader-elect`. Full behaviour is described in the

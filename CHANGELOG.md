@@ -40,7 +40,11 @@ No breaking API change and no database migration.
   - Python examples: the gunicorn configuration is split into
     `gunicorn_django.conf.py` and `gunicorn_flask.conf.py`.
   - Kubernetes operator: **re-apply the CRD** (`config/crd`) before upgrading
-    the operator; its status has new fields.
+    the operator; its status has new fields. A `FeatureFlag` whose
+    `spec.server.tokenSecretRef.namespace` names **another namespace** is now
+    refused (`Ready=False`, reason `SecretNotAllowed`; see Security): move the
+    token Secret into the FeatureFlag's namespace, or start the operator with
+    `--allow-cross-namespace-secrets`.
   - Docker: give the container 30 s to stop (`docker run --stop-timeout 30`,
     Compose `stop_grace_period: 30s`).
 - **Supported runtimes:** unchanged from 0.2.0. CI now also runs every npm
@@ -197,6 +201,16 @@ No breaking API change and no database migration.
 
 ### Security
 
+- **Kubernetes operator: a `FeatureFlag` can no longer use a token Secret
+  from another namespace by default.** The operator can read every Secret in
+  the cluster, and a FeatureFlag names both the Secret
+  (`spec.server.tokenSecretRef.namespace`) and the server URL the token is
+  sent to, so anyone allowed to create a FeatureFlag in one namespace could
+  have the operator send any Secret of any namespace to a server of their
+  choosing (present since the operator's first release). Such a FeatureFlag
+  now gets `Ready=False`, reason `SecretNotAllowed`, and the operator sends
+  nothing. `--allow-cross-namespace-secrets` restores the old behaviour for
+  clusters where everyone who can create FeatureFlags may read those Secrets.
 - **Server:** the per-client login allowance groups IPv6 addresses by /64, as
   the rate limits already do; keyed on the full address, one IPv6 host could
   act as many clients and reach the per-account ceiling alone (#90).
