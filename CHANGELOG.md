@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.2.1] - Unreleased
 
+### Changed
+
+- **CI runs every npm package's declared `engines.node` minimum** (#80). No
+  range changes: a new `node-minimums` job runs `@checkgate/cli`,
+  `@checkgate/edge` and `@checkgate/ssr` on Node.js 18 and
+  `@checkgate/mcp-server` on 20; the native Node SDK + OpenFeature provider
+  matrix adds 20 and the framework integrations matrix adds 22.12.0.
+  `scripts/check-versions.mjs` (the `hygiene` job) fails when a publishable
+  package declares a minimum that no CI job runs. Node.js 18 and 20 are past
+  end of life: tested for compatibility, not supported. Package READMEs and
+  `docs/` state the declared range, the tested versions and that status.
+- `scripts/check-npm-packages.mjs` type-checks an ES module and a CommonJS
+  consumer that register the Fastify plugin through both its default and its
+  named import, and registers it at runtime through every import form, from
+  the installed tarball (#83).
+
 ### Fixed
 
 - **Server:** the evaluation playground can no longer take capacity from SDK
@@ -21,6 +37,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   between concurrent callers, so probe traffic costs at most one query per
   second per instance; a lost database is still reported within 3 s. New
   metric `readiness_db_probes_total` (#76).
+- **Kubernetes operator: no duplicate change requests in environments that
+
+  require approval** (#78). Every retry and resync used to propose the same
+  update again, opening another pending change request each time (also when
+  the flag already matched). The operator now writes nothing to a flag that
+  matches its spec, reuses its own pending request when it would produce the
+  spec (compared by effect, not JSON text), withdraws its own stale request
+  when the spec changes, and never approves or applies. `FeatureFlag` status
+  gains `pendingChangeRequestId` (cleared once the request is approved,
+  rejected or withdrawn), `requestedBy`, and `rejectedChangeRequestId` (a
+  rejected spec is not proposed again until it changes). Re-apply the CRD
+  (`config/crd/bases`) when upgrading. The Go client adds
+  `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
+  `ReplaceFlagOrPropose`.
+
+- **Python SDK: the stream's event backlog is bounded** (#74). Events read
+
+  from the stream but not yet applied were queued without limit, so a server
+  or network path sending faster than the client applied them could grow
+  memory without bound. A new `max_stream_backlog_bytes` option (default
+  64 MiB) caps them; a stream that stays over it is dropped and the client
+  reconnects, resuming from the flags it holds (nothing applied out of order).
+  `get_health()` reports it as a reconnect and a `network` `last_error`.
+- **Python SDK: offline snapshot writes are debounced and no longer block the
+  client lock** (#77). With `storage`, every change used to re-encode the
+  whole flag set under the client lock and write it. Writes now happen at most
+  once per `persist_interval_ms` (new option, default 500 ms) with the newest
+  flag set; the snapshot is copied under the lock and encoded (in steps, so
+  evaluations on other threads are not stalled for a whole encode) and
+  written outside it. An older snapshot never overwrites a newer one,
+  `close()` flushes a pending write, and writes stay atomic.
+- **Python examples: Django under `gunicorn --preload`, and Flask's gunicorn
+  command** (#86). The Django example created its client in
+  `AppConfig.ready()`, which runs in the gunicorn master with `--preload`, so
+  every worker raised `CheckgateForkError`; it now creates the client on first
+  use in each worker (`flags.get_client()`), connects it in
+  `post_worker_init` and closes it in `worker_exit`. The Django gunicorn
+  settings moved from `examples/gunicorn.conf.py` (which gunicorn loads
+  implicitly, breaking the Flask command run from `examples/`) to
+  `gunicorn_django.conf.py`, next to a new `gunicorn_flask.conf.py`. Both
+  examples are now tested under `gunicorn -w 2 --preload`.
+
+- **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
+  startup** (#82). The provider emitted its own READY while `initialize()`
+  was still pending, and the OpenFeature SDK emitted another when it resolved,
+  so handlers registered before `setProviderAndWait()` ran twice. The provider
+  now leaves the startup READY to the SDK; STALE → READY and ERROR → READY
+  (after an `initTimeoutMs` timeout) still emit exactly one READY.
+- **`@checkgate/edge`: `refresh()` keeps the last-known-good snapshot on an
+  invalid body** (#84). After the first load, a body that is not valid JSON,
+  or JSON that is not an array of flag objects, now resolves with
+  `refreshed: false` and an `error` instead of rejecting; a flag the core
+  rejects part-way through a load puts the previous snapshot back. The first
+  load still rejects. Network errors and non-2xx answers are unchanged.
+- **`@checkgate/node-integrations`: the Fastify default import type-checks
+  under `module: nodenext`** (#83). `fastify.d.ts` declared `export default`
+  for a CommonJS module whose `module.exports` is the plugin, so
+  `import checkgate from '@checkgate/node-integrations/fastify'` typed as the
+  module namespace and `app.register(checkgate, …)` failed in TypeScript ES
+  modules. It is now declared with `export =` and a namespace; the default
+  import, the named `checkgatePlugin` and `require()` type-check from `.mts`
+  and `.cts` consumers. Runtime exports are unchanged. The README, docs and
+  example use the default import again.
+
 
 ### Security
 

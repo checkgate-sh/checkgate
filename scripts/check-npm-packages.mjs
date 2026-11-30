@@ -18,9 +18,12 @@
 //    user gets once the release is out — and their peer dependencies from
 //    the registry. Then, from the consumer: require and import every entry
 //    point, type-check the declarations through `exports` (TypeScript,
-//    NodeNext), and run each package once against a local stub of the
-//    Checkgate stream: the provider and the Express middleware evaluate a
-//    flag, and `checkgate-mcp` answers `tools/list` over stdio.
+//    NodeNext, from an ES module and a CommonJS module, each registering the
+//    Fastify plugin through its default and its named import), and run each
+//    package once against a local stub of the Checkgate stream: the provider,
+//    the Express middleware and the Fastify plugin (registered through the
+//    default import, the named import and require()) evaluate a flag, and
+//    `checkgate-mcp` answers `tools/list` over stdio.
 //
 // --version is the release version (default: the new packages' version);
 // @checkgate/node is packed with it, as scripts/bump-version.sh would set it.
@@ -176,13 +179,15 @@ if (!packOnly) {
       ok(`installed ${tarballs.length} tarballs and ${thirdParty.length} peer/tooling packages`);
       writeFileSync(path.join(consumer, 'smoke.cjs'), smokeSource());
       writeFileSync(path.join(consumer, 'smoke-types.mts'), typesSource());
+      writeFileSync(path.join(consumer, 'smoke-fastify-esm.mts'), fastifyTypesSource('esm'));
+      writeFileSync(path.join(consumer, 'smoke-fastify-cjs.cts'), fastifyTypesSource('cjs'));
       writeFileSync(path.join(consumer, 'tsconfig.json'), JSON.stringify({
         compilerOptions: { module: 'nodenext', moduleResolution: 'nodenext', target: 'es2022', strict: true, noEmit: true, skipLibCheck: false, types: ['node'] },
-        files: ['smoke-types.mts'],
+        files: ['smoke-types.mts', 'smoke-fastify-esm.mts', 'smoke-fastify-cjs.cts'],
       }, null, 2));
       try {
         execFileSync(process.execPath, [path.join(consumer, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json'], { cwd: consumer, encoding: 'utf8', stdio: 'pipe' });
-        ok('declarations type-check through exports (TypeScript, NodeNext, strict)');
+        ok('declarations type-check through exports (TypeScript, NodeNext, strict; Fastify default + named import from .mts and .cts)');
       } catch (e) {
         fail(`type check: ${e.stdout || e.message}`);
       }
@@ -280,6 +285,28 @@ async function step(name, fn) {
     srv.close()
     assert.deepEqual(body, { v: true })
   })
+  await step('fastify_plugin_registers', async () => {
+    // Every documented import form, each actually registered (#83).
+    const Fastify = require('fastify')
+    const required = require('@checkgate/node-integrations/fastify')
+    const esm = await import('@checkgate/node-integrations/fastify')
+    const forms = {
+      'esm default': esm.default, 'esm named': esm.checkgatePlugin,
+      'require()': required, 'require().checkgatePlugin': required.checkgatePlugin, 'require().default': required.default,
+    }
+    const { CheckgateClient } = require('@checkgate/node')
+    for (const [form, plugin] of Object.entries(forms)) {
+      // A client per app: the plugin connects it while loading and
+      // disconnects it on close.
+      const own = new CheckgateClient({ serverUrl, sdkKey: 'smoke', reportImpressions: false })
+      const app = Fastify({ logger: false })
+      await app.register(plugin, { client: own, context: () => ({ key: 'user-1' }), onTimeout: 'fail' })
+      app.get('/', async (request) => ({ v: request.checkgate.isEnabled('smoke'), shared: app.checkgate === own }))
+      const res = await app.inject({ method: 'GET', url: '/' })
+      await app.close()
+      assert.deepEqual(res.json(), { v: true, shared: true }, form)
+    }
+  })
   await step('entry_points_require', async () => {
     require('reflect-metadata')
     for (const m of ['@checkgate/openfeature-provider', '@checkgate/node-integrations', '@checkgate/node-integrations/express',
@@ -336,13 +363,31 @@ function typesSource() {
   return `import { CheckgateClient } from '@checkgate/node';
 import { CheckgateProvider, toAttributes } from '@checkgate/openfeature-provider';
 import { checkgateMiddleware, listenWithCheckgate } from '@checkgate/node-integrations/express';
-import checkgatePlugin from '@checkgate/node-integrations/fastify';
 import { CheckgateModule, RequireFlag } from '@checkgate/node-integrations/nestjs';
 import { startCheckgate } from '@checkgate/node-integrations';
 const client = new CheckgateClient({ serverUrl: 'http://127.0.0.1:1', sdkKey: 'k' });
 const provider: CheckgateProvider = new CheckgateProvider({ client });
 const attrs: Record<string, string> = toAttributes({ targetingKey: 'u', plan: 'pro' });
 const mw = checkgateMiddleware({ client, context: () => ({ key: 'u' }) });
-export const used = [provider, attrs, mw, listenWithCheckgate, checkgatePlugin, CheckgateModule, RequireFlag, startCheckgate];
+export const used = [provider, attrs, mw, listenWithCheckgate, CheckgateModule, RequireFlag, startCheckgate];
+`;
+}
+
+// The Fastify plugin registered through its default and its named import, from
+// an ES module (.mts) and a CommonJS module (.cts) — a value that is only
+// imported, never passed to register(), would not catch a wrong default (#83).
+function fastifyTypesSource(kind) {
+  return `import Fastify from 'fastify';
+import { CheckgateClient } from '@checkgate/node';
+import checkgatePlugin, { checkgatePlugin as namedPlugin, type CheckgatePluginOptions } from '@checkgate/node-integrations/fastify';
+export async function ${kind}App(): Promise<void> {
+  const client = new CheckgateClient({ serverUrl: 'http://127.0.0.1:1', sdkKey: 'k' });
+  const app = Fastify();
+  const options: CheckgatePluginOptions = { client, readyTimeoutMs: 1000 };
+  await app.register(checkgatePlugin, options);
+  await app.register(checkgatePlugin, { clientOptions: { serverUrl: 'http://127.0.0.1:1', sdkKey: 'k' } });
+  await app.register(namedPlugin, { client, context: (request) => ({ key: String(request.headers['x-user'] ?? '') }) });
+  app.get('/', async (request) => ({ on: request.checkgate.isEnabled('f'), shared: app.checkgate.isReady() }));
+}
 `;
 }

@@ -78,6 +78,28 @@ type FeatureFlagStatus struct {
 	// ObservedGeneration is the spec generation last reconciled.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// PendingChangeRequestID is the Checkgate change request the operator
+	// proposed for the current spec and is waiting on, in an environment that
+	// requires approval. Cleared once the request is approved, rejected or
+	// withdrawn.
+	// +optional
+	PendingChangeRequestID int64 `json:"pendingChangeRequestId,omitempty"`
+	// RequestedBy is the requester the Checkgate server records for the
+	// operator's token (the token owner's email), learned from the server's
+	// reply to the operator's last proposal. Pending change requests for this
+	// flag with this requester are treated as the operator's own: reused when
+	// they match the spec, withdrawn when they do not.
+	// +optional
+	RequestedBy string `json:"requestedBy,omitempty"`
+	// RejectedChangeRequestID is the operator's last change request for this
+	// spec that a reviewer rejected. The operator does not propose the same
+	// spec again: change the spec to propose anew.
+	// +optional
+	RejectedChangeRequestID int64 `json:"rejectedChangeRequestId,omitempty"`
+	// RejectedGeneration is the spec generation RejectedChangeRequestID was
+	// proposed for.
+	// +optional
+	RejectedGeneration int64 `json:"rejectedGeneration,omitempty"`
 	// Conditions follow the standard Kubernetes condition convention.
 	// +optional
 	// +listType=map
@@ -91,6 +113,7 @@ type FeatureFlagStatus struct {
 // +kubebuilder:printcolumn:name="Key",type=string,JSONPath=`.spec.key`
 // +kubebuilder:printcolumn:name="Enabled",type=boolean,JSONPath=`.spec.enabled`
 // +kubebuilder:printcolumn:name="Synced",type=boolean,JSONPath=`.status.synced`
+// +kubebuilder:printcolumn:name="Pending Request",type=integer,JSONPath=`.status.pendingChangeRequestId`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // FeatureFlag is a Checkgate feature flag managed declaratively.
