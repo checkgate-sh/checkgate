@@ -216,14 +216,25 @@ func (r *FeatureFlagReconciler) bestEffortDesired(ctx context.Context, api FlagA
 	return &ds, current
 }
 
+// secretNamespace is the namespace of ff's token Secret.
+func secretNamespace(ff *flagsv1alpha1.FeatureFlag) string {
+	if ns := ff.Spec.Server.TokenSecretRef.Namespace; ns != "" {
+		return ns
+	}
+	return ff.Namespace
+}
+
+// secretAllowed reports whether ff may use its token Secret (see
+// AllowCrossNamespaceSecrets).
+func (r *FeatureFlagReconciler) secretAllowed(ff *flagsv1alpha1.FeatureFlag) bool {
+	return r.AllowCrossNamespaceSecrets || secretNamespace(ff) == ff.Namespace
+}
+
 // buildClient resolves the token Secret and constructs a Checkgate client.
 func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, error) {
 	ref := ff.Spec.Server.TokenSecretRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = ff.Namespace
-	}
-	if ns != ff.Namespace && !r.AllowCrossNamespaceSecrets {
+	ns := secretNamespace(ff)
+	if !r.secretAllowed(ff) {
 		return nil, fmt.Errorf("%w: spec.server.tokenSecretRef.namespace is %q, not the FeatureFlag's namespace %q; "+
 			"put the token Secret in %q, or run the operator with --allow-cross-namespace-secrets",
 			errSecretNotAllowed, ns, ff.Namespace, ff.Namespace)

@@ -113,13 +113,11 @@ func (r *FeatureFlagReconciler) resolveProposal(ctx context.Context, ff *flagsv1
 		return 0
 	}
 	sameTarget := p.EnvironmentID == ff.Spec.EnvironmentID && p.Key == ff.Spec.Key && p.Generation == ff.Generation
-	// Only a recent record is resolved by claiming: the proposal's request is
-	// created within the client timeout of startedAt. An old record (the
-	// operator was down) is forgotten rather than matched against whatever
-	// was proposed since.
+	// The proposal's request is created within the client timeout of
+	// startedAt, so only a request created in that window is claimed
+	// (createdNear) — however long the operator was down since.
 	window := r.proposalGrace() + proposalClockSkew
-	recent := time.Since(p.StartedAt.Time) <= window
-	if sameTarget && ds != nil && recent {
+	if sameTarget && ds != nil {
 		var claim *checkgate.ChangeRequest
 		candidates := 0
 		for i := range pending {

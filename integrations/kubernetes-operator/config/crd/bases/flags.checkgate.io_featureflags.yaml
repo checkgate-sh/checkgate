@@ -114,8 +114,10 @@ spec:
                         description: Name of the Secret.
                         type: string
                       namespace:
-                        description: Namespace of the Secret. Defaults to the FeatureFlag's
-                          namespace.
+                        description: |-
+                          Namespace of the Secret. Defaults to the FeatureFlag's namespace. Another
+                          namespace is refused (Ready=False, reason SecretNotAllowed) unless the
+                          operator runs with --allow-cross-namespace-secrets.
                         type: string
                     required:
                     - name
