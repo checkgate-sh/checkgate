@@ -132,6 +132,16 @@ pub struct UserContext {
     pub attributes: HashMap<String, String>,
 }
 
+// Always inlined (#72). Up to 0.1.31 the evaluator was its only caller and
+// LLVM inlined it. Since 0.2.0 the evaluator is generic over its trace
+// recorder and instantiated twice (`evaluate_variant` and `explain`), so this
+// function has two callers and LLVM stopped inlining it, even with a plain
+// `#[inline]` hint: every rule of every evaluation paid a function call
+// (0.2.0 release build: evaluator 694 instructions + an out-of-line
+// `rule_matches` of 893, called once per rule; 0.1.31: one 1,800-instruction
+// evaluator). Moving the rule loop into a separate non-generic function
+// instead cost every evaluation a call and was slower.
+#[inline(always)]
 fn rule_matches(rule: &TargetingRule, user_context: &UserContext) -> bool {
     let user_attr = match user_context.attributes.get(&rule.attribute) {
         Some(v) => v,
