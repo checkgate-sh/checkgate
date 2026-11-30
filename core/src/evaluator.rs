@@ -218,22 +218,21 @@ fn pick_weighted_variant(
     user_key: &str,
     variants: &[WeightedVariant],
 ) -> FlagValue {
-    weighted_variant_index(flag_key, user_key, variants)
-        .and_then(|i| variants.get(i))
-        .map(|v| v.value.clone())
+    weighted_variant(flag_key, user_key, variants)
+        .map(|(_, v)| v.value.clone())
         .unwrap_or(FlagValue::Null)
 }
 
-/// The index of the variant [`pick_weighted_variant`] returns, or `None` when
-/// `variants` is empty.
-fn weighted_variant_index(
+/// The variant [`pick_weighted_variant`] returns and its index, or `None`
+/// when `variants` is empty. Returns the variant itself, found by the same
+/// loop that finds its index, so the caller needs no second (bounds-checked)
+/// lookup (#73).
+fn weighted_variant<'a>(
     flag_key: &str,
     user_key: &str,
-    variants: &[WeightedVariant],
-) -> Option<usize> {
-    if variants.is_empty() {
-        return None;
-    }
+    variants: &'a [WeightedVariant],
+) -> Option<(usize, &'a WeightedVariant)> {
+    let first = variants.first()?;
     let total: u64 = variants
         .iter()
         .map(|v| u64::from(v.weight))
@@ -243,7 +242,7 @@ fn weighted_variant_index(
     // type-level guarantee: `u64 % NonZeroU64` cannot divide by zero, so the
     // remainder below has no panic path at all.
     let Some(total_weight) = NonZeroU64::new(total) else {
-        return Some(0);
+        return Some((0, first));
     };
 
     // Hashes the bytes of `"{flag_key}:{user_key}:variant"` without building
@@ -261,14 +260,17 @@ fn weighted_variant_index(
     };
 
     let mut cumulative = 0u64;
+    let mut last = (0, first);
     for (index, variant) in variants.iter().enumerate() {
         cumulative = cumulative.saturating_add(u64::from(variant.weight));
         if bucket < cumulative {
-            return Some(index);
+            return Some((index, variant));
         }
+        last = (index, variant);
     }
-    // Unreachable given bucket < total_weight == final cumulative, but guard anyway.
-    Some(variants.len().saturating_sub(1))
+    // Unreachable given bucket < total_weight == final cumulative, but guard
+    // anyway: the last variant, as before.
+    Some(last)
 }
 
 /// The user's rollout bucket for `flag`, in `0..100`. A user is inside a
@@ -488,11 +490,21 @@ fn evaluate_variant_at_depth<T: Trace>(
         return disabled_result(flag);
     }
 
-    if !prerequisites_satisfied(flag, user_context, store, depth, budget, trace) {
+    if !flag.prerequisites.is_empty()
+        && !prerequisites_satisfied(flag, user_context, store, depth, budget, trace)
+    {
         trace.reason(Reason::PrerequisiteFailed);
         return disabled_result(flag);
     }
 
+    evaluate_leaf(flag, user_context, trace)
+}
+
+/// The flag's own decision once it is enabled and its prerequisites hold:
+/// targeting rules, rollout, variants. Not recursive and free of the
+/// prerequisite bookkeeping (store, depth, budget), so the recursive part of
+/// the evaluator above stays small (#73).
+fn evaluate_leaf<T: Trace>(flag: &Flag, user_context: &UserContext, trace: &mut T) -> EvalResult {
     // Targeting rules — first match wins; per-rule variant overrides the flag default.
     for (index, rule) in flag.rules.iter().enumerate() {
         if rule_matches(rule, user_context) {
@@ -528,19 +540,17 @@ fn evaluate_variant_at_depth<T: Trace>(
         }
     }
 
-    let value =
-        if let Some(index) = weighted_variant_index(&flag.key, &user_context.key, &flag.variants) {
-            trace.variant(index);
-            hashed = true;
-            flag.variants
-                .get(index)
-                .map(|v| v.value.clone())
-                .unwrap_or(FlagValue::Null)
-        } else {
-            flag.default_value
-                .clone()
-                .unwrap_or_else(|| enabled_default(flag))
-        };
+    let value = if let Some((index, variant)) =
+        weighted_variant(&flag.key, &user_context.key, &flag.variants)
+    {
+        trace.variant(index);
+        hashed = true;
+        variant.value.clone()
+    } else {
+        flag.default_value
+            .clone()
+            .unwrap_or_else(|| enabled_default(flag))
+    };
     trace.reason(if hashed {
         Reason::Split
     } else if flag.rules.is_empty() {
