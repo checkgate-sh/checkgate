@@ -211,6 +211,9 @@ No breaking API change and no database migration.
   now gets `Ready=False`, reason `SecretNotAllowed`, and the operator sends
   nothing. `--allow-cross-namespace-secrets` restores the old behaviour for
   clusters where everyone who can create FeatureFlags may read those Secrets.
+  Within one namespace, permission to create FeatureFlags still amounts to
+  permission to read that namespace's Secrets (documented in the operator
+  README).
 - **Server:** the per-client login allowance groups IPv6 addresses by /64, as
   the rate limits already do; keyed on the full address, one IPv6 host could
   act as many clients and reach the per-account ceiling alone (#90).

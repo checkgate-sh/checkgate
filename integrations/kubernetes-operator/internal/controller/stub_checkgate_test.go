@@ -114,6 +114,15 @@ func (s *stubCheckgate) seedRequest(key, action, requestedBy, patch string) int6
 	return s.storeCR(key, action, requestedBy, json.RawMessage(patch)).ID
 }
 
+// seedRequestAt stores a pending change request with the given created_at.
+func (s *stubCheckgate) seedRequestAt(key, action, requestedBy, patch, createdAt string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cr := s.storeCR(key, action, requestedBy, json.RawMessage(patch))
+	cr.CreatedAt = createdAt
+	return cr.ID
+}
+
 func (s *stubCheckgate) storeCR(key, action, requestedBy string, patch json.RawMessage) *stubCR {
 	s.nextID++
 	cr := &stubCR{

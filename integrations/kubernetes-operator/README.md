@@ -33,6 +33,26 @@ spec:
 - **Status**: a `Ready` condition and `synced` field report the last outcome;
   failures set `Ready=False` with the reason and back off for retry.
 
+## Token Secrets and namespaces
+
+The operator reads the token from `spec.server.tokenSecretRef` and sends it to
+`spec.server.url`. Since both are chosen by whoever writes the `FeatureFlag`,
+and the operator can read every Secret, a Secret in **another namespace** is
+refused by default: the `FeatureFlag` gets `Ready=False`, reason
+`SecretNotAllowed`, and the operator sends nothing. Keep the token Secret in the
+`FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
+Start the operator with `--allow-cross-namespace-secrets` only where everyone
+who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
+
+Within one namespace the same holds: whoever can create a `FeatureFlag` there
+can have the operator send any Secret of that namespace to a URL of their
+choosing. Grant `FeatureFlag` create/update only to people who may read the
+namespace's Secrets, or keep Checkgate tokens in namespaces of their own.
+Before deleting a `FeatureFlag` that 0.2.0 ran with a Secret from another
+namespace, move the Secret (or start with `--allow-cross-namespace-secrets`):
+a refused `FeatureFlag` is deleted without touching Checkgate, so its flag and
+pending requests stay there.
+
 ## Environments that require approval
 
 There, a create or update is not applied: Checkgate stores it as a pending
@@ -76,11 +96,9 @@ applies anything itself:
   same requester, same flag, making the spec's change — and claims it as its
   own instead of proposing again (`Ready` reason `ProposalUnconfirmed` while it
   waits up to 45 s for the request to appear). Only a request created within
-that window of the proposal (allowing 2 minutes of clock skew) is claimed, and
-a proposal record older than that is forgotten instead; while the requester is
-not yet known (the first proposal ever), only a single unambiguous match is
-claimed. After a restart the recorded
-  status is used. If the status itself is lost (e.g. restored from a backup
+  that window of the proposal (allowing 2 minutes of clock skew) is claimed;
+  while the requester is not yet known (the first proposal ever), only a single
+  unambiguous match is claimed. After a restart the recorded status is used. If the status itself is lost (e.g. restored from a backup
   without status), a pending request that makes the spec's change is waited on,
   so nothing is proposed again; the operator can no longer prove it is its own,
   so it will not withdraw it. Requests the operator cannot prove are its own —
@@ -91,17 +109,6 @@ claimed. After a restart the recorded
   `409`, so the finalizer keeps such a `FeatureFlag` until the flag is deleted
   in Checkgate or the environment's approval requirement is lifted.)
 
-## Token Secrets and namespaces
-
-The operator reads the token from `spec.server.tokenSecretRef` and sends it to
-`spec.server.url`. Since both are chosen by whoever writes the `FeatureFlag`,
-and the operator can read every Secret, a Secret in **another namespace** is
-refused by default: the `FeatureFlag` gets `Ready=False`, reason
-`SecretNotAllowed`, and the operator sends nothing. Keep the token Secret in the
-`FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
-Start the operator with `--allow-cross-namespace-secrets` only where everyone
-who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
-
 ### Two `FeatureFlag` objects for one flag
 
 If two `FeatureFlag` objects (in any namespaces) name the same server,
@@ -111,8 +118,9 @@ broken by namespace, then name). The other reports `Conflict=True` (and
 its own, and changes nothing in Checkgate — also not when it is deleted. When
 the manager is deleted or points elsewhere, the next one takes over
 immediately and its `Conflict` condition turns `False`; the flag is not
-deleted from Checkgate in between (only deleting the last `FeatureFlag` for a
-flag deletes it). Detection covers the
+deleted from Checkgate in between (only deleting the last `FeatureFlag` that
+could manage the flag deletes it; one refused for its token Secret does not
+count). Detection covers the
 objects this operator can see, with server URLs compared after case-folding
 the host and dropping trailing slashes: the same server reached through two
 different URLs, or the same flag managed from two clusters, is not detected.

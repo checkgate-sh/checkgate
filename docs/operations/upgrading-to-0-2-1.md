@@ -52,7 +52,9 @@ An invalid value stops the server at start, with a message naming the setting.
   (`kubectl apply -f config/crd/bases/`); the 0.2.0 CRD drops the status fields 0.2.1 records.
   A `FeatureFlag` whose token Secret is in another namespace
   (`spec.server.tokenSecretRef.namespace`) is now refused (`SecretNotAllowed`): move the Secret
-  into the FeatureFlag's namespace or start the operator with `--allow-cross-namespace-secrets`.
+  into the FeatureFlag's namespace or start the operator with `--allow-cross-namespace-secrets`
+  — before deleting such a `FeatureFlag`: a refused one is deleted without touching Checkgate,
+  so its flag and pending change requests would stay.
   Duplicate pending change requests left by operator 0.2.0 are not withdrawn automatically:
   reject or withdraw them in Checkgate. Two `FeatureFlag` objects for the same environment and
   key now resolve to one manager (the older); the other reports a `Conflict` condition.

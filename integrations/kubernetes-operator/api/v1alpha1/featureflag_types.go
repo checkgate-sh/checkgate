@@ -14,7 +14,9 @@ type SecretKeyRef struct {
 	// +optional
 	// +kubebuilder:default=token
 	Key string `json:"key,omitempty"`
-	// Namespace of the Secret. Defaults to the FeatureFlag's namespace.
+	// Namespace of the Secret. Defaults to the FeatureFlag's namespace. Another
+	// namespace is refused (Ready=False, reason SecretNotAllowed) unless the
+	// operator runs with --allow-cross-namespace-secrets.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 }

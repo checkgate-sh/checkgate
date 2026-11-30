@@ -79,7 +79,8 @@ func precedes(a, b *flagsv1alpha1.FeatureFlag) bool {
 
 // managerOf returns the FeatureFlag that manages ff's flag when that is not
 // ff itself (nil when ff manages it), and how many other FeatureFlags for the
-// flag are not being deleted (they will take it over when ff goes). Objects
+// flag can take it over when ff goes: not being deleted, and allowed to use
+// their token Secret (a refused one never manages anything). Objects
 // being deleted still count as manager until their finalizer is removed: they
 // may still be cleaning up.
 func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (*flagsv1alpha1.FeatureFlag, int, error) {
@@ -93,7 +94,7 @@ func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1
 		if sameObject(p, ff) {
 			continue
 		}
-		if p.DeletionTimestamp.IsZero() {
+		if p.DeletionTimestamp.IsZero() && r.secretAllowed(p) {
 			live++
 		}
 		if precedes(p, manager) {
