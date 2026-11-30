@@ -35,7 +35,9 @@ An invalid value stops the server at start, with a message naming the setting.
 
 - **Login lockout** counts failures per client address and account. Behind a reverse proxy, set
   `TRUSTED_PROXIES`; otherwise every client shares the proxy's address and five failures lock
-  the account for everyone, as in 0.2.0.
+  the account for everyone, as in 0.2.0. Across all clients an account now locks after 50
+  failures per window (0.2.0: 5); set `LOGIN_MAX_FAILURES_PER_ACCOUNT=5` to keep the 0.2.0
+  ceiling.
 - **Removing a project member** closes that user's open streams on every instance. A user who
   can read no environment gets `403` from `/stream` (0.2.0 opened an empty stream). During a
   rolling upgrade, streams on instances still running 0.2.0 close only when those instances are
@@ -48,6 +50,9 @@ An invalid value stops the server at start, with a message naming the setting.
   Compose `stop_grace_period: 30s`).
 - **Kubernetes operator:** re-apply the CRD before upgrading the operator
   (`kubectl apply -f config/crd/bases/`); the 0.2.0 CRD drops the status fields 0.2.1 records.
+  A `FeatureFlag` whose token Secret is in another namespace
+  (`spec.server.tokenSecretRef.namespace`) is now refused (`SecretNotAllowed`): move the Secret
+  into the FeatureFlag's namespace or start the operator with `--allow-cross-namespace-secrets`.
   Duplicate pending change requests left by operator 0.2.0 are not withdrawn automatically:
   reject or withdraw them in Checkgate. Two `FeatureFlag` objects for the same environment and
   key now resolve to one manager (the older); the other reports a `Conflict` condition.

@@ -32,7 +32,7 @@ type stubCheckgate struct {
 	nextID     int64
 
 	// Counters of mutating calls, and of list calls.
-	posts, patches, cancels, lists, gets int
+	posts, patches, cancels, lists, gets, deletes int
 	// reviews counts approve/reject calls; the operator must never make one
 	// (checked when the test ends).
 	reviews int
@@ -353,6 +353,7 @@ func (s *stubCheckgate) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
+		s.deletes++
 		delete(s.flags, parts[2])
 		w.WriteHeader(http.StatusNoContent)
 

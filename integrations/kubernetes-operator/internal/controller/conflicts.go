@@ -78,24 +78,32 @@ func precedes(a, b *flagsv1alpha1.FeatureFlag) bool {
 }
 
 // managerOf returns the FeatureFlag that manages ff's flag when that is not
-// ff itself, or nil when ff manages it. Objects being deleted still count
-// until their finalizer is removed: they may still be cleaning up.
-func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (*flagsv1alpha1.FeatureFlag, error) {
+// ff itself (nil when ff manages it), and how many other FeatureFlags for the
+// flag are not being deleted (they will take it over when ff goes). Objects
+// being deleted still count as manager until their finalizer is removed: they
+// may still be cleaning up.
+func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (*flagsv1alpha1.FeatureFlag, int, error) {
 	var peers flagsv1alpha1.FeatureFlagList
 	if err := r.List(ctx, &peers, client.MatchingFields{targetIndex: targetOf(ff)}); err != nil {
-		return nil, fmt.Errorf("listing FeatureFlags for the same flag: %w", err)
+		return nil, 0, fmt.Errorf("listing FeatureFlags for the same flag: %w", err)
 	}
-	manager := ff
+	manager, live := ff, 0
 	for i := range peers.Items {
 		p := &peers.Items[i]
-		if !sameObject(p, ff) && precedes(p, manager) {
+		if sameObject(p, ff) {
+			continue
+		}
+		if p.DeletionTimestamp.IsZero() {
+			live++
+		}
+		if precedes(p, manager) {
 			manager = p
 		}
 	}
 	if sameObject(manager, ff) {
-		return nil, nil
+		return nil, live, nil
 	}
-	return manager.DeepCopy(), nil
+	return manager.DeepCopy(), live, nil
 }
 
 // peersOf maps a FeatureFlag event to the other FeatureFlags managing the
