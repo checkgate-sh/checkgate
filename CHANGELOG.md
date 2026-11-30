@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.2.1] - Unreleased
 
+### Fixed
+
+- **Docker:** every `docker run` example of the image now passes
+  `--stop-timeout 30` (ECS: `stopTimeout: 30`), and the docs show
+  `docker stop -t 30` / `docker restart -t 30`. Docker's 10 s default is
+  shorter than the server's 20 s drain plus the bundled PostgreSQL's shutdown,
+  so on a slow disk PostgreSQL could be killed and run crash recovery on the
+  next start. `scripts/docker-smoke.sh` uses the same allowance; the image has
+  a `sh.checkgate.stop-timeout="30"` label and the all-in-one entrypoint logs
+  the requirement (#92).
+- **Tests:** `server/tests/integration.rs` and `e2e_sse.rs` start their
+  servers on port 0 through the shared harness instead of picking a free port
+  and binding it later, which could race on busy CI runners (#79).
+
 ### Security
 
 - **Server:** removing a project member closes that user's open `/stream`
