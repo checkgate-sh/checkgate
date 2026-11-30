@@ -25,7 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Kubernetes operator: no duplicate change requests in environments that
+
+  require approval** (#78). Every retry and resync used to propose the same
+  update again, opening another pending change request each time (also when
+  the flag already matched). The operator now writes nothing to a flag that
+  matches its spec, reuses its own pending request when it would produce the
+  spec (compared by effect, not JSON text), withdraws its own stale request
+  when the spec changes, and never approves or applies. `FeatureFlag` status
+  gains `pendingChangeRequestId` (cleared once the request is approved,
+  rejected or withdrawn), `requestedBy`, and `rejectedChangeRequestId` (a
+  rejected spec is not proposed again until it changes). Re-apply the CRD
+  (`config/crd/bases`) when upgrading. The Go client adds
+  `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
+  `ReplaceFlagOrPropose`.
+
 - **Python SDK: the stream's event backlog is bounded** (#74). Events read
+
   from the stream but not yet applied were queued without limit, so a server
   or network path sending faster than the client applied them could grow
   memory without bound. A new `max_stream_backlog_bytes` option (default
@@ -50,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   implicitly, breaking the Flask command run from `examples/`) to
   `gunicorn_django.conf.py`, next to a new `gunicorn_flask.conf.py`. Both
   examples are now tested under `gunicorn -w 2 --preload`.
+
 - **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
   startup** (#82). The provider emitted its own READY while `initialize()`
   was still pending, and the OpenFeature SDK emitted another when it resolved,
