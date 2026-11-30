@@ -25,6 +25,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Python SDK: the stream's event backlog is bounded** (#74). Events read
+  from the stream but not yet applied were queued without limit, so a server
+  or network path sending faster than the client applied them could grow
+  memory without bound. A new `max_stream_backlog_bytes` option (default
+  64 MiB) caps them; a stream that stays over it is dropped and the client
+  reconnects, resuming from the flags it holds (nothing applied out of order).
+  `get_health()` reports it as a reconnect and a `network` `last_error`.
+- **Python SDK: offline snapshot writes are debounced and no longer block the
+  client lock** (#77). With `storage`, every change used to re-encode the
+  whole flag set under the client lock and write it. Writes now happen at most
+  once per `persist_interval_ms` (new option, default 500 ms) with the newest
+  flag set; the snapshot is copied under the lock and encoded (in steps, so
+  evaluations on other threads are not stalled for a whole encode) and
+  written outside it. An older snapshot never overwrites a newer one,
+  `close()` flushes a pending write, and writes stay atomic.
+- **Python examples: Django under `gunicorn --preload`, and Flask's gunicorn
+  command** (#86). The Django example created its client in
+  `AppConfig.ready()`, which runs in the gunicorn master with `--preload`, so
+  every worker raised `CheckgateForkError`; it now creates the client on first
+  use in each worker (`flags.get_client()`), connects it in
+  `post_worker_init` and closes it in `worker_exit`. The Django gunicorn
+  settings moved from `examples/gunicorn.conf.py` (which gunicorn loads
+  implicitly, breaking the Flask command run from `examples/`) to
+  `gunicorn_django.conf.py`, next to a new `gunicorn_flask.conf.py`. Both
+  examples are now tested under `gunicorn -w 2 --preload`.
 - **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
   startup** (#82). The provider emitted its own READY while `initialize()`
   was still pending, and the OpenFeature SDK emitted another when it resolved,
@@ -47,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `.cts` consumers. Runtime exports are unchanged. The README, docs and
   example use the default import again.
 
+
 ### Security
 
 - **Server:** removing a project member closes that user's open `/stream`
@@ -67,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Server:** `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, RFC 1918,
   CGNAT and IPv6 ULA webhook and integration destinations on write and at
   connect time. The default (`true`) is unchanged (#91).
+
 
 ## [0.2.0] - 2026-11-22
 
