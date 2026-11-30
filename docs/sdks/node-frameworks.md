@@ -27,7 +27,7 @@ Each framework is an optional peer dependency: install only the one you use.
 
 | Package | Supported |
 |---|---|
-| Node.js | 22.12 or later (tested on 22, 24 and 26) |
+| Node.js | 22.12 or later (`engines: ">=22.12.0"`; tested on 22.12.0, the latest 22, 24 and 26) |
 | `@checkgate/node` | 0.1.31 or later, below 0.3 |
 | `express` | 5.x |
 | `fastify` | 5.x (`fastify-plugin` is a dependency of this package) |
@@ -147,11 +147,11 @@ TypeScript: importing the module adds `checkgate: RequestFlags` to Express's
 
 ```js
 import Fastify from 'fastify'
-import { checkgatePlugin } from '@checkgate/node-integrations/fastify'
+import checkgate from '@checkgate/node-integrations/fastify'
 
 const app = Fastify()
 
-await app.register(checkgatePlugin, {
+await app.register(checkgate, {
   clientOptions: { serverUrl: process.env.CHECKGATE_URL, sdkKey: process.env.CHECKGATE_SDK_KEY },
   context: (request) => (request.user ? { key: request.user.id, attributes: { plan: request.user.plan } } : null),
   readyTimeoutMs: 5000,
@@ -178,6 +178,10 @@ process.once('SIGTERM', () => app.close().then(() => process.exit(0)))
 - `readyTimeoutMs` must be below Fastify's `pluginTimeout` (10 s by default),
   otherwise registration fails: Fastify would abort the plugin with its own
   timeout first.
+- The default export and the named export `checkgatePlugin` are the same
+  plugin. From 0.2.1 both type-check in TypeScript ES modules and CommonJS
+  (`module: nodenext`); with 0.2.0, use `import { checkgatePlugin }` in a
+  TypeScript ES module.
 - TypeScript: importing the module augments `FastifyInstance` and
   `FastifyRequest`.
 

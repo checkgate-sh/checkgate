@@ -198,8 +198,10 @@ class CheckgateProvider {
         if (this._closed) return;
         const fresh = state === 'streaming' || (state === 'polling' && this._pollingFresh(lastSyncAt));
         if (fresh && this.client.isReady()) {
-            // Recovered (or became ready after a timed-out initialize).
-            if (this._announced !== 'ready') {
+            // Recovered (or became ready after a timed-out initialize). Not
+            // while initialize() is pending: OpenFeature emits READY itself
+            // when it resolves, so a READY here would be a second one (#82).
+            if (this._announced !== 'ready' && !this._initializing) {
                 this._initialized = true;
                 this._announce('ready', ProviderEvents.Ready, {});
             }

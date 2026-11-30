@@ -167,9 +167,11 @@ process.once('SIGTERM', () => client.disconnect())
 
 ## Compatibility
 
-- **Node.js:** the package declares no `engines` range. CI tests the SDK with
-  its native addon on Node.js 22, 24 and 26. Node.js 20 reached end of life on
-  2026-04-30 and is not tested.
+- **Node.js:** 22 or later is supported. The package declares no `engines`
+  range; its runtime dependency `eventsource` 4 needs Node.js 20. CI tests the
+  SDK with its native addon on Node.js 20, 22, 24 and 26. Node.js 20 reached
+  end of life on 2026-04-30: it is tested for compatibility (the OpenFeature
+  provider declares it), not supported.
 - **Prebuilt binaries** (one package, no install script):
 
   | Platform | Binary |

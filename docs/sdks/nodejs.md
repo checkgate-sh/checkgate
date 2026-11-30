@@ -17,7 +17,7 @@ yarn add @checkgate/node
 pnpm add @checkgate/node
 ```
 
-Requires Node.js 22 or later (CI tests 22, 24 and 26; Node.js 20 reached end of life on 2026-04-30).
+Requires Node.js 22 or later (CI tests 20, 22, 24 and 26; Node.js 20 reached end of life on 2026-04-30 and is tested for compatibility only, not supported). The package declares no `engines` range; its `eventsource` dependency needs Node.js 20.
 
 Pre-built binaries are included for:
 - Linux x64 (glibc)

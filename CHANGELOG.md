@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.2.1] - Unreleased
 
+### Changed
+
+- **CI runs every npm package's declared `engines.node` minimum** (#80). No
+  range changes: a new `node-minimums` job runs `@checkgate/cli`,
+  `@checkgate/edge` and `@checkgate/ssr` on Node.js 18 and
+  `@checkgate/mcp-server` on 20; the native Node SDK + OpenFeature provider
+  matrix adds 20 and the framework integrations matrix adds 22.12.0.
+  `scripts/check-versions.mjs` (the `hygiene` job) fails when a publishable
+  package declares a minimum that no CI job runs. Node.js 18 and 20 are past
+  end of life: tested for compatibility, not supported. Package READMEs and
+  `docs/` state the declared range, the tested versions and that status.
+- `scripts/check-npm-packages.mjs` type-checks an ES module and a CommonJS
+  consumer that register the Fastify plugin through both its default and its
+  named import, and registers it at runtime through every import form, from
+  the installed tarball (#83).
+
+### Fixed
+
+- **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
+  startup** (#82). The provider emitted its own READY while `initialize()`
+  was still pending, and the OpenFeature SDK emitted another when it resolved,
+  so handlers registered before `setProviderAndWait()` ran twice. The provider
+  now leaves the startup READY to the SDK; STALE → READY and ERROR → READY
+  (after an `initTimeoutMs` timeout) still emit exactly one READY.
+- **`@checkgate/edge`: `refresh()` keeps the last-known-good snapshot on an
+  invalid body** (#84). After the first load, a body that is not valid JSON,
+  or JSON that is not an array of flag objects, now resolves with
+  `refreshed: false` and an `error` instead of rejecting; a flag the core
+  rejects part-way through a load puts the previous snapshot back. The first
+  load still rejects. Network errors and non-2xx answers are unchanged.
+- **`@checkgate/node-integrations`: the Fastify default import type-checks
+  under `module: nodenext`** (#83). `fastify.d.ts` declared `export default`
+  for a CommonJS module whose `module.exports` is the plugin, so
+  `import checkgate from '@checkgate/node-integrations/fastify'` typed as the
+  module namespace and `app.register(checkgate, …)` failed in TypeScript ES
+  modules. It is now declared with `export =` and a namespace; the default
+  import, the named `checkgatePlugin` and `require()` type-check from `.mts`
+  and `.cts` consumers. Runtime exports are unchanged. The README, docs and
+  example use the default import again.
+
 ### Security
 
 - **Server:** removing a project member closes that user's open `/stream`
