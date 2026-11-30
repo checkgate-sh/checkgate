@@ -24,6 +24,13 @@ const DEFAULT_SNAPSHOT_PATH = '/flags/snapshot'
  * @property {(key: string, userKey: string, attrs?: object) => unknown} getVariant
  */
 
+/** A snapshot body: an array of flag objects, each with a string `key`. */
+function isFlagArray(value) {
+  return Array.isArray(value) && value.every((flag) =>
+    flag !== null && typeof flag === 'object' && !Array.isArray(flag) &&
+    typeof flag.key === 'string' && flag.key !== '')
+}
+
 export class CheckgateEdge {
   /**
    * @param {Object} opts
@@ -98,9 +105,10 @@ export class CheckgateEdge {
 
   /**
    * Fetch the latest snapshot and load it into the core. Concurrent calls share
-   * a single in-flight request. On a network error or non-2xx response, a
-   * previously-loaded snapshot is kept (fail-open to last-known-good); if none
-   * was ever loaded, the error propagates.
+   * a single in-flight request. On a network error, a non-2xx response, or a
+   * body that is not JSON or not an array of flags, a previously-loaded
+   * snapshot is kept (fail-open to last-known-good) and the promise resolves
+   * with `refreshed: false`; if none was ever loaded, it rejects.
    *
    * @returns {Promise<{count: number, refreshed: boolean, status?: number, error?: Error}>}
    */
@@ -131,19 +139,44 @@ export class CheckgateEdge {
       throw new Error(`CheckgateEdge: snapshot fetch returned HTTP ${res.status}.`)
     }
 
-    const flags = await res.json()
-    if (!Array.isArray(flags)) {
-      if (this._loaded) return { count: this._flagCount, refreshed: false }
-      throw new Error('CheckgateEdge: snapshot response was not a JSON array of flags.')
+    // A body that is not JSON, or not an array of flag objects, is treated
+    // like a failed fetch: keep last-known-good if there is one (#84).
+    let flags
+    try {
+      flags = await res.json()
+    } catch (error) {
+      if (this._loaded) return { count: this._flagCount, refreshed: false, error }
+      throw new Error(`CheckgateEdge: snapshot response was not valid JSON (${error?.message ?? error}).`)
+    }
+    if (!isFlagArray(flags)) {
+      const error = new Error('CheckgateEdge: snapshot response was not a JSON array of flags.')
+      if (this._loaded) return { count: this._flagCount, refreshed: false, error }
+      throw error
     }
 
-    this.core.clear()
-    for (const flag of flags) this.core.upsertFlag(JSON.stringify(flag))
+    try {
+      this._load(flags)
+    } catch (error) {
+      // The core rejected a flag part-way through: put the previous snapshot
+      // back, so the core never serves a half-loaded set.
+      if (this._loaded) {
+        this._load(this._snapshot)
+        return { count: this._flagCount, refreshed: false, error }
+      }
+      this.core.clear()
+      throw new Error(`CheckgateEdge: the core rejected the snapshot (${error?.message ?? error}).`)
+    }
     this._snapshot = flags
     this._flagCount = flags.length
     this._loadedAt = this._now()
     this._loaded = true
     return { count: flags.length, refreshed: true }
+  }
+
+  /** Replace the core's flag set with `flags`. */
+  _load(flags) {
+    this.core.clear()
+    for (const flag of flags) this.core.upsertFlag(JSON.stringify(flag))
   }
 
   /**
