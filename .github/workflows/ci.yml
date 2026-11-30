@@ -369,6 +369,24 @@ jobs:
           if [ $RC -ne 0 ]; then echo "=== server log ==="; cat server.log; fi
           exit $RC
 
+      # The Kubernetes operator against this server in an environment that
+      # requires approval: one pending change request per desired update,
+      # stale ones withdrawn, status cleared on approval/rejection (#78).
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+          cache-dependency-path: integrations/kubernetes-operator/go.sum
+
+      - name: Kubernetes operator against a real server
+        env:
+          PGPASSWORD: postgres
+          REDIS_URL: redis://localhost:6379/6
+        run: |
+          psql -h localhost -U postgres -c 'CREATE DATABASE checkgate_operator'
+          SERVER_BIN="$PWD/target/debug/server" \
+            DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_operator \
+            integrations/kubernetes-operator/test/e2e/run-real-server.sh
+
       # Every SDK's real client, transport and engine against a real server:
       # bootstrap, live updates, reconnect, half-open detection, poll
       # fallback, invalid and revoked keys, shutdown (sdks/conformance/live.mjs).
@@ -897,3 +915,12 @@ jobs:
       - name: Test
         working-directory: ${{ matrix.module }}
         run: go test ./...
+
+      # The operator against a real API server (envtest): CRD status schema,
+      # manager-driven requeues, restart with status lost (#78).
+      - name: Test against envtest
+        if: matrix.module == 'integrations/kubernetes-operator'
+        working-directory: ${{ matrix.module }}
+        run: |
+          export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20261123162629-61531643b2c4 use 1.31.x -p path)"
+          go test -count=1 -run TestEnvtest -v ./internal/controller/
