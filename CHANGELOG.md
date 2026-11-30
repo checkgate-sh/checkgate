@@ -23,6 +23,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
   `ReplaceFlagOrPropose`.
 
+### Security
+
+- **Server:** removing a project member closes that user's open `/stream`
+  connections for the project on every instance, through Redis, and nobody
+  else's. Session- and token-authenticated streams also re-check their user's
+  access every `SSE_SESSION_RECHECK_SECS` (default 30), so a lost signal
+  cannot leave access open; a user with access to no environment gets `403` on
+  reconnect. New metric labels: `resync_requests_total{trigger="member_removed"}`,
+  `sse_disconnects_total{reason="access_revoked"}`,
+  `sse_rejections_total{reason="forbidden"}` (#89).
+- **Server:** login lockout is keyed on client address and email: one
+  client's failures no longer lock the account for other clients
+  (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5). A per-account ceiling
+  (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50) still bounds password checks
+  across all clients; see "Login lockout" in the self-hosting guide for the
+  remaining trade-off. A successful login clears only that client's failures
+  (#90).
+- **Server:** `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, RFC 1918,
+  CGNAT and IPv6 ULA webhook and integration destinations on write and at
+  connect time. The default (`true`) is unchanged (#91).
+
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local

@@ -16,6 +16,17 @@
 //! - N3: revoking an SDK key closes the streams already open with it, on
 //!   every instance;
 //! - N4: concurrent failed logins cannot exceed the lockout limit.
+//!
+//! And of 0.2.1 hardening:
+//!
+//! - #89: removing a project member closes that user's open streams for the
+//!   project on every instance (and only theirs); a lost signal is caught by
+//!   the stream's periodic access recheck.
+//! - #90: login lockout is keyed on client and email: one client's failures
+//!   do not lock another client out, and a per-account ceiling still bounds
+//!   the passwords checked per window.
+//! - #91: `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, private,
+//!   CGNAT and ULA destinations on write and at delivery.
 
 mod common;
 
@@ -108,6 +119,163 @@ async fn webhooks_and_integrations_refuse_link_local_destinations() {
     assert!(accepted.is_empty(), "{accepted:#?}");
 }
 
+// ── #91 ──────────────────────────────────────────────────────────────────────
+
+/// A local receiver that counts the connections it accepts.
+async fn counting_receiver() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&hits);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    (port, hits)
+}
+
+#[tokio::test]
+async fn private_targets_are_refused_when_the_setting_is_off() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_sec_91").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[("WEBHOOK_ALLOW_PRIVATE_TARGETS", Some("false"))],
+    )
+    .await;
+    let (admin, _, env_id) = complete_setup(&server).await;
+    let hooks = server.url(&format!("/api/environments/{env_id}/webhooks"));
+    let chats = server.url(&format!("/api/environments/{env_id}/integrations"));
+    let post = |url: String, body: Value| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .post(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+
+    let mut accepted = Vec::new();
+    for url in [
+        "http://127.0.0.1:9/h",
+        "http://localhost:9/h",
+        "http://[::1]/h",
+        "http://10.0.0.5/h",
+        "http://172.16.0.1/h",
+        "http://192.168.1.10/h",
+        "https://100.64.0.1/h",
+        "https://[fd00::1]/h",
+        "https://[::ffff:10.0.0.5]/h",
+        "https://[::ffff:127.0.0.1]/h",
+        "http://2130706433/h",
+        // Link-local stays refused.
+        "http://169.254.169.254/",
+    ] {
+        let status = post(hooks.clone(), json!({ "name": "x", "url": url })).await;
+        if status != 422 {
+            accepted.push(format!("webhook {url}: {status}"));
+        }
+        let status = post(
+            chats.clone(),
+            json!({ "kind": "slack", "name": "x", "webhook_url": url }),
+        )
+        .await;
+        if status != 422 {
+            accepted.push(format!("integration {url}: {status}"));
+        }
+    }
+    // Public destinations still work; patching one to a private address is refused.
+    let hook = request(
+        &admin,
+        "POST",
+        &hooks,
+        Some(json!({ "name": "ok", "url": "https://hooks.example.com/h" })),
+        200,
+    )
+    .await;
+    let patched = admin
+        .patch(format!("{hooks}/{}", hook["id"].as_str().unwrap()))
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "url": "http://10.1.2.3/" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    if patched != 422 {
+        accepted.push(format!("webhook patch: {patched}"));
+    }
+    eprintln!("#91 accepted private destinations: {accepted:#?}");
+    assert!(accepted.is_empty(), "{accepted:#?}");
+    // Deliveries run one webhook after another; the public one above would
+    // spend its retries on an unresolvable name first.
+    request(
+        &admin,
+        "DELETE",
+        &format!("{hooks}/{}", hook["id"].as_str().unwrap()),
+        None,
+        204,
+    )
+    .await;
+
+    // At delivery: a row stored before the setting was turned off (inserted
+    // directly) points at a live local receiver. The flag change must not
+    // reach it, and the delivery log records the refusal.
+    let (port, hits) = counting_receiver().await;
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO webhooks (environment_id, name, url) VALUES ($1::uuid, 'old', $2) RETURNING id::text",
+    )
+    .bind(&env_id)
+    .bind(format!("http://127.0.0.1:{port}/hook"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/flags")),
+        Some(json!({ "key": "egress", "is_enabled": true })),
+        200,
+    )
+    .await;
+    let mut error = None;
+    for _ in 0..50 {
+        error = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT error FROM webhook_deliveries WHERE webhook_id = $1::uuid LIMIT 1",
+        )
+        .bind(&id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .flatten();
+        if error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("#91 delivery to a stored loopback row: {error:?}, receiver hits {hits:?}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("private")),
+        "{error:?}"
+    );
+}
+
 // ── N2 ───────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -164,12 +332,13 @@ async fn sdk_key_flag_reads_omit_the_owner_email() {
 /// Opens `GET /stream` with `key` and returns a task that resolves when the
 /// server ends the stream (or the 30 s cap passes: `false`).
 async fn open_stream(base: &str, key: &str) -> tokio::task::JoinHandle<bool> {
-    let mut response = bearer_client(key)
-        .get(format!("{base}/stream"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200, "stream with a valid key");
+    open_stream_as(&bearer_client(key), base).await
+}
+
+/// [`open_stream`] with any authenticated client (session cookie, token).
+async fn open_stream_as(client: &reqwest::Client, base: &str) -> tokio::task::JoinHandle<bool> {
+    let mut response = client.get(format!("{base}/stream")).send().await.unwrap();
+    assert_eq!(response.status(), 200, "stream with valid credentials");
     // Read up to the bootstrap's `ready` event so the stream is established.
     let mut seen = String::new();
     while !seen.contains("event: ready") {
@@ -260,6 +429,209 @@ async fn revoking_a_key_closes_its_open_streams_on_every_instance() {
     );
     assert!(closed_b, "the revoked key's stream on another instance");
     assert_eq!(reconnect, 401);
+}
+
+// ── #89 ──────────────────────────────────────────────────────────────────────
+
+async fn scrape(addr: &str) -> String {
+    reqwest::get(format!("http://{addr}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+fn metric(text: &str, series: &str) -> f64 {
+    text.lines()
+        .find(|l| l.starts_with(series) && l[series.len()..].starts_with(' '))
+        .unwrap_or_else(|| panic!("series {series} missing"))
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Creates a viewer, adds them to the setup project and logs them in on
+/// instance 0. Returns (user id, project id, logged-in session client).
+async fn member(c: &Cluster, email: &str) -> (i64, String, reqwest::Client) {
+    let user = request(
+        &c.admin,
+        "POST",
+        &c.server(0).url("/api/users"),
+        Some(
+            json!({ "name": email, "email": email, "role": "viewer", "password": "supersecret1" }),
+        ),
+        200,
+    )
+    .await;
+    let user_id = user["id"].as_i64().unwrap();
+    let projects = request(
+        &c.admin,
+        "GET",
+        &c.server(0).url("/api/projects"),
+        None,
+        200,
+    )
+    .await;
+    let project = projects[0]["id"].as_str().unwrap().to_string();
+    request(
+        &c.admin,
+        "POST",
+        &c.server(0).url(&format!("/api/projects/{project}/members")),
+        Some(json!({ "user_id": user_id, "role": "viewer" })),
+        200,
+    )
+    .await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("X-Checkgate-Request", "true".parse().unwrap());
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    request(
+        &client,
+        "POST",
+        &c.server(0).url("/api/auth/login"),
+        Some(json!({ "email": email, "password": "supersecret1" })),
+        200,
+    )
+    .await;
+    (user_id, project, client)
+}
+
+async fn ended_within(h: tokio::task::JoinHandle<bool>, within: Duration) -> bool {
+    tokio::time::timeout(within, h)
+        .await
+        .map(|r| r.unwrap())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn removing_a_member_closes_their_streams_on_every_instance() {
+    let Some(env) = test_env() else { return };
+    // The recheck backstop is pushed out of the way, so only the signal can
+    // close the streams within the deadline.
+    let c = Cluster::start(
+        &env,
+        "cg_sec_89",
+        2,
+        &[
+            ("SSE_SESSION_RECHECK_SECS", Some("3600")),
+            ("METRICS_ADDR", Some("127.0.0.1:0")),
+        ],
+    )
+    .await;
+    let (alice_id, project, alice) = member(&c, "alice@acme.test").await;
+    let (_, _, bob) = member(&c, "bob@acme.test").await;
+
+    let alice_a = open_stream_as(&alice, &c.base(0)).await;
+    let alice_b = open_stream_as(&alice, &c.base(1)).await;
+    let bob_b = open_stream_as(&bob, &c.base(1)).await;
+    let sdk_b = open_stream(&c.base(1), &c.sdk_key).await;
+
+    let removed_at = std::time::Instant::now();
+    request(
+        &c.admin,
+        "DELETE",
+        &c.server(0)
+            .url(&format!("/api/projects/{project}/members/{alice_id}")),
+        None,
+        204,
+    )
+    .await;
+    let closed_a = ended_within(alice_a, Duration::from_secs(10)).await;
+    let closed_b = ended_within(alice_b, Duration::from_secs(10)).await;
+    let elapsed = removed_at.elapsed();
+    // Nobody else's stream is touched: still open 2 s later.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (bob_open, sdk_open) = (!bob_b.is_finished(), !sdk_b.is_finished());
+    bob_b.abort();
+    sdk_b.abort();
+    let reconnect = alice
+        .get(format!("{}/stream", c.base(1)))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    let m0 = scrape(&c.server(0).metrics_addr()).await;
+    let m1 = scrape(&c.server(1).metrics_addr()).await;
+    eprintln!(
+        "#89 removal: closed on A {closed_a}, on B {closed_b} ({elapsed:?}); \
+         bob open {bob_open}, sdk open {sdk_open}; reconnect {reconnect}"
+    );
+    assert!(
+        closed_a,
+        "the removed member's stream on the instance that removed them"
+    );
+    assert!(closed_b, "the removed member's stream on another instance");
+    assert!(elapsed < Duration::from_secs(10));
+    assert!(bob_open, "another member's stream stays open");
+    assert!(
+        sdk_open,
+        "SDK-key streams of the project's environments stay open"
+    );
+    assert_eq!(reconnect, 403, "the reconnect is refused");
+    assert_eq!(
+        metric(
+            &m0,
+            "checkgate_resync_requests_total{trigger=\"member_removed\"}"
+        ),
+        1.0
+    );
+    for m in [&m0, &m1] {
+        assert_eq!(
+            metric(
+                m,
+                "checkgate_sse_disconnects_total{reason=\"access_revoked\"}"
+            ),
+            1.0
+        );
+    }
+    assert!(metric(&m1, "checkgate_sse_rejections_total{reason=\"forbidden\"}") >= 1.0);
+}
+
+/// Redis Pub/Sub is at-most-once: a membership that ends without a signal
+/// reaching an instance (here: removed in SQL, so no signal at all) still
+/// ends the stream at the next access recheck.
+#[tokio::test]
+async fn a_stream_whose_access_ends_without_a_signal_closes_at_the_recheck() {
+    let Some(env) = test_env() else { return };
+    let c = Cluster::start(
+        &env,
+        "cg_sec_89_backstop",
+        1,
+        &[("SSE_SESSION_RECHECK_SECS", Some("2"))],
+    )
+    .await;
+    let (alice_id, _, alice) = member(&c, "alice@acme.test").await;
+    let (_, _, bob) = member(&c, "bob@acme.test").await;
+    let alice_stream = open_stream_as(&alice, &c.base(0)).await;
+    let bob_stream = open_stream_as(&bob, &c.base(0)).await;
+    // Several rechecks pass with access intact: nothing closes.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!alice_stream.is_finished() && !bob_stream.is_finished());
+
+    sqlx::query("DELETE FROM project_members WHERE user_id = $1")
+        .bind(alice_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let removed_at = std::time::Instant::now();
+    let closed = ended_within(alice_stream, Duration::from_secs(10)).await;
+    let elapsed = removed_at.elapsed();
+    let bob_open = !bob_stream.is_finished();
+    bob_stream.abort();
+    eprintln!("#89 backstop: closed {closed} after {elapsed:?}, bob open {bob_open}");
+    assert!(closed, "closed by the recheck");
+    assert!(
+        elapsed <= Duration::from_secs(4),
+        "within one recheck interval (+ slack)"
+    );
+    assert!(bob_open);
 }
 
 // ── N4 ───────────────────────────────────────────────────────────────────────
@@ -375,4 +747,99 @@ async fn concurrent_failed_logins_cannot_exceed_the_lockout_limit() {
         "{statuses:?}"
     );
     assert_eq!(locked, 429, "the account is locked after the burst");
+}
+
+// ── #90 ──────────────────────────────────────────────────────────────────────
+
+/// A client that presents as `ip` to a server trusting 127.0.0.1 as a proxy.
+fn client_from(ip: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("X-Checkgate-Request", "true".parse().unwrap());
+    headers.insert("X-Forwarded-For", ip.parse().unwrap());
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+async fn try_login(client: &reqwest::Client, url: &str, password: &str) -> (u16, Value) {
+    let r = client
+        .post(url)
+        .json(&json!({ "email": ADMIN_EMAIL, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn one_clients_failures_do_not_lock_out_another_client() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_sec_90").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("TRUSTED_PROXIES", Some("127.0.0.1")),
+            ("LOGIN_MAX_FAILURES_PER_ACCOUNT", Some("12")),
+        ],
+    )
+    .await;
+    complete_setup(&server).await;
+    let login = server.url("/api/auth/login");
+    let attacker = client_from("203.0.113.7");
+    let user = client_from("198.51.100.20");
+
+    // Client A: the sequential semantics are those of 0.2.0, per client.
+    for expected_remaining in [4, 3, 2, 1] {
+        let (status, body) = try_login(&attacker, &login, "wrong-password").await;
+        assert_eq!(status, 401);
+        assert_eq!(body["attempts_remaining"], expected_remaining);
+    }
+    let (status, _) = try_login(&attacker, &login, "wrong-password").await;
+    assert_eq!(status, 429, "the fifth failure locks client A out");
+    let (status, body) = try_login(&attacker, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429, "A stays locked, even with the right password");
+    assert!(body["retry_after_seconds"].as_i64().unwrap() > 0);
+
+    // Client B is unaffected: full allowance, and the right password works.
+    let (status, body) = try_login(&user, &login, "wrong-password").await;
+    assert_eq!(
+        (status, body["attempts_remaining"].as_i64()),
+        (401, Some(4))
+    );
+    let (status, _) = try_login(&user, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 200, "client B logs in while A is locked out");
+    // B's success clears only B's failures; A is still locked.
+    let (status, _) = try_login(&attacker, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429);
+
+    // The per-account ceiling (12 here) still bounds the passwords checked
+    // across many clients: 5 (A) + 5 + 2 more from new clients reach it, and
+    // then every client, B included, is refused.
+    for i in 0..7 {
+        let (status, _) = try_login(&client_from(&format!("192.0.2.{i}")), &login, "nope").await;
+        assert!(status == 401 || status == 429, "{status}");
+    }
+    let (status, body) = try_login(&user, &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429, "account ceiling reached: {body}");
+    let checked = server
+        .log()
+        .matches("Login failed: invalid credentials")
+        .count();
+    // 5 (A) + 1 (B, then cleared by B's success) + 7 others = 13 checked;
+    // the failures standing in the window never exceed the ceiling.
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let standing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_attempts WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(checked, 13, "every password check accounted for");
+    assert!(
+        standing <= 12,
+        "failures in the window bounded by the ceiling: {standing}"
+    );
 }

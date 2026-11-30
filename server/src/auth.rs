@@ -244,6 +244,20 @@ pub(crate) fn get_session_claims(ctx: &AuthContext) -> Option<SessionClaims> {
         .or_else(|| ctx.pat.clone().map(|p| p.claims))
 }
 
+/// When the credential behind this request stops being valid, in Unix
+/// seconds: the session's expiry, or the personal access token's
+/// (`i64::MAX` for a token that never expires, and for SDK keys, which have
+/// no expiry and are revoked through `RESYNC` instead).
+pub(crate) fn credential_expires_at(ctx: &AuthContext) -> i64 {
+    if let Some(session) = &ctx.session {
+        return session.expires_at;
+    }
+    ctx.pat
+        .as_ref()
+        .and_then(|p| p.expires_at)
+        .map_or(i64::MAX, time::OffsetDateTime::unix_timestamp)
+}
+
 /// Returns the scope of the personal access token that authenticated this
 /// request, or `None` if the caller used a session cookie or SDK key instead
 /// (a session already carries full user identity, and an SDK key is confined

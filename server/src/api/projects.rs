@@ -493,22 +493,41 @@ async fn remove_member(
     let role = project_role(&state.db, &jar, &project_id).await?;
     assert_admin(&role)?;
 
-    let result =
-        sqlx::query("DELETE FROM project_members WHERE project_id = $1::uuid AND user_id = $2")
-            .bind(&project_id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to remove project member");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-
-    if result.rows_affected() == 0 {
+    // The canonical id, as streams record it (the path may spell the UUID
+    // differently).
+    let removed: Option<String> = sqlx::query_scalar(
+        "DELETE FROM project_members WHERE project_id = $1::uuid AND user_id = $2 \
+         RETURNING project_id::text",
+    )
+    .bind(&project_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to remove project member");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let Some(project_id) = removed else {
         return Err(StatusCode::NOT_FOUND);
-    }
+    };
 
     info!(project_id = %project_id, user_id = %user_id, "Member removed from project");
+    // Close the removed user's open streams for this project on every
+    // instance (only theirs). If Redis does not take the signal, streams on
+    // other instances close at their next access recheck
+    // (`SSE_SESSION_RECHECK_SECS`) instead.
+    state
+        .metrics
+        .resync(crate::metrics::ResyncTrigger::member_removed);
+    let event = crate::sync::SyncEvent::revoke_member(project_id.clone(), user_id);
+    if !crate::sync::publish_and_relay(&state, event).await {
+        warn!(
+            project_id = %project_id,
+            user_id = %user_id,
+            "Member removed, but the stream revocation could not be published to Redis: \
+             their streams on other instances close at the next access recheck"
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
