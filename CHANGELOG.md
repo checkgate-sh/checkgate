@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Server:** the evaluation playground can no longer take capacity from SDK
+
+  traffic. It has its own unqueued concurrency limit
+  (`PLAYGROUND_MAX_CONCURRENT`, default a quarter of `DB_MAX_CONNECTIONS`,
+  1–4; beyond it `503` with `Retry-After`), and each evaluation reads only the
+  flag, its prerequisites and the segments they reference instead of the whole
+  environment. Results are unchanged. New metrics:
+  `playground_evaluations_total{outcome="rejected"}`, `playground_in_flight`
+  (#75).
+- **Server:** `/health/ready` caches its database probe for 1 s and shares it
+  between concurrent callers, so probe traffic costs at most one query per
+  second per instance; a lost database is still reported within 3 s. New
+  metric `readiness_db_probes_total` (#76).
+
 - **Docker:** every `docker run` example of the image now passes
 
   `--stop-timeout 30` (ECS: `stopTimeout: 30`), and the docs show
@@ -37,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Tests:** `server/tests/integration.rs` and `e2e_sse.rs` start their
   servers on port 0 through the shared harness instead of picking a free port
   and binding it later, which could race on busy CI runners (#79).
+
 
 - **Flutter: `connect()` no longer hangs after a failed engine load** (#87).
 

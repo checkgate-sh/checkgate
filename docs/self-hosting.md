@@ -243,6 +243,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SSE_MAX_CONNECTIONS` | `10000` | Open SSE streams per instance; `0` = unlimited. Beyond it: `503` + `Retry-After` |
 | `SSE_BOOTSTRAP_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | Concurrent SSE bootstraps and snapshot reads |
 | `SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS` | `10` | Wait for a bootstrap slot before `503` |
+| `PLAYGROUND_MAX_CONCURRENT` | ¼ of `DB_MAX_CONNECTIONS`, 1–4 | Evaluation-playground requests evaluated at once per instance (1–1024), separate from the SDK limits above; further requests get `503` with `Retry-After` immediately (not queued) |
 | `SSE_HEARTBEAT_INTERVAL_SECS` | `15` | Quiet time before a stream gets a `heartbeat` event (1–300). SDKs reconnect after 3 missed intervals; keep it below your proxy's idle timeout |
 | `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, and that the credential has not expired (1–3600). Removing a member closes their streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
 | `SSE_RESYNC_SPREAD_MS` | `5000` | Window over which resynced streams are closed |

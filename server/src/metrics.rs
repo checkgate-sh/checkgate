@@ -138,6 +138,8 @@ pub enum PlaygroundOutcome {
     not_found,
     invalid,
     error,
+    /// Refused at `PLAYGROUND_MAX_CONCURRENT` (503), before reading anything.
+    rejected,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -306,6 +308,8 @@ pub struct Metrics {
     /// activity, which a rise in signals SDKs that cannot hold a stream.
     pub snapshot_requests: Family<SnapshotLabels, Counter>,
     pub playground_evaluations: Family<PlaygroundLabels, Counter>,
+    pub playground_in_flight: Gauge,
+    pub readiness_db_probes: Counter,
 
     pub db_pool_connections: Gauge,
     pub db_pool_idle_connections: Gauge,
@@ -483,6 +487,18 @@ impl Metrics {
             "Evaluation playground requests, by outcome",
             playground_evaluations.clone(),
         );
+        let readiness_db_probes = Counter::default();
+        r.register(
+            p("readiness_db_probes"),
+            "Database queries run by /health/ready (cached for 1 s, shared by concurrent probes)",
+            readiness_db_probes.clone(),
+        );
+        let playground_in_flight = Gauge::default();
+        r.register(
+            p("playground_in_flight"),
+            "Evaluation playground requests running now (at most PLAYGROUND_MAX_CONCURRENT)",
+            playground_in_flight.clone(),
+        );
 
         let db_pool_connections = Gauge::default();
         r.register(
@@ -653,6 +669,8 @@ impl Metrics {
             snapshot_duration,
             snapshot_requests,
             playground_evaluations,
+            playground_in_flight,
+            readiness_db_probes,
             db_pool_connections,
             db_pool_idle_connections,
             db_pool_max_connections,

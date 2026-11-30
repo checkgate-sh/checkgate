@@ -93,6 +93,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Invalid shutdown/readiness setting");
         e
     })?;
+    let playground_max =
+        api::playground::PlaygroundLimits::init_from_env(max_conns).map_err(|e| {
+            error!(error = %e, "Invalid PLAYGROUND_MAX_CONCURRENT");
+            e
+        })?;
+    info!(
+        max_concurrent = playground_max,
+        "Evaluation playground: concurrent evaluations per instance (separate from SDK traffic)"
+    );
     let sse_limits = Arc::new(stream::SseLimits::from_env(max_conns).map_err(|e| {
         error!(error = %e, "Invalid SSE limit");
         e
