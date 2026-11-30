@@ -5,6 +5,17 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- **`@checkgate/openfeature-provider`: `PROVIDER_READY` is emitted once on
+  startup** (#82). The provider emitted its own READY while `initialize()`
+  was still pending, and the OpenFeature SDK emitted another when it resolved,
+  so handlers registered before `setProviderAndWait()` ran twice. The provider
+  now leaves the startup READY to the SDK; STALE → READY and ERROR → READY
+  (after an `initTimeoutMs` timeout) still emit exactly one READY.
+
 ## [0.2.0] - 2026-11-22
 
 Developer adoption: OpenFeature, Python, framework integrations, a local
