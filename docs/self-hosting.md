@@ -252,6 +252,31 @@ limits per request and the [per-address limits](#rate-limits), and what is
 stored expires with [analytics retention](#analytics-retention). Revoke a key
 that is being abused; its open streams close on every instance.
 
+### Webhook and integration destinations
+
+Webhook and chat-integration URLs are chosen by project admins, and the server
+connects to them. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, where
+cloud metadata services answer), `fd00:ec2::254` and the unspecified address are
+always refused. Loopback and private networks are allowed by default, because
+internal receivers are a supported use.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `WEBHOOK_ALLOW_PRIVATE_TARGETS` | `true` | `false` also refuses loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64.0.0/10`) and IPv6 ULA (`fc00::/7`) destinations, including their IPv4-mapped and NAT64 (`64:ff9b::/96`) forms |
+
+With `false`, the rule is enforced in three places: creating or updating a
+webhook or integration answers `422`; the delivery client's resolver drops
+refused addresses at connect time, so a hostname that resolves to a private
+address cannot be reached (there is no gap between checking and connecting);
+and rows stored before the setting changed are refused at delivery and logged
+as such. Integrations' plain-`http://localhost` development allowance applies
+only while private targets are allowed. Redirects are never followed.
+
+This is defence in depth, not a replacement for network policy: also restrict
+the server's egress (security group, Kubernetes `NetworkPolicy`, firewall) to
+the destinations your webhooks need, which covers translation prefixes and
+anything else an application-level check cannot know about.
+
 ## First-run setup
 
 A fresh installation is claimed by whoever completes the setup wizard, so the

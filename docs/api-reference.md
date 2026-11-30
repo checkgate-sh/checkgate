@@ -1801,8 +1801,10 @@ Admin only.
 - `url` — required, non-empty. It may not name a link-local address (`169.254.0.0/16`, where
   cloud metadata services answer, `fe80::/10`), `fd00:ec2::254` or the unspecified address
   (`0.0.0.0/8`, `::`); a hostname that resolves only to such addresses fails at delivery.
-  Loopback and private addresses are allowed for internal receivers; restrict the server's
-  egress at the network layer if it must not reach them.
+  Loopback and private addresses are allowed for internal receivers unless the server runs
+  with `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` (since 0.2.1), which refuses them too (see
+  [self-hosting](./self-hosting.md#webhook-and-integration-destinations)); restrict the
+  server's egress at the network layer as well.
 - `secret` — optional; used to sign delivery payloads. Never returned afterwards.
 - `enabled` — optional, defaults to `true`
 
@@ -1939,7 +1941,8 @@ Content-Type: application/json
 **Response** `200 OK` — the created integration.
 
 **Response** `422 Unprocessable Entity` — unknown `kind`, an empty or non-HTTPS URL (plain
-`http://` is accepted only for `localhost`, `127.0.0.1` and `::1`), a refused address (the same
+`http://` is accepted only for `localhost`, `127.0.0.1` and `::1`, and not at all when
+`WEBHOOK_ALLOW_PRIVATE_TARGETS=false`), a refused address (the same
 rule as for [webhook URLs](#create-a-webhook)), or an unsupported event name.
 
 ### Update an Integration

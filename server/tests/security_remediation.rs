@@ -25,6 +25,8 @@
 //! - #90: login lockout is keyed on client and email: one client's failures
 //!   do not lock another client out, and a per-account ceiling still bounds
 //!   the passwords checked per window.
+//! - #91: `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` refuses loopback, private,
+//!   CGNAT and ULA destinations on write and at delivery.
 
 mod common;
 
@@ -115,6 +117,163 @@ async fn webhooks_and_integrations_refuse_link_local_destinations() {
     }
     eprintln!("N1 accepted link-local destinations: {accepted:#?}");
     assert!(accepted.is_empty(), "{accepted:#?}");
+}
+
+// ── #91 ──────────────────────────────────────────────────────────────────────
+
+/// A local receiver that counts the connections it accepts.
+async fn counting_receiver() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&hits);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    (port, hits)
+}
+
+#[tokio::test]
+async fn private_targets_are_refused_when_the_setting_is_off() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_sec_91").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[("WEBHOOK_ALLOW_PRIVATE_TARGETS", Some("false"))],
+    )
+    .await;
+    let (admin, _, env_id) = complete_setup(&server).await;
+    let hooks = server.url(&format!("/api/environments/{env_id}/webhooks"));
+    let chats = server.url(&format!("/api/environments/{env_id}/integrations"));
+    let post = |url: String, body: Value| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .post(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+
+    let mut accepted = Vec::new();
+    for url in [
+        "http://127.0.0.1:9/h",
+        "http://localhost:9/h",
+        "http://[::1]/h",
+        "http://10.0.0.5/h",
+        "http://172.16.0.1/h",
+        "http://192.168.1.10/h",
+        "https://100.64.0.1/h",
+        "https://[fd00::1]/h",
+        "https://[::ffff:10.0.0.5]/h",
+        "https://[::ffff:127.0.0.1]/h",
+        "http://2130706433/h",
+        // Link-local stays refused.
+        "http://169.254.169.254/",
+    ] {
+        let status = post(hooks.clone(), json!({ "name": "x", "url": url })).await;
+        if status != 422 {
+            accepted.push(format!("webhook {url}: {status}"));
+        }
+        let status = post(
+            chats.clone(),
+            json!({ "kind": "slack", "name": "x", "webhook_url": url }),
+        )
+        .await;
+        if status != 422 {
+            accepted.push(format!("integration {url}: {status}"));
+        }
+    }
+    // Public destinations still work; patching one to a private address is refused.
+    let hook = request(
+        &admin,
+        "POST",
+        &hooks,
+        Some(json!({ "name": "ok", "url": "https://hooks.example.com/h" })),
+        200,
+    )
+    .await;
+    let patched = admin
+        .patch(format!("{hooks}/{}", hook["id"].as_str().unwrap()))
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "url": "http://10.1.2.3/" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    if patched != 422 {
+        accepted.push(format!("webhook patch: {patched}"));
+    }
+    eprintln!("#91 accepted private destinations: {accepted:#?}");
+    assert!(accepted.is_empty(), "{accepted:#?}");
+    // Deliveries run one webhook after another; the public one above would
+    // spend its retries on an unresolvable name first.
+    request(
+        &admin,
+        "DELETE",
+        &format!("{hooks}/{}", hook["id"].as_str().unwrap()),
+        None,
+        204,
+    )
+    .await;
+
+    // At delivery: a row stored before the setting was turned off (inserted
+    // directly) points at a live local receiver. The flag change must not
+    // reach it, and the delivery log records the refusal.
+    let (port, hits) = counting_receiver().await;
+    let pool = sqlx::PgPool::connect(&db).await.unwrap();
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO webhooks (environment_id, name, url) VALUES ($1::uuid, 'old', $2) RETURNING id::text",
+    )
+    .bind(&env_id)
+    .bind(format!("http://127.0.0.1:{port}/hook"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/flags")),
+        Some(json!({ "key": "egress", "is_enabled": true })),
+        200,
+    )
+    .await;
+    let mut error = None;
+    for _ in 0..50 {
+        error = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT error FROM webhook_deliveries WHERE webhook_id = $1::uuid LIMIT 1",
+        )
+        .bind(&id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .flatten();
+        if error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("#91 delivery to a stored loopback row: {error:?}, receiver hits {hits:?}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("private")),
+        "{error:?}"
+    );
 }
 
 // ── N2 ───────────────────────────────────────────────────────────────────────
