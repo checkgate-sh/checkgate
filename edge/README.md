@@ -163,7 +163,8 @@ A complete Worker with a Cron Trigger that keeps the snapshot warm is in
 - ES module, no dependencies, no TypeScript declarations; `engines`:
   Node.js >= 18. Needs a global `fetch` or `fetchImpl`.
 - Tested in CI: the unit suite (caching, stale-while-revalidate, fail-open,
-  de-duplication) on Node.js 22 with a fake core.
+  de-duplication) on Node.js 18 and 22 with a fake core. Node.js 18 is past
+  end of life: tested for compatibility, not supported.
 - The Cloudflare Workers example is provided but not run in CI. Other edge
   runtimes (Deno Deploy, Fastly, Vercel Edge) need only `fetch` and a way to load
   the `.wasm` for `createWasmCore()`, and are untested.

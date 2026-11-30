@@ -15,7 +15,9 @@ npm install -g @checkgate/cli
 npx @checkgate/cli typegen --help
 ```
 
-Requires Node 18+ (it uses the built-in `fetch`) and has zero runtime dependencies.
+Requires Node.js 18 or later (`engines: >=18`; it uses the built-in `fetch`) and has zero runtime
+dependencies. CI tests it on Node.js 18 and 22; 18 and 20 are past end of life (18 is tested for
+compatibility, not supported), so prefer 22 or later.
 
 ## Usage
 

@@ -27,7 +27,7 @@ Each framework is an optional peer dependency: install only the one you use.
 
 | Package | Supported |
 |---|---|
-| Node.js | 22.12 or later (tested on 22, 24 and 26) |
+| Node.js | 22.12 or later (`engines: ">=22.12.0"`; tested on 22.12.0, the latest 22, 24 and 26) |
 | `@checkgate/node` | 0.1.31 or later, below 0.3 |
 | `express` | 5.x |
 | `fastify` | 5.x (`fastify-plugin` is a dependency of this package) |

@@ -259,7 +259,7 @@ adapter calls `client.disconnect()` exactly once.
 
 | | Supported |
 |---|---|
-| Node.js | 22.12 or later (`engines: ">=22.12.0"`); CI tests 22, 24 and 26 |
+| Node.js | 22.12 or later (`engines: ">=22.12.0"`); CI tests 22.12.0, the latest 22, 24 and 26 |
 | `@checkgate/node` | `>=0.1.31 <0.3.0` |
 | `express` | 5.x |
 | `fastify` | 5.x (`fastify-plugin` is a dependency of this package) |
