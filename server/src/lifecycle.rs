@@ -107,8 +107,22 @@ impl DbProbe {
                     }
                     ok
                 });
-                // A probe task that panicked or was aborted reports unready.
-                let probe = async move { task.await.unwrap_or(false) }.boxed().shared();
+                // A probe task that panicked or was aborted reports unready
+                // once and clears itself, so the next caller probes again
+                // instead of waiting on a result that never comes.
+                let this = std::sync::Arc::clone(self);
+                let probe = async move {
+                    task.await.unwrap_or_else(|_| {
+                        let mut state = this.lock();
+                        state.last = Some((Instant::now(), false));
+                        if state.in_flight.as_ref().is_some_and(|(i, _)| *i == id) {
+                            state.in_flight = None;
+                        }
+                        false
+                    })
+                }
+                .boxed()
+                .shared();
                 state.in_flight = Some((id, probe.clone()));
                 probe
             }

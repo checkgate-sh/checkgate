@@ -843,3 +843,97 @@ async fn one_clients_failures_do_not_lock_out_another_client() {
         "failures in the window bounded by the ceiling: {standing}"
     );
 }
+
+// ── 0.2.1 review follow-ups ──────────────────────────────────────────────────
+
+/// An IPv6 client usually controls a whole /64, so the per-client login
+/// allowance is per /64, as the rate limiter's budget is.
+#[tokio::test]
+async fn ipv6_addresses_in_one_64_share_a_login_allowance() {
+    let Some(env) = test_env() else { return };
+    let db = env.fresh_database("cg_sec_90_v6").await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("TRUSTED_PROXIES", Some("127.0.0.1")),
+        ],
+    )
+    .await;
+    complete_setup(&server).await;
+    let login = server.url("/api/auth/login");
+    // Five failures spread over five addresses of one /64 ...
+    for i in 1..=4 {
+        let (status, body) =
+            try_login(&client_from(&format!("2001:db8:0:1::{i}")), &login, "wrong").await;
+        assert_eq!(
+            (status, body["attempts_remaining"].as_i64()),
+            (401, Some(5 - i))
+        );
+    }
+    let (status, _) = try_login(&client_from("2001:db8:0:1::5"), &login, "wrong").await;
+    assert_eq!(status, 429, "the fifth failure from the /64 locks it out");
+    // ... lock out every address of that /64, even with the right password ...
+    let (status, _) = try_login(&client_from("2001:db8:0:1::ffff"), &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 429);
+    // ... but not another /64.
+    let (status, _) = try_login(&client_from("2001:db8:0:2::1"), &login, ADMIN_PASSWORD).await;
+    assert_eq!(status, 200);
+}
+
+/// A stream opened with a personal access token closes once the token is
+/// revoked (at the next access recheck).
+#[tokio::test]
+async fn a_revoked_tokens_open_stream_closes_at_the_recheck() {
+    let Some(env) = test_env() else { return };
+    let c = Cluster::start(
+        &env,
+        "cg_sec_pat_revoke",
+        1,
+        &[("SSE_SESSION_RECHECK_SECS", Some("2"))],
+    )
+    .await;
+    let token = request(
+        &c.admin,
+        "POST",
+        &c.server(0).url("/api/tokens"),
+        Some(json!({ "name": "leaked", "scope": "read_only" })),
+        200,
+    )
+    .await;
+    let keep = request(
+        &c.admin,
+        "POST",
+        &c.server(0).url("/api/tokens"),
+        Some(json!({ "name": "kept", "scope": "read_only" })),
+        200,
+    )
+    .await;
+    let revoked_stream = open_stream(&c.base(0), token["token"].as_str().unwrap()).await;
+    let kept_stream = open_stream(&c.base(0), keep["token"].as_str().unwrap()).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !revoked_stream.is_finished(),
+        "a valid token's stream stays open"
+    );
+    request(
+        &c.admin,
+        "DELETE",
+        &c.server(0).url(&format!("/api/tokens/{}", token["id"])),
+        None,
+        204,
+    )
+    .await;
+    let revoked_at = std::time::Instant::now();
+    let closed = ended_within(revoked_stream, Duration::from_secs(10)).await;
+    let elapsed = revoked_at.elapsed();
+    let kept_open = !kept_stream.is_finished();
+    kept_stream.abort();
+    eprintln!(
+        "PAT revocation: stream closed {closed} after {elapsed:?}; other token's stream open {kept_open}"
+    );
+    assert!(closed);
+    assert!(elapsed <= Duration::from_secs(4), "{elapsed:?}");
+    assert!(kept_open);
+}

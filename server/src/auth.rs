@@ -35,6 +35,9 @@ pub(crate) struct SessionClaims {
 /// same project memberships — capped by `scope`.
 #[derive(Clone)]
 pub(crate) struct PatIdentity {
+    /// `personal_access_tokens.id`; streams opened with the token re-check
+    /// that it still exists (a revoked token's stream must close).
+    pub id: i64,
     pub claims: SessionClaims,
     /// [`SCOPE_READ_ONLY`], [`SCOPE_PROPOSE`] or [`SCOPE_READ_WRITE`]. Any
     /// other value (a scope added by a newer release, then rolled back) is
@@ -164,6 +167,7 @@ async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentit
         .await;
 
     Ok(Some(PatIdentity {
+        id,
         claims: SessionClaims {
             user_id: row.get("user_id"),
             expires_at: i64::MAX,
@@ -242,6 +246,15 @@ pub(crate) fn get_session_claims(ctx: &AuthContext) -> Option<SessionClaims> {
     ctx.session
         .clone()
         .or_else(|| ctx.pat.clone().map(|p| p.claims))
+}
+
+/// The personal access token that authenticated this request, when it was one
+/// (a session cookie takes priority, as in [`get_session_claims`]).
+pub(crate) fn pat_id(ctx: &AuthContext) -> Option<i64> {
+    if ctx.session.is_some() {
+        return None;
+    }
+    ctx.pat.as_ref().map(|p| p.id)
 }
 
 /// When the credential behind this request stops being valid, in Unix
@@ -579,6 +592,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         req.extensions_mut().insert(PatIdentity {
+            id: 1,
             claims: SessionClaims {
                 user_id: 1,
                 expires_at: i64::MAX,

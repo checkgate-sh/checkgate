@@ -207,7 +207,8 @@ fn random_connection_id() -> String {
 /// - **Backstop:** Redis Pub/Sub is at-most-once, so every
 ///   `SSE_SESSION_RECHECK_SECS` (default 30, jittered) the stream re-reads the
 ///   user's role and memberships and closes if any project it covers is no
-///   longer readable, or if its session or token has expired. A lost signal
+///   longer readable, if its session or token has expired, or if its
+///   personal access token has been revoked. A lost signal
 ///   therefore leaves access open for at most that interval. A database error
 ///   keeps the stream (it grants nothing new) and is retried next interval.
 ///
@@ -220,6 +221,9 @@ struct StreamScope {
     projects: HashSet<String>,
     /// Unix seconds; `i64::MAX` for a token that never expires.
     expires_at: i64,
+    /// The personal access token the stream was opened with, if any: the
+    /// recheck also closes the stream once the token is revoked.
+    token_id: Option<i64>,
 }
 
 impl StreamScope {
@@ -235,23 +239,29 @@ impl StreamScope {
             return Ok(false);
         }
         let projects: Vec<String> = self.projects.iter().cloned().collect();
-        let row: Option<(String, i64)> = tokio::time::timeout(
+        let row: Option<(String, i64, bool)> = tokio::time::timeout(
             Duration::from_secs(2),
             sqlx::query_as(
                 "SELECT u.role, (SELECT count(*) FROM project_members pm \
-                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)) \
+                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)), \
+                 ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
+                   WHERE t.id = $3 AND t.user_id = u.id)) \
                  FROM users u WHERE u.id = $1",
             )
             .bind(self.user_id)
             .bind(&projects)
+            .bind(self.token_id)
             .fetch_optional(db),
         )
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
-        let Some((role, members)) = row else {
+        let Some((role, members, token_valid)) = row else {
             return Ok(false); // the user was deleted
         };
+        if !token_valid {
+            return Ok(false); // the personal access token was revoked
+        }
         if role == "admin" {
             return Ok(true);
         }
@@ -351,6 +361,7 @@ pub async fn sse_handler(
             admin,
             projects: rows.iter().map(|(_, project)| project.clone()).collect(),
             expires_at: token_expires_at,
+            token_id: crate::auth::pat_id(&ctx),
         });
         rows.into_iter().map(|(env, _)| env).collect()
     } else {

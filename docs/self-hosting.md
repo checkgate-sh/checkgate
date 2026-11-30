@@ -245,7 +245,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS` | `10` | Wait for a bootstrap slot before `503` |
 | `PLAYGROUND_MAX_CONCURRENT` | ¼ of `DB_MAX_CONNECTIONS`, 1–4 | Evaluation-playground requests evaluated at once per instance (1–1024), separate from the SDK limits above; further requests get `503` with `Retry-After` immediately (not queued) |
 | `SSE_HEARTBEAT_INTERVAL_SECS` | `15` | Quiet time before a stream gets a `heartbeat` event (1–300). SDKs reconnect after 3 missed intervals; keep it below your proxy's idle timeout |
-| `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, and that the credential has not expired (1–3600). Removing a member closes their streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
+| `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, that the credential has not expired and, for a personal access token, that it has not been revoked (1–3600). Removing a member closes their streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
 | `SSE_RESYNC_SPREAD_MS` | `5000` | Window over which resynced streams are closed |
 | `TCP_USER_TIMEOUT_SECS` | `60` | Linux: abort connections whose data stays unacknowledged this long; `0` disables |
 | `REDIS_CHANNEL` | `checkgate_updates` | Redis Pub/Sub channel for change events; also prefixes the ingest-quota keys, so deployments sharing one Redis must use different values |
@@ -292,6 +292,13 @@ address cannot be reached (there is no gap between checking and connecting);
 and rows stored before the setting changed are refused at delivery and logged
 as such. Integrations' plain-`http://localhost` development allowance applies
 only while private targets are allowed. Redirects are never followed.
+
+**Outbound proxies.** By default the delivery client honours `HTTP_PROXY`,
+`HTTPS_PROXY` and `ALL_PROXY`. A proxy resolves destination names itself, so
+Checkgate's address checks then apply only to IP-literal URLs. With
+`WEBHOOK_ALLOW_PRIVATE_TARGETS=false` the client ignores those variables and
+connects directly, so the setting holds. If webhooks must go through a proxy,
+keep the default and enforce destination rules at the proxy.
 
 This is defence in depth, not a replacement for network policy: also restrict
 the server's egress (security group, Kubernetes `NetworkPolicy`, firewall) to
@@ -360,7 +367,8 @@ Failed password logins are counted per account (the normalized email) over a
 
 - **Per client** (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5): reaching it
   locks *that client address* out of *that account* for 15 minutes from its
-  oldest failure in the window. Other clients — the legitimate user on their
+  oldest failure in the window. IPv6 clients are grouped by /64, as for the
+  rate limits: one host usually controls a whole /64. Other clients — the legitimate user on their
   own network — can still sign in. A successful login clears that client's
   failures only.
 - **Per account** (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50): failures

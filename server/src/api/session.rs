@@ -409,7 +409,11 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<(PrivateCookieJar, Json<UserInfo>), (StatusCode, Json<serde_json::Value>)> {
     let email = req.email.trim().to_lowercase();
-    let ip = client_ip.to_string();
+    // Failures are counted per client the way the rate limiter counts
+    // requests: an IPv6 client usually controls a whole /64, so keying the
+    // full address would give one host 2^64 "clients" (and so the whole
+    // per-account ceiling) instead of one per-client allowance.
+    let ip = crate::rate_limit::rate_key(client_ip).to_string();
 
     if email.is_empty() || req.password.is_empty() {
         return Err((

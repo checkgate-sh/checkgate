@@ -56,14 +56,26 @@ pub(crate) async fn read_capped_body(mut resp: reqwest::Response) -> String {
 /// Names are resolved through [`DestinationFilter`], so a hostname that
 /// resolves to a link-local address is refused at connect time, with no
 /// window between the check and the connection.
+///
+/// Proxies from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`)
+/// are honoured by default, as before. A proxy resolves the destination
+/// itself, so the resolver check above does not apply to hostnames sent
+/// through it: with `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` the client
+/// therefore connects directly and ignores those variables, so the setting
+/// holds. Deployments that must send webhooks through a proxy keep the
+/// default and enforce destination rules at the proxy.
 pub(crate) fn delivery_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Checkgate-Webhooks/1.0")
-        .dns_resolver(std::sync::Arc::new(DestinationFilter))
-        .build()
-        .unwrap_or_default()
+        .dns_resolver(std::sync::Arc::new(DestinationFilter));
+    let builder = if EgressPolicy::current().allow_private {
+        builder
+    } else {
+        builder.no_proxy()
+    };
+    builder.build().unwrap_or_default()
 }
 
 /// Why a delivery to a refused destination did not happen; stored in the
@@ -139,8 +151,10 @@ impl EgressPolicy {
     }
 }
 
-/// Loopback, RFC 1918, CGNAT or IPv6 ULA (after unwrapping IPv4-mapped and
-/// NAT64 forms).
+/// Loopback, RFC 1918, CGNAT or IPv6 ULA (after unwrapping the IPv4-mapped,
+/// IPv4-compatible, 6to4 and well-known NAT64 forms), plus the local-use
+/// NAT64 prefix `64:ff9b:1::/48` and deprecated site-local `fec0::/10`, which
+/// can lead anywhere on the local network.
 fn private_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
@@ -149,16 +163,30 @@ fn private_ip(ip: std::net::IpAddr) -> bool {
             v4.is_loopback() || v4.is_private() || (a == 100 && (64..=127).contains(&b))
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if v6.is_loopback() {
+                return true;
+            }
+            // IPv4-mapped `::ffff:a.b.c.d` and IPv4-compatible `::a.b.c.d`
+            // (`::` and `::1` are handled above and by `always_refused_ip`).
+            if let Some(v4) = v6.to_ipv4() {
                 return private_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            if let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = seg {
+            let embedded = |hi: u16, lo: u16| {
                 let [a, b] = hi.to_be_bytes();
                 let [c, d] = lo.to_be_bytes();
-                return private_ip(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+                IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+            };
+            match seg {
+                // Well-known NAT64 prefix 64:ff9b::/96.
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => private_ip(embedded(hi, lo)),
+                // Local-use NAT64 64:ff9b:1::/48 (RFC 8215): translator-defined.
+                [0x64, 0xff9b, 1, ..] => true,
+                // 6to4 2002:AABB:CCDD::/48 carries the IPv4 address AA.BB.CC.DD.
+                [0x2002, hi, lo, ..] => private_ip(embedded(hi, lo)),
+                // ULA fc00::/7, deprecated site-local fec0::/10.
+                [first, ..] => first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfec0,
             }
-            v6.is_loopback() || seg.first().is_some_and(|s| s & 0xfe00 == 0xfc00)
         }
     }
 }
@@ -557,9 +585,14 @@ mod tests {
             "https://[fd12:3456::1]/",
             "https://[::ffff:10.0.0.1]/",
             "https://[::ffff:127.0.0.1]/",
-            "https://[64:ff9b::a00:1]/", // NAT64 of 10.0.0.1
-            "http://2130706433/",        // 127.0.0.1 as one decimal number
-            "http://0x0a000001/",        // 10.0.0.1 in hexadecimal
+            "https://[64:ff9b::a00:1]/",     // NAT64 of 10.0.0.1
+            "https://[::10.0.0.1]/",         // IPv4-compatible
+            "https://[2002:a00:1::1]/",      // 6to4 of 10.0.0.1
+            "https://[2002:7f00:1::]/",      // 6to4 of 127.0.0.1
+            "https://[64:ff9b:1::808:808]/", // local-use NAT64
+            "https://[fec0::1]/",            // site-local
+            "http://2130706433/",            // 127.0.0.1 as one decimal number
+            "http://0x0a000001/",            // 10.0.0.1 in hexadecimal
         ];
         for url in private {
             assert!(
@@ -578,6 +611,8 @@ mod tests {
             "https://172.32.0.1/",     // just above 172.16/12
             "https://[fe00::1]/",      // outside fc00::/7 (and not link-local)
             "https://[2001:db8::1]/",
+            "https://[2002:808:808::1]/",  // 6to4 of 8.8.8.8
+            "https://[64:ff9b::808:808]/", // NAT64 of 8.8.8.8
             "https://notlocalhost.example/",
             "https://8.8.8.8/",
         ] {
