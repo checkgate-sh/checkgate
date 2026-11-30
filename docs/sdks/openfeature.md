@@ -18,7 +18,7 @@ OpenFeature API keeps working; evaluations are answered by the same local engine
 npm install @checkgate/openfeature-provider @checkgate/node @openfeature/server-sdk
 ```
 
-Requires Node.js 22 or later (CI tests 22, 24 and 26), `@openfeature/server-sdk` 1.17 or later
+Requires Node.js 20 or later (`engines: >=20`; CI tests 20, 22, 24 and 26; 20 reached end of life on 2026-04-30 and is tested for compatibility only, so prefer 22 or later), `@openfeature/server-sdk` 1.17 or later
 (tested with 1.23) and `@checkgate/node` 0.2.
 
 ## Quick start

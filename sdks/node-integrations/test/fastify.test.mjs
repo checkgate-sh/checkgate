@@ -98,3 +98,21 @@ test('[fastify] option errors surface from register()', async () => {
     app.register(checkgatePlugin, { client: makeClient('http://127.0.0.1:9'), readyTimeoutMs: 1000 })
     await assert.rejects(app.ready(), /must be below Fastify's pluginTimeout/)
 })
+
+test('[fastify] the ESM default import, the named import and require() are the same plugin and register (#83)', async () => {
+    const esm = await import('@checkgate/node-integrations/fastify')
+    const { createTestClient } = require('@checkgate/node-integrations')
+    assert.equal(esm.default, checkgatePlugin, 'default import is module.exports')
+    assert.equal(esm.checkgatePlugin, checkgatePlugin)
+    assert.equal(checkgatePlugin.default, checkgatePlugin)
+    assert.equal(checkgatePlugin.checkgatePlugin, checkgatePlugin)
+    for (const plugin of [esm.default, esm.checkgatePlugin]) {
+        const client = createTestClient({ on: true })
+        const app = Fastify({ logger: false })
+        await app.register(plugin, { client, context: () => ({ key: 'u' }) })
+        app.get('/', async (request) => ({ on: request.checkgate.isEnabled('on'), shared: app.checkgate === client }))
+        const res = await app.inject({ method: 'GET', url: '/' })
+        assert.deepEqual(res.json(), { on: true, shared: true })
+        await app.close()
+    }
+})
