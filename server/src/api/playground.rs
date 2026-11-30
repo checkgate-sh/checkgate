@@ -408,10 +408,21 @@ async fn evaluate(
     path: EvaluatePath,
     body: Result<Json<EvaluateRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, StatusCode> {
-    check_env_access(&state.db, &jar, &path.env_id).await?;
     if !super::flags::is_valid_flag_key(&path.key) {
         return Err(StatusCode::NOT_FOUND);
     }
+    // Everything after this point reads the database, the access check
+    // included: bounded, unqueued.
+    let limits = PlaygroundLimits::get();
+    let Ok(_permit) = Arc::clone(&limits.permits).try_acquire_owned() else {
+        warn!(
+            limit = limits.max,
+            "playground: at PLAYGROUND_MAX_CONCURRENT — refusing"
+        );
+        return Ok(busy());
+    };
+    let _in_flight = InFlight::new(&state.metrics);
+    check_env_access(&state.db, &jar, &path.env_id).await?;
     let request = match body {
         Ok(Json(request)) => request,
         // An over-limit body keeps its own status (413), as on every route.
@@ -433,17 +444,6 @@ async fn evaluate(
         Ok(a) => a,
         Err(message) => return Ok(invalid(message)),
     };
-
-    // Everything after this point reads the database: bounded, unqueued.
-    let limits = PlaygroundLimits::get();
-    let Ok(_permit) = Arc::clone(&limits.permits).try_acquire_owned() else {
-        warn!(
-            limit = limits.max,
-            "playground: at PLAYGROUND_MAX_CONCURRENT — refusing"
-        );
-        return Ok(busy());
-    };
-    let _in_flight = InFlight::new(&state.metrics);
 
     let closure = load_closure(&state.db, &path.env_id, &path.key)
         .await
