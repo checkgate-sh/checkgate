@@ -75,6 +75,25 @@ This starts a single container that includes:
 - **Checkgate server** — REST API + SSE stream on port `3000`
 - **React dashboard** — served at `http://localhost:3000`
 
+Without Compose, the same container with `docker run`:
+
+```bash
+# --stop-timeout 30: on `docker stop`, the server drains (up to 20 s), then the
+# bundled Redis and PostgreSQL shut down cleanly. Docker's default of 10 s can
+# kill PostgreSQL mid-shutdown, which then runs crash recovery on the next start.
+docker run -d --name checkgate -p 3000:3000 --stop-timeout 30 \
+  -e SESSION_SECRET="$(openssl rand -hex 32)" \
+  -e SETUP_TOKEN="$(openssl rand -hex 32)" \
+  -e POSTGRES_PASSWORD=strong-db-password \
+  -v checkgate_pgdata:/var/lib/postgresql/data \
+  -v checkgate_redis:/var/lib/redis \
+  ghcr.io/checkgate-sh/checkgate:<version>
+```
+
+Stop and restart it with the same allowance: `docker stop -t 30 checkgate`,
+`docker restart -t 30 checkgate`. The `stop_grace_period: 30s` above does the
+same for Compose.
+
 Open the dashboard and enter the setup token (see [First-run setup](#first-run-setup)).
 Keep the `checkgate_pgdata` volume: it holds all of your data and survives
 container restarts, re-creation and image upgrades.
@@ -85,7 +104,8 @@ Pass both connection strings; the container then starts only the server and
 dashboard:
 
 ```bash
-docker run -d --name checkgate -p 3000:3000 \
+# --stop-timeout 30: room for the server's 20 s graceful drain (Docker's default is 10 s).
+docker run -d --name checkgate -p 3000:3000 --stop-timeout 30 \
   -e DATABASE_URL="postgres://checkgate:password@your-postgres:5432/checkgate" \
   -e REDIS_URL="redis://your-redis:6379" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \
@@ -536,7 +556,8 @@ through Redis.)
    ```
 5. Run:
    ```bash
-   docker run -d --env-file .env -p 3000:3000 \
+   # --stop-timeout 30: room for the 20 s graceful drain (Docker's default is 10 s)
+   docker run -d --env-file .env -p 3000:3000 --stop-timeout 30 \
      ghcr.io/checkgate-sh/checkgate:<version>
    ```
 
@@ -557,6 +578,7 @@ reference them with `secrets` in production):
       "name": "checkgate",
       "image": "ghcr.io/checkgate-sh/checkgate:<version>",
       "portMappings": [{"containerPort": 3000}],
+      "stopTimeout": 30,
       "environment": [
         {"name": "DATABASE_URL", "value": "postgres://..."},
         {"name": "REDIS_URL", "value": "redis://..."},

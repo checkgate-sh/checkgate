@@ -107,6 +107,13 @@ RUN sed -i 's/\r//' /entrypoint.sh && chmod +x /entrypoint.sh && \
 
 EXPOSE 3000
 
+# Stopping takes up to SHUTDOWN_GRACE_PERIOD_SECS (20 s) for the server's
+# drain, then a few seconds for the bundled PostgreSQL and Redis. Docker's
+# default stop timeout is 10 s: run with `--stop-timeout 30` (Compose:
+# `stop_grace_period: 30s`, Kubernetes: `terminationGracePeriodSeconds: 30`,
+# ECS: `stopTimeout: 30`). The label states it for tooling that reads labels.
+LABEL sh.checkgate.stop-timeout="30"
+
 # Liveness only: a database outage must not mark the container unhealthy.
 # Orchestrators should route traffic by /health/ready (see docs/operations).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
