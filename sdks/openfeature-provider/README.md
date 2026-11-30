@@ -168,7 +168,8 @@ client (`reportImpressions`, `sendEvaluationContext`).
 ## Compatibility
 
 - Node.js: the package declares `engines: { node: ">=20" }`; CI tests it on
-  Node.js 22, 24 and 26 (Node.js 20 reached end of life on 2026-04-30).
+  Node.js 20, 22, 24 and 26. Node.js 20 reached end of life on 2026-04-30: it
+  is tested for compatibility, not supported, so prefer 22 or later.
 - `@openfeature/server-sdk` `^1.17.0` (CI tests 1.23.0), server paradigm only.
 - `@checkgate/node` `>=0.2.0 <1`, which also sets the supported platforms
   (prebuilt native binaries for Linux, macOS and Windows; see its README).

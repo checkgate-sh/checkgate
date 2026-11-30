@@ -75,6 +75,25 @@ This starts a single container that includes:
 - **Checkgate server** — REST API + SSE stream on port `3000`
 - **React dashboard** — served at `http://localhost:3000`
 
+Without Compose, the same container with `docker run`:
+
+```bash
+# --stop-timeout 30: on `docker stop`, the server drains (up to 20 s), then the
+# bundled Redis and PostgreSQL shut down cleanly. Docker's default of 10 s can
+# kill PostgreSQL mid-shutdown, which then runs crash recovery on the next start.
+docker run -d --name checkgate -p 3000:3000 --stop-timeout 30 \
+  -e SESSION_SECRET="$(openssl rand -hex 32)" \
+  -e SETUP_TOKEN="$(openssl rand -hex 32)" \
+  -e POSTGRES_PASSWORD=strong-db-password \
+  -v checkgate_pgdata:/var/lib/postgresql/data \
+  -v checkgate_redis:/var/lib/redis \
+  ghcr.io/checkgate-sh/checkgate:<version>
+```
+
+Stop and restart it with the same allowance: `docker stop -t 30 checkgate`,
+`docker restart -t 30 checkgate`. The `stop_grace_period: 30s` above does the
+same for Compose.
+
 Open the dashboard and enter the setup token (see [First-run setup](#first-run-setup)).
 Keep the `checkgate_pgdata` volume: it holds all of your data and survives
 container restarts, re-creation and image upgrades.
@@ -85,7 +104,8 @@ Pass both connection strings; the container then starts only the server and
 dashboard:
 
 ```bash
-docker run -d --name checkgate -p 3000:3000 \
+# --stop-timeout 30: room for the server's 20 s graceful drain (Docker's default is 10 s).
+docker run -d --name checkgate -p 3000:3000 --stop-timeout 30 \
   -e DATABASE_URL="postgres://checkgate:password@your-postgres:5432/checkgate" \
   -e REDIS_URL="redis://your-redis:6379" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \
@@ -200,6 +220,8 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `TRUSTED_PROXIES` | _(none)_ | IPs/CIDRs whose forwarding header is believed (see [Rate limits](#rate-limits)) |
 | `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | Header trusted proxies set: `x-forwarded-for`, or `forwarded` (RFC 7239). Only one is ever read. |
 | `RATE_LIMIT_AUTH_PER_MINUTE` | `20` | Per-client login/setup budget; `0` disables |
+| `LOGIN_MAX_FAILURES_PER_CLIENT` | `5` | Failed logins for one account from one client address per 10 minutes before that client is locked out of it (see [Login lockout](#login-lockout)) |
+| `LOGIN_MAX_FAILURES_PER_ACCOUNT` | `50` | Failed logins for one account from all clients per 10 minutes before the account is locked for everyone; at least the per-client value |
 | `RATE_LIMIT_API_PER_MINUTE` | `300` | Per-client REST API budget; `0` disables |
 | `RATE_LIMIT_SDK_PER_MINUTE` | `600` | Per-client `/flags/snapshot` budget; `0` disables |
 | `RATE_LIMIT_SSE_PER_MINUTE` | `120` | Per-client SSE connection budget; `0` disables |
@@ -221,7 +243,9 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SSE_MAX_CONNECTIONS` | `10000` | Open SSE streams per instance; `0` = unlimited. Beyond it: `503` + `Retry-After` |
 | `SSE_BOOTSTRAP_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | Concurrent SSE bootstraps and snapshot reads |
 | `SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS` | `10` | Wait for a bootstrap slot before `503` |
+| `PLAYGROUND_MAX_CONCURRENT` | ¼ of `DB_MAX_CONNECTIONS`, 1–4 | Evaluation-playground requests evaluated at once per instance (1–1024), separate from the SDK limits above; further requests get `503` with `Retry-After` immediately (not queued) |
 | `SSE_HEARTBEAT_INTERVAL_SECS` | `15` | Quiet time before a stream gets a `heartbeat` event (1–300). SDKs reconnect after 3 missed intervals; keep it below your proxy's idle timeout |
+| `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, and that the credential has not expired (1–3600). Removing a member closes their streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
 | `SSE_RESYNC_SPREAD_MS` | `5000` | Window over which resynced streams are closed |
 | `TCP_USER_TIMEOUT_SECS` | `60` | Linux: abort connections whose data stays unacknowledged this long; `0` disables |
 | `REDIS_CHANNEL` | `checkgate_updates` | Redis Pub/Sub channel for change events; also prefixes the ingest-quota keys, so deployments sharing one Redis must use different values |
@@ -248,6 +272,31 @@ by the [per-key ingest quota](#per-key-ingest-quota), the 500-row and 256 KiB
 limits per request and the [per-address limits](#rate-limits), and what is
 stored expires with [analytics retention](#analytics-retention). Revoke a key
 that is being abused; its open streams close on every instance.
+
+### Webhook and integration destinations
+
+Webhook and chat-integration URLs are chosen by project admins, and the server
+connects to them. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, where
+cloud metadata services answer), `fd00:ec2::254` and the unspecified address are
+always refused. Loopback and private networks are allowed by default, because
+internal receivers are a supported use.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `WEBHOOK_ALLOW_PRIVATE_TARGETS` | `true` | `false` also refuses loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64.0.0/10`) and IPv6 ULA (`fc00::/7`) destinations, including their IPv4-mapped and NAT64 (`64:ff9b::/96`) forms |
+
+With `false`, the rule is enforced in three places: creating or updating a
+webhook or integration answers `422`; the delivery client's resolver drops
+refused addresses at connect time, so a hostname that resolves to a private
+address cannot be reached (there is no gap between checking and connecting);
+and rows stored before the setting changed are refused at delivery and logged
+as such. Integrations' plain-`http://localhost` development allowance applies
+only while private targets are allowed. Redirects are never followed.
+
+This is defence in depth, not a replacement for network policy: also restrict
+the server's egress (security group, Kubernetes `NetworkPolicy`, firewall) to
+the destinations your webhooks need, which covers translation prefixes and
+anything else an application-level check cannot know about.
 
 ## First-run setup
 
@@ -302,6 +351,41 @@ Ingestion also has a [quota per SDK key](#per-key-ingest-quota), which holds
 however many addresses use the key.
 Limiter state holds only recently active clients (IPv6 clients are grouped by
 /64) and is pruned every minute.
+
+### Login lockout
+
+Failed password logins are counted per account (the normalized email) over a
+10-minute window, in two scopes, on top of the per-client
+`RATE_LIMIT_AUTH_PER_MINUTE` budget:
+
+- **Per client** (`LOGIN_MAX_FAILURES_PER_CLIENT`, default 5): reaching it
+  locks *that client address* out of *that account* for 15 minutes from its
+  oldest failure in the window. Other clients — the legitimate user on their
+  own network — can still sign in. A successful login clears that client's
+  failures only.
+- **Per account** (`LOGIN_MAX_FAILURES_PER_ACCOUNT`, default 50): failures
+  from all clients together. It bounds how many passwords anyone can test
+  against one account per window, however many addresses they use, and
+  reaching it locks the account for every client until failures leave the
+  window.
+
+Both limits are enforced atomically, so concurrent attempts cannot exceed
+them. Responses do not say whether the account exists, and
+`attempts_remaining` reports only the calling client's own allowance.
+
+**Trade-off.** The per-account ceiling is what still lets an attacker who
+controls many addresses (at least ceiling ÷ per-client, 10 by default) lock a
+legitimate user out for a while. Since 0.2.1 a single client can no longer do
+that; a distributed one still can. Raising the ceiling makes that harder and
+allows more guesses per window; Checkgate does not claim full resistance to
+lockout as a denial of service. Use long, unique passwords (or put the
+dashboard behind your identity-aware proxy) for accounts that are likely
+targets.
+
+**Behind a proxy**, set [`TRUSTED_PROXIES`](#behind-a-reverse-proxy-or-load-balancer) so each client
+is identified by its own address. Without it every client shares the proxy's
+address, and the per-client limit behaves like the per-account limit of
+0.2.0 (five failures lock the account for everyone).
 
 ### Per-key ingest quota
 
@@ -473,7 +557,8 @@ through Redis.)
    ```
 5. Run:
    ```bash
-   docker run -d --env-file .env -p 3000:3000 \
+   # --stop-timeout 30: room for the 20 s graceful drain (Docker's default is 10 s)
+   docker run -d --env-file .env -p 3000:3000 --stop-timeout 30 \
      ghcr.io/checkgate-sh/checkgate:<version>
    ```
 
@@ -494,6 +579,7 @@ reference them with `secrets` in production):
       "name": "checkgate",
       "image": "ghcr.io/checkgate-sh/checkgate:<version>",
       "portMappings": [{"containerPort": 3000}],
+      "stopTimeout": 30,
       "environment": [
         {"name": "DATABASE_URL", "value": "postgres://..."},
         {"name": "REDIS_URL", "value": "redis://..."},

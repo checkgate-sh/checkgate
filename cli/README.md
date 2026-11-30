@@ -285,8 +285,9 @@ let fallback = defaults::CHECKOUT_COLOR;   // "blue"
 
 ## Runtime compatibility
 
-- Node.js 18 or later (`engines: >=18`; it uses the built-in `fetch`). CI tests it on Node.js 22.
-  Node.js 18 and 20 are past end of life, so prefer 22 or later.
+- Node.js 18 or later (`engines: >=18`; it uses the built-in `fetch`). CI tests it on Node.js 18
+  and 22. Node.js 18 and 20 are past end of life: 18 is tested for compatibility, not supported,
+  so prefer 22 or later.
 - Runs anywhere Node.js does; it needs network access only when it reads from a server.
 - Generated files import no SDK. The TypeScript wrapper takes any client with `getValue()` and
   `isEnabled()`, such as `@checkgate/node` or `@checkgate/web`; the Dart wrapper takes the client

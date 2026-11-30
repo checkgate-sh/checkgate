@@ -320,9 +320,10 @@ async fn deliver_with_retry(
         // Stored before this check existed; never retried.
         warn!(
             integration_id,
-            "Integration destination refused (link-local or unspecified address)"
+            reason = crate::webhook_fire::destination_refused_reason(),
+            "Integration destination refused"
         );
-        let refused = Some(crate::webhook_fire::DESTINATION_REFUSED);
+        let refused = Some(crate::webhook_fire::destination_refused_reason());
         log_delivery(
             &state.db,
             integration_id,
@@ -456,7 +457,7 @@ pub async fn send_test_message(
 
     let (outcome, response_body) = if crate::webhook_fire::refused_destination(url) {
         (
-            failed(crate::webhook_fire::DESTINATION_REFUSED.to_string()),
+            failed(crate::webhook_fire::destination_refused_reason().to_string()),
             None,
         )
     } else {

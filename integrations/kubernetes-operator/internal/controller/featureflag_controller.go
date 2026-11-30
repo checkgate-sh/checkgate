@@ -2,8 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -22,13 +25,25 @@ import (
 
 const finalizer = "flags.checkgate.io/finalizer"
 
+const (
+	// defaultResyncInterval re-reconciles a synced flag to correct
+	// out-of-band drift.
+	defaultResyncInterval = 5 * time.Minute
+	// defaultPendingPollInterval re-checks a pending change request: its
+	// approval or rejection happens in Checkgate, not in the cluster, so no
+	// watch event announces it.
+	defaultPendingPollInterval = time.Minute
+)
+
 // FlagAPI is the slice of the Checkgate client the controller needs. Narrowing
 // it to an interface lets the reconcile loop be unit-tested with a fake.
 type FlagAPI interface {
 	GetFlag(ctx context.Context, envID, key string) (*checkgate.Flag, error)
-	CreateFlag(ctx context.Context, envID string, flag *checkgate.Flag) (*checkgate.Flag, error)
-	ReplaceFlag(ctx context.Context, envID, key string, flag *checkgate.Flag) (*checkgate.Flag, error)
+	CreateFlagOrPropose(ctx context.Context, envID string, flag *checkgate.Flag) (*checkgate.Flag, *checkgate.ChangeRequest, error)
+	ReplaceFlagOrPropose(ctx context.Context, envID, key string, flag *checkgate.Flag) (*checkgate.Flag, *checkgate.ChangeRequest, error)
 	DeleteFlag(ctx context.Context, envID, key string) error
+	ListChangeRequests(ctx context.Context, envID, status string) ([]checkgate.ChangeRequest, error)
+	CancelChangeRequest(ctx context.Context, envID string, id int64) error
 }
 
 // FeatureFlagReconciler reconciles a FeatureFlag object into a Checkgate flag.
@@ -37,6 +52,15 @@ type FeatureFlagReconciler struct {
 	Scheme *runtime.Scheme
 	// NewClient builds a Checkgate API client; overridable in tests.
 	NewClient func(baseURL, token string) (FlagAPI, error)
+	// ResyncInterval and PendingPollInterval override the requeue delays
+	// (defaults: 5 minutes once synced, 1 minute while a change request is
+	// pending).
+	ResyncInterval      time.Duration
+	PendingPollInterval time.Duration
+
+	// identities caches, per server URL and token, the requester identity
+	// the server reported for the token's change requests. See requesterFor.
+	identities sync.Map
 }
 
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;create;update;patch;delete
@@ -53,12 +77,18 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	api, err := r.buildClient(ctx, &ff)
+	api, tokenID, err := r.buildClient(ctx, &ff)
 
-	// Handle deletion: remove the flag from Checkgate, then drop the finalizer.
+	// Handle deletion: withdraw the operator's pending change requests for
+	// the flag (an approved creation would bring it back), remove the flag
+	// from Checkgate, then drop the finalizer.
 	if !ff.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&ff, finalizer) {
 			if err == nil {
+				if werr := r.withdrawAllOwn(ctx, api, &ff, tokenID); werr != nil {
+					logger.Error(werr, "withdrawing pending change requests")
+					return ctrl.Result{}, werr
+				}
 				if derr := api.DeleteFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key); derr != nil && !checkgate.NotFound(derr) {
 					logger.Error(derr, "deleting flag in Checkgate")
 					return ctrl.Result{}, derr
@@ -89,28 +119,43 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.markFailed(ctx, &ff, "InvalidSpec", err)
 	}
 
-	// Upsert: create if missing, otherwise replace it to match spec exactly
-	// (fields removed from the spec are cleared, not kept).
-	_, getErr := api.GetFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key)
+	current, getErr := api.GetFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key)
 	switch {
 	case checkgate.NotFound(getErr):
-		if _, cerr := api.CreateFlag(ctx, ff.Spec.EnvironmentID, desired); cerr != nil {
-			return r.markFailed(ctx, &ff, "CreateFailed", cerr)
-		}
-		logger.Info("created flag in Checkgate", "key", ff.Spec.Key)
+		current = nil
 	case getErr != nil:
 		return r.markFailed(ctx, &ff, "ReadFailed", getErr)
-	default:
-		if _, uerr := api.ReplaceFlag(ctx, ff.Spec.EnvironmentID, ff.Spec.Key, desired); uerr != nil {
-			return r.markFailed(ctx, &ff, "UpdateFailed", uerr)
+	}
+	ds, err := newDesiredState(desired, current)
+	if err != nil {
+		return r.markFailed(ctx, &ff, "InvalidSpec", err)
+	}
+
+	// Already in sync: write nothing. A PATCH would be a no-op where changes
+	// apply at once, but in an environment that requires approval it would
+	// open yet another change request on every resync.
+	if current != nil {
+		synced, err := inSync(ds, current)
+		if err != nil {
+			return r.markFailed(ctx, &ff, "ReadFailed", err)
+		}
+		if synced {
+			// Any request of ours still pending for this flag is now a no-op or
+			// would move it away from the spec.
+			if werr := r.withdrawAllOwn(ctx, api, &ff, tokenID); werr != nil {
+				return r.markFailed(ctx, &ff, "WithdrawFailed", werr)
+			}
+			return r.markSynced(ctx, &ff)
 		}
 	}
 
-	return r.markSynced(ctx, &ff)
+	return r.proposeOrApply(ctx, api, &ff, tokenID, desired, current, ds)
 }
 
-// buildClient resolves the token Secret and constructs a Checkgate client.
-func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, error) {
+// buildClient resolves the token Secret and constructs a Checkgate client. It
+// also returns an opaque identifier of the server URL and token (a hash; never
+// the token itself), which keys the requester-identity cache.
+func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, string, error) {
 	ref := ff.Spec.Server.TokenSecretRef
 	ns := ref.Namespace
 	if ns == "" {
@@ -123,11 +168,11 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 
 	var secret corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &secret); err != nil {
-		return nil, fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
+		return nil, "", fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
 	}
 	raw, ok := secret.Data[secretKey]
 	if !ok || len(raw) == 0 {
-		return nil, fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
+		return nil, "", fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
 	}
 
 	factory := r.NewClient
@@ -136,12 +181,20 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 			return checkgate.NewClient(baseURL, token, checkgate.WithUserAgent("checkgate-operator"))
 		}
 	}
-	return factory(ff.Spec.Server.URL, string(raw))
+	api, err := factory(ff.Spec.Server.URL, string(raw))
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256([]byte(ff.Spec.Server.URL + "\x00" + string(raw)))
+	return api, hex.EncodeToString(sum[:]), nil
 }
 
 func (r *FeatureFlagReconciler) markSynced(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (ctrl.Result, error) {
 	ff.Status.Synced = true
 	ff.Status.ObservedGeneration = ff.Generation
+	ff.Status.PendingChangeRequestID = 0
+	ff.Status.RejectedChangeRequestID = 0
+	ff.Status.RejectedGeneration = 0
 	meta.SetStatusCondition(&ff.Status.Conditions, metav1.Condition{
 		Type:    "Ready",
 		Status:  metav1.ConditionTrue,
@@ -152,7 +205,21 @@ func (r *FeatureFlagReconciler) markSynced(ctx context.Context, ff *flagsv1alpha
 		return ctrl.Result{}, err
 	}
 	// Periodically re-reconcile to correct out-of-band drift.
-	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	return ctrl.Result{RequeueAfter: r.resyncInterval()}, nil
+}
+
+func (r *FeatureFlagReconciler) resyncInterval() time.Duration {
+	if r.ResyncInterval > 0 {
+		return r.ResyncInterval
+	}
+	return defaultResyncInterval
+}
+
+func (r *FeatureFlagReconciler) pendingPollInterval() time.Duration {
+	if r.PendingPollInterval > 0 {
+		return r.PendingPollInterval
+	}
+	return defaultPendingPollInterval
 }
 
 func (r *FeatureFlagReconciler) markFailed(ctx context.Context, ff *flagsv1alpha1.FeatureFlag, reason string, cause error) (ctrl.Result, error) {

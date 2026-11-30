@@ -45,7 +45,7 @@ const color  = edge.getValue('checkout-color', userKey, {}, 'blue')
 | Member | Description |
 |---|---|
 | `new CheckgateEdge({ serverUrl, sdkKey, core, ttlSeconds?, staleWhileRevalidateSeconds?, fetchImpl?, now?, snapshotPath? })` | Construct. `core` is the injected engine. |
-| `refresh()` | Fetch the snapshot and load it into the core. Concurrent calls are de-duplicated. Fails open to last-known-good. |
+| `refresh()` | Fetch the snapshot and load it into the core. Concurrent calls are de-duplicated. After the first load it fails open to last-known-good: a network error, a non-2xx status or a body that is not a JSON array of flags resolves with `refreshed: false`. |
 | `ensureFresh({ waitUntil? })` | Load if never loaded; serve from cache within the TTL; serve stale + background-refresh within the SWR window; block-refresh beyond it. |
 | `isEnabled(key, userKey, attrs?)` / `getValue(key, userKey, attrs?, default?)` / `getVariant(key, userKey, attrs?)` | Delegate to the core. |
 | `isLoaded` / `flagCount` / `lastLoadedAt` / `ageMs()` | Introspection. |

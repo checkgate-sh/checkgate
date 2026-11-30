@@ -126,12 +126,15 @@ A complete Worker with a Cron Trigger that keeps the snapshot warm is in
 - The **first** load has nothing to fall back to: `refresh()` and
   `ensureFresh()` reject on a network error, a non-2xx status or a body that is
   not a JSON array of flags.
-- After the first load, `ensureFresh()` never throws and the previous snapshot
-  keeps serving. `refresh()` resolves with `refreshed: false` for a network
-  error (`error`), a non-2xx status (`status`) or a body that is not an array; it
-  rejects only if the body is not valid JSON. This includes 401 and 403: a
-  revoked key keeps serving the last snapshot. Watch `ageMs()` if you need to
+- After the first load, `ensureFresh()` and `refresh()` never throw and the
+  previous snapshot keeps serving. `refresh()` resolves with `refreshed: false`
+  for a network error (`error`), a non-2xx status (`status`), or a body that is
+  not valid JSON or not an array of flags (`error`). This includes 401 and 403:
+  a revoked key keeps serving the last snapshot. Watch `ageMs()` if you need to
   detect that.
+- If the core rejects a flag part-way through a load, the previous snapshot is
+  loaded back (before the first load, the core is left empty and the call
+  rejects).
 - Requests beyond TTL + stale window wait for the refresh, and the package sets
   no timeout of its own. Pass a `fetchImpl` that does:
 
@@ -160,7 +163,8 @@ A complete Worker with a Cron Trigger that keeps the snapshot warm is in
 - ES module, no dependencies, no TypeScript declarations; `engines`:
   Node.js >= 18. Needs a global `fetch` or `fetchImpl`.
 - Tested in CI: the unit suite (caching, stale-while-revalidate, fail-open,
-  de-duplication) on Node.js 22 with a fake core.
+  de-duplication) on Node.js 18 and 22 with a fake core. Node.js 18 is past
+  end of life: tested for compatibility, not supported.
 - The Cloudflare Workers example is provided but not run in CI. Other edge
   runtimes (Deno Deploy, Fastly, Vercel Edge) need only `fetch` and a way to load
   the `.wasm` for `createWasmCore()`, and are untested.

@@ -90,10 +90,37 @@ directly from async handlers.
 | `connect_timeout_ms` | `30000` | A stream that has not sent `connected` within this time is abandoned and retried |
 | `stream_idle_timeout_ms` | `None` | A connected stream silent this long is replaced. `None`: 3 × the heartbeat interval the server announces (no idle timeout against servers older than 0.1.31, which announce none); `0` disables |
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
+| `max_stream_backlog_bytes` | `67108864` (64 MiB) | Most bytes of received stream events waiting for (or in) processing; at least 1 MiB. See "Stream backlog" below |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` and `set_item(key, value)` |
+| `persist_interval_ms` | `500` | With `storage`: the flag set is saved at most once per interval (see "Offline cache") |
 
 Invalid values raise `ValueError` (or `TypeError` for a `storage` without
 those two methods) from the constructor.
+
+### Stream backlog
+
+The stream is read on its own thread and applied on the sync thread. If
+events arrive faster than the client applies them (a misbehaving server or
+network path, or a process too busy to keep up), the events waiting in
+between are capped at `max_stream_backlog_bytes`: each counts its decoded
+size plus a small fixed overhead, from the moment it is read until it has
+been applied (and its `on_change` callbacks have run). A partly received
+event is not counted; one event is at most 16 MiB.
+
+When an event does not fit, the client stops reading that stream for up to
+250 ms (so TCP flow control slows the server down) while the backlog drains.
+If it still does not fit, the client drops the stream and the events still
+waiting, and reconnects with the usual backoff. The new stream's replay
+brings the flags up to date from what the client holds: flags already
+applied stay in place, and no change is applied out of order or from the
+dropped connection. A single event larger than the whole budget is accepted
+when nothing else is waiting, so one large flag cannot make every reconnect
+fail.
+
+A dropped stream shows in `get_health()` as a reconnect (`reconnect_count`)
+and as `last_error` with `kind` `"network"` and a message naming
+`max_stream_backlog_bytes`, and it is logged as a warning on the `checkgate`
+logger.
 
 ## API overview
 
@@ -123,7 +150,7 @@ as `SPLIT`).
 |---|---|
 | `connect(timeout=None)` | Blocks until the full flag set is applied (`timeout` in seconds; `None` waits indefinitely). Returns at once if already in sync |
 | `await connect_async(timeout=None)` | The same for asyncio, without blocking the event loop or an executor thread |
-| `close(timeout=2.0)` | Stops syncing and releases the connection; waits up to `timeout` seconds for the background threads. Idempotent |
+| `close(timeout=2.0)` | Stops syncing and releases the connection; saves a pending offline snapshot; waits up to `timeout` seconds for the background threads. Idempotent |
 | `on_change(callback)` | Calls `callback(flag_key)` after a flag is created, updated or deleted (not for the initial load). Returns an unsubscribe function |
 | `is_ready()` | Whether a complete flag set from the server has been applied |
 | `is_polling()` | Whether the poll fallback is active |
@@ -178,9 +205,11 @@ serving flags that never update.
   each worker imports the app, so creating the client at app startup works
   (one stream per worker).
 - **gunicorn `--preload` / `preload_app = True`**: the app is imported in the
-  master before the fork. Create the client in gunicorn's `post_fork` hook, or
-  lazily on first use (as the Flask example below does), and do not also
-  create it in code that runs in the master.
+  master before the fork. Create the client lazily on first use (as the
+  Django and Flask examples below do), or in a hook that runs in the worker
+  (`post_fork`, or `post_worker_init`, which also works without
+  `--preload`), and do not also create it in code that runs in the master,
+  such as Django's `AppConfig.ready()`.
 - **uWSGI**: the default `lazy-apps = false` loads the app in the master and
   forks. Set `lazy-apps = true`, or create the client in a `@postfork`
   function.
@@ -232,54 +261,86 @@ def checkout(request: Request, user_id: str, plan: str = "free"):
 
 ### Django
 
-Create the client in `AppConfig.ready()` and close it at exit:
+Create the client in the process that uses it, on first use, and not in
+`AppConfig.ready()`: with gunicorn `--preload` (or uWSGI's default
+`lazy-apps = false`) `ready()` runs once in the master, before the workers
+fork, and a client created there raises `CheckgateForkError` in every worker.
 
 ```python
 # myapp/flags.py
 import atexit
+import os
+import threading
 from typing import Optional
 
 from django.conf import settings
 
 from checkgate import CheckgateClient, CheckgateTimeoutError
 
-client: Optional[CheckgateClient] = None
+_lock = threading.Lock()
+_client: Optional[CheckgateClient] = None
+_pid: Optional[int] = None
 
 
-def start() -> CheckgateClient:
-    global client
-    if client is None:
-        client = CheckgateClient(settings.CHECKGATE_URL, settings.CHECKGATE_SDK_KEY)
-        try:
-            client.connect(timeout=5)
-        except CheckgateTimeoutError:
-            pass
-        atexit.register(client.close)
-    return client
+def get_client() -> CheckgateClient:
+    """This process's client, created on first use (after any fork)."""
+    global _client, _pid
+    with _lock:
+        if _client is None or _pid != os.getpid():
+            _client = CheckgateClient(settings.CHECKGATE_URL, settings.CHECKGATE_SDK_KEY)
+            _pid = os.getpid()
+            try:
+                _client.connect(timeout=5)
+            except CheckgateTimeoutError:
+                pass
+            atexit.register(_client.close)
+        return _client
 
 
-# myapp/apps.py
-from django.apps import AppConfig
-
-
-class MyAppConfig(AppConfig):
-    name = "myapp"
-
-    def ready(self) -> None:
-        from . import flags
-
-        flags.start()
+def stop() -> bool:
+    """Closes this process's client, if it has one."""
+    global _client
+    with _lock:
+        client = _client if _pid == os.getpid() else None
+        _client = None
+    if client is not None:
+        client.close()
+    return client is not None
 ```
 
-In views, use `flags.client.is_enabled(...)`. With gunicorn `--preload` or
-uWSGI's default `lazy-apps = false`, `ready()` runs in the master: call
-`flags.start()` from a post-fork hook instead of from `ready()`.
+In views, use `flags.get_client().is_enabled(...)`. To connect when each
+worker starts rather than on its first request, and to close the client on a
+graceful shutdown, use gunicorn hooks (the example's
+`gunicorn_django.conf.py`, which works with and without `--preload`):
+
+```python
+# gunicorn_django.conf.py:  gunicorn -c gunicorn_django.conf.py mysite.wsgi
+preload_app = True
+
+
+def post_worker_init(worker):  # in the worker, after the fork and Django setup
+    from myapp import flags
+
+    flags.get_client()
+
+
+def worker_exit(server, worker):
+    from myapp import flags
+
+    flags.stop()
+```
+
+With uWSGI, call `flags.get_client()` from a `@uwsgidecorators.postfork`
+function.
 
 ### Flask
 
 Flask's `teardown_appcontext` runs after every request, so close the client at
 process exit. Creating it lazily on first use works with or without gunicorn
-`--preload`:
+`--preload`. From `sdks/python/examples`, run the example with
+`gunicorn -w 4 'flask_app:create_app()'`, or with
+`gunicorn -c gunicorn_flask.conf.py 'flask_app:create_app()'` (preloads, and
+closes the client in `worker_exit` on a graceful shutdown):
 
 ```python
 import atexit
@@ -336,12 +397,26 @@ client = CheckgateClient(
 )
 ```
 
-The last complete flag set is saved after every change and loaded on the next
-`connect()`, before the stream opens, so a restart while the server is
-unreachable serves the last known flags instead of defaults
-(`get_health()["source"] == "offline_cache"`). Writes are atomic renames, so
-several workers may share one directory (the last writer wins). Storage errors
-are logged and ignored.
+The flag set is saved when it changes and loaded on the next `connect()`,
+before the stream opens, so a restart while the server is unreachable serves
+the last known flags instead of defaults
+(`get_health()["source"] == "offline_cache"`).
+
+Saving is debounced: the first change after a quiet period is saved at once,
+and later ones at most once per `persist_interval_ms` (default 500 ms), each
+time the newest flag set, so a burst of changes costs a few writes, not one
+per change. The client takes a copy of the flag set under its lock and
+encodes and writes it outside the lock, on the sync thread, so evaluations
+and `get_health()` do not wait for a write. A write never replaces a newer
+snapshot with an older one. `close()` saves the newest flag set if it
+changed since the last write (it waits for a write in progress, within its
+`timeout`).
+
+`FileStorage` writes a temporary file, fsyncs it and renames it over the old
+one, so a crash leaves the previous snapshot or the new one, never a partial
+file, and several workers may share one directory (the last writer wins).
+Storage errors are logged and ignored: the flags in memory are not affected,
+and the next change or `close()` tries again.
 
 ## Platform compatibility
 
@@ -402,6 +477,7 @@ needed):
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install "maturin>=1.9.4,<2" pytest
+.venv/bin/pip install gunicorn django flask   # optional: the example tests under gunicorn
 VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop --release
 .venv/bin/python -m pytest tests -q
 node --test --test-concurrency=1 ../conformance/python.mjs   # SSE fault-injection suite

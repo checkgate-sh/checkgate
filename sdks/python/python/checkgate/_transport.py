@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import http.client
 import socket
+import sys
 import threading
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -18,6 +20,21 @@ from ._sse import SSEError, SSEParser
 
 #: Most a snapshot body may be; a larger one is rejected, not buffered.
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
+
+#: Default of ``max_stream_backlog_bytes``: how many bytes of parsed stream
+#: events may wait for (or be in) processing on the sync thread.
+DEFAULT_MAX_STREAM_BACKLOG_BYTES = 64 * 1024 * 1024
+
+#: Charged per queued event on top of its strings: the closure and queue
+#: entry that carry it to the sync thread. Bounds a flood of tiny events too.
+EVENT_OVERHEAD_BYTES = 256
+
+#: How long an event that does not fit the backlog budget waits for room
+#: before the stream is dropped. The stream reads nothing meanwhile (TCP flow
+#: control slows the server down), so a burst the sync thread works through,
+#: or one large event behind a few small ones, does not cost a reconnect;
+#: a client that keeps falling behind does.
+BACKLOG_WAIT_S = 0.25
 
 
 class Endpoint:
@@ -83,7 +100,14 @@ def classify(err: BaseException) -> str:
 class StreamRequest(Request):
     """``GET /stream``. Reports through ``report(kind, *args)``:
 
-    - ``("event", name, data)`` for each complete event, in order;
+    - ``("event", name, data, cost)`` for each complete event, in order. The
+      receiver calls ``release(cost)`` once it has processed the event;
+    - ``("overflow", backlog, cost)`` when an event of ``cost`` bytes would
+      take the unreleased events (``backlog`` bytes) past ``max_backlog``,
+      and still would after waiting ``BACKLOG_WAIT_S`` for the receiver to
+      release some. The stream stops there: the event is dropped, nothing
+      more is read or reported, and ``overflowed`` is set (from then on the
+      receiver drops the events still queued as well);
     - ``("status", code)`` for a non-200 answer;
     - ``("error", kind, message)`` when the stream fails or ends.
 
@@ -91,12 +115,61 @@ class StreamRequest(Request):
     """
 
     def __init__(self, endpoint: Endpoint, headers: dict[str, str], connect_timeout: float,
-                 report: Callable[..., None]) -> None:
+                 report: Callable[..., None], max_backlog: int = DEFAULT_MAX_STREAM_BACKLOG_BYTES) -> None:
         super().__init__()
         self._endpoint = endpoint
         self._headers = headers
         self._connect_timeout = connect_timeout
         self._report = report
+        self._max_backlog = max_backlog
+        # Bytes of events reported and not yet released (queued for the sync
+        # thread or being processed there), and the most it has been.
+        self._backlog = 0
+        self.backlog_peak = 0
+        self.overflowed = False
+        self._room = threading.Condition(self._lock)
+
+    def cancel(self) -> None:
+        super().cancel()
+        with self._room:
+            self._room.notify_all()  # a reader waiting for room stops
+
+    def release(self, cost: int) -> None:
+        """An event reported with ``cost`` has been processed (or dropped)."""
+        with self._room:
+            self._backlog -= cost
+            self._room.notify_all()
+
+    def backlog(self) -> int:
+        with self._lock:
+            return self._backlog
+
+    def _admit(self, name: str, data: str) -> Optional[int]:
+        """Charges an event to the backlog: its cost, or None if it does not
+        fit (then the stream is over its budget, and stopped). An event that
+        alone exceeds the budget is admitted when nothing else is pending,
+        so one large event cannot make every reconnect fail."""
+        cost = sys.getsizeof(name) + sys.getsizeof(data) + EVENT_OVERHEAD_BYTES
+        with self._room:
+            deadline = time.monotonic() + BACKLOG_WAIT_S
+            while not self.cancelled and self._backlog > 0 and self._backlog + cost > self._max_backlog:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._room.wait(left)
+            if self.cancelled:
+                return None
+            if self._backlog > 0 and self._backlog + cost > self._max_backlog:
+                self.overflowed = True
+                self.cancelled = True  # reports nothing else, and stops reading
+                backlog = self._backlog
+            else:
+                self._backlog += cost
+                if self._backlog > self.backlog_peak:
+                    self.backlog_peak = self._backlog
+                return cost
+        self._report("overflow", backlog, cost)
+        return None
 
     def run(self) -> None:
         conn = None
@@ -128,9 +201,10 @@ class StreamRequest(Request):
                 if not chunk:
                     break
                 for name, data in parser.feed(chunk):
-                    if self.cancelled:
+                    cost = self._admit(name, data)
+                    if cost is None:
                         return
-                    self._report("event", name, data)
+                    self._report("event", name, data, cost)
             if not self.cancelled:
                 self._report("error", "network", "stream ended")
         except Exception as err:  # every failure ends this attempt alike

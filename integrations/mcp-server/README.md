@@ -145,8 +145,9 @@ with `WARNING` and reports `applied_immediately`.
 
 ## Runtime compatibility
 
-- Node.js 20 or later (`engines: >=20`). CI tests the package on Node.js 22. Node.js 20 is past
-  end of life, so prefer 22 or later.
+- Node.js 20 or later (`engines: >=20`; `@hono/node-server`, a dependency of the MCP SDK, needs
+  20). CI tests the package on Node.js 20 and 22. Node.js 20 is past end of life: it is tested
+  for compatibility, not supported, so prefer 22 or later.
 - Transport: stdio only.
 - Checkgate server 0.2.0 or later. The `propose` scope does not exist on a 0.1.31 server; do not
   create `propose` tokens while any 0.1.31 instance still serves the API.
