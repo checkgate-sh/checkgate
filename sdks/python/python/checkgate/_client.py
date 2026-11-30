@@ -15,12 +15,16 @@ atomically.
 
 Locks. ``_lock`` guards all sync state; the sync thread holds it for each
 task, public methods for their reads and writes. No user code (change
-listeners, storage adapters) runs while it is held.
+listeners, storage adapters) runs while it is held, and no snapshot is
+encoded under it. ``_persist_lock`` serializes snapshot writes (the sync
+thread's and close()'s); it may be held while taking ``_lock``, never the
+other way round.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -65,6 +69,17 @@ AUTH_FAILURE_STATUSES = frozenset({401, 403})
 #: A healthy stream is never silent for longer than the server's heartbeat
 #: interval; it is declared dead after this many intervals without an event.
 IDLE_HEARTBEATS = 3
+
+#: Default of ``persist_interval_ms``: the offline snapshot is written at most
+#: this often (the newest flag set at that moment), however often flags change.
+DEFAULT_PERSIST_INTERVAL_MS = 500
+
+#: A snapshot is encoded this many flags at a time. The JSON encoder holds the
+#: GIL for a whole call: in steps, a large flag set does not stall evaluations
+#: on other threads for the length of its encode (they get the GIL back within
+#: the interpreter's switch interval).
+_ENCODE_STEP = 256
+_ENCODER = json.JSONEncoder(separators=(",", ":"))
 
 #: Smallest accepted ``max_stream_backlog_bytes``.
 MIN_STREAM_BACKLOG_BYTES = 1024 * 1024
@@ -260,6 +275,9 @@ class CheckgateClient:
         storage: Optional persistence adapter (``get_item``/``set_item``, e.g.
             ``FileStorage``): the last flag set is saved and loaded on the next
             start, so flags evaluate before or without a connection.
+        persist_interval_ms: With ``storage``: the flag set is saved at most
+            once per interval (default 500 ms), the newest one each time, and
+            once more by ``close()`` if it changed since.
     """
 
     def __init__(
@@ -276,6 +294,7 @@ class CheckgateClient:
         request_timeout_ms: float = 30000,
         storage: Optional[Storage] = None,
         max_stream_backlog_bytes: int = DEFAULT_MAX_STREAM_BACKLOG_BYTES,
+        persist_interval_ms: float = DEFAULT_PERSIST_INTERVAL_MS,
     ) -> None:
         for name, value in (
             ("reconnect_delay_ms", reconnect_delay_ms),
@@ -283,6 +302,7 @@ class CheckgateClient:
             ("poll_interval_ms", poll_interval_ms),
             ("connect_timeout_ms", connect_timeout_ms),
             ("request_timeout_ms", request_timeout_ms),
+            ("persist_interval_ms", persist_interval_ms),
         ):
             if (not isinstance(value, (int, float)) or isinstance(value, bool) or not value > 0
                     or not math.isfinite(value) or value > MAX_DELAY_MS):
@@ -312,6 +332,7 @@ class CheckgateClient:
         self.stream_idle_timeout_ms = stream_idle_timeout_ms
         self.request_timeout_ms = float(request_timeout_ms)
         self.max_stream_backlog_bytes = max_stream_backlog_bytes
+        self.persist_interval_ms = float(persist_interval_ms)
 
         self._epoch = _ForkEpoch.value
         self._engine = _core.Engine()
@@ -330,7 +351,21 @@ class CheckgateClient:
         # Work done after a task, outside the lock: change notifications
         # and the offline snapshot write.
         self._pending_changes: list[str] = []
-        self._persist_pending = False
+        # Offline snapshot, debounced: `_persist_dirty` = the flags changed
+        # since the last snapshot was taken; the timer takes the next one no
+        # earlier than `_persist_not_before` (monotonic). A snapshot is a
+        # shallow copy of the flag cache (its flag dicts are never mutated,
+        # only replaced), numbered by `_persist_seq`, and is encoded and
+        # written after the task, outside the lock (`_persist_due`).
+        self._persist_dirty = False
+        self._persist_timer: Optional[Timer] = None
+        self._persist_not_before = 0.0
+        self._persist_seq = 0
+        self._persist_due: Optional[tuple[int, dict[str, Any]]] = None
+        # Serializes writes; `_persisted_seq` (under it) is the newest
+        # snapshot stored, so an older one never overwrites a newer one.
+        self._persist_lock = threading.Lock()
+        self._persisted_seq = 0
         self._warned_not_ready = False
 
         # The raw flag set the server sent (key -> flag JSON), for diffing,
@@ -452,8 +487,10 @@ class CheckgateClient:
 
         Terminal: ``connect()`` raises ``CheckgateClosedError`` afterwards.
         Evaluations keep answering from the last flags held (so requests still
-        in flight during shutdown are not disrupted). Waits up to ``timeout``
-        seconds for the background threads to finish.
+        in flight during shutdown are not disrupted). With ``storage``, saves
+        the flag set if it changed since the last write. Waits up to
+        ``timeout`` seconds for the background threads (and a write in
+        progress) to finish.
         """
         if self._epoch != _ForkEpoch.value:
             # A forked child must not touch locks inherited from the parent.
@@ -470,6 +507,11 @@ class CheckgateClient:
                 self._reconnect_timer = None
             self._stop_poll_fallback()
             self._close_stream()
+            # Flush: the newest flag set, if it changed since the last snapshot.
+            flush = self._take_snapshot_now() if self._persist_dirty else None
+            if self._persist_timer is not None:
+                self._persist_timer.cancel()
+                self._persist_timer = None
             # Reset readiness, as the Node client does on disconnect().
             self._ready = False
             self._staged = None
@@ -482,6 +524,9 @@ class CheckgateClient:
         self._loop.stop()
         deadline = time.monotonic() + timeout
         self._loop.join(timeout)
+        if flush is not None:
+            # After the sync thread's own write, if one is under way.
+            self._write_snapshot(*flush, wait=max(0.0, deadline - time.monotonic()))
         for worker in workers:
             if worker is not threading.current_thread():
                 worker.join(max(0.0, deadline - time.monotonic()))
@@ -653,13 +698,10 @@ class CheckgateClient:
             changes = self._pending_changes
             self._pending_changes = []
             listeners = self._listeners
-            payload = None
-            if self._persist_pending:
-                self._persist_pending = False
-                if self.storage is not None:
-                    payload = json.dumps(self._flag_cache, separators=(",", ":"))
-        if payload is not None:
-            self._write_cache(payload)
+            snapshot = self._persist_due
+            self._persist_due = None
+        if snapshot is not None:
+            self._write_snapshot(*snapshot)
         for key in changes:
             for cb in listeners:
                 try:
@@ -767,16 +809,51 @@ class CheckgateClient:
         self._task(apply)
 
     def _persist_cache(self) -> None:
-        self._persist_pending = True
-
-    def _write_cache(self, payload: str) -> None:
-        try:
-            self.storage.set_item(self._cache_key, payload)  # type: ignore[union-attr]
-        except Exception as err:
-            log.warning("[Checkgate] Failed to persist the flag cache: %s", err)
+        """The flag set changed: schedule a snapshot write, at most one per
+        ``persist_interval_ms`` (the first one of a burst right away)."""
+        if self.storage is None or self._user_closed:
             return
-        with self._lock:
-            self._last_persist_at = _now_ms()
+        self._persist_dirty = True
+        if self._persist_timer is None:
+            delay = max(0.0, self._persist_not_before - time.monotonic())
+            self._persist_timer = self._later(delay * 1000.0, self._on_persist_timer)
+
+    def _on_persist_timer(self) -> None:
+        self._persist_timer = None
+        if self._persist_dirty and not self._user_closed:
+            self._persist_due = self._take_snapshot_now()
+
+    def _take_snapshot_now(self) -> tuple[int, dict[str, Any]]:
+        """Under the lock: a copy of the flag set to write after it is released."""
+        self._persist_dirty = False
+        self._persist_seq += 1
+        self._persist_not_before = time.monotonic() + self.persist_interval_ms / 1000.0
+        return self._persist_seq, dict(self._flag_cache)
+
+    def _write_snapshot(self, seq: int, flags: dict[str, Any], wait: Optional[float] = None) -> None:
+        """Encodes and stores snapshot `seq` unless a newer one is stored
+        already. Never holds the client lock while encoding or writing; a
+        failure leaves the in-memory flags untouched and the next change (or
+        close()) writes again."""
+        if not self._persist_lock.acquire(timeout=-1 if wait is None else wait):
+            log.warning("[Checkgate] Flag cache not saved at close(): a write is still in progress.")
+            return
+        try:
+            if seq <= self._persisted_seq:
+                return
+            try:
+                payload = _encode_snapshot(flags)
+                self.storage.set_item(self._cache_key, payload)  # type: ignore[union-attr]
+            except Exception as err:
+                log.warning("[Checkgate] Failed to persist the flag cache: %s", err)
+                with self._lock:
+                    self._persist_dirty = True
+                return
+            self._persisted_seq = seq
+            with self._lock:
+                self._last_persist_at = _now_ms()
+        finally:
+            self._persist_lock.release()
 
     # ------------------------------------------------------------------
     # Engine
@@ -1208,6 +1285,21 @@ def _as_dict(attributes: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]
     if type(attributes) is dict:
         return cast("dict[str, Any]", attributes)
     return dict(attributes)
+
+
+def _encode_snapshot(flags: dict[str, Any]) -> str:
+    """``json.dumps(flags, separators=(",", ":"))``, encoded in steps of
+    ``_ENCODE_STEP`` flags (same output)."""
+    # No list of all the items: that would be one tracked tuple per flag,
+    # and the garbage collections they set off hold the GIL as well.
+    items = iter(flags.items())
+    parts = []
+    while True:
+        step = dict(itertools.islice(items, _ENCODE_STEP))
+        if not step:
+            break
+        parts.append(_ENCODER.encode(step)[1:-1])
+    return "{" + ",".join(parts) + "}"
 
 
 def _int_or_none(value: Optional[float]) -> Optional[int]:

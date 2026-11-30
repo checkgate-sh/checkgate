@@ -92,6 +92,7 @@ directly from async handlers.
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
 | `max_stream_backlog_bytes` | `67108864` (64 MiB) | Most bytes of received stream events waiting for (or in) processing; at least 1 MiB. See "Stream backlog" below |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` and `set_item(key, value)` |
+| `persist_interval_ms` | `500` | With `storage`: the flag set is saved at most once per interval (see "Offline cache") |
 
 Invalid values raise `ValueError` (or `TypeError` for a `storage` without
 those two methods) from the constructor.
@@ -149,7 +150,7 @@ as `SPLIT`).
 |---|---|
 | `connect(timeout=None)` | Blocks until the full flag set is applied (`timeout` in seconds; `None` waits indefinitely). Returns at once if already in sync |
 | `await connect_async(timeout=None)` | The same for asyncio, without blocking the event loop or an executor thread |
-| `close(timeout=2.0)` | Stops syncing and releases the connection; waits up to `timeout` seconds for the background threads. Idempotent |
+| `close(timeout=2.0)` | Stops syncing and releases the connection; saves a pending offline snapshot; waits up to `timeout` seconds for the background threads. Idempotent |
 | `on_change(callback)` | Calls `callback(flag_key)` after a flag is created, updated or deleted (not for the initial load). Returns an unsubscribe function |
 | `is_ready()` | Whether a complete flag set from the server has been applied |
 | `is_polling()` | Whether the poll fallback is active |
@@ -362,12 +363,26 @@ client = CheckgateClient(
 )
 ```
 
-The last complete flag set is saved after every change and loaded on the next
-`connect()`, before the stream opens, so a restart while the server is
-unreachable serves the last known flags instead of defaults
-(`get_health()["source"] == "offline_cache"`). Writes are atomic renames, so
-several workers may share one directory (the last writer wins). Storage errors
-are logged and ignored.
+The flag set is saved when it changes and loaded on the next `connect()`,
+before the stream opens, so a restart while the server is unreachable serves
+the last known flags instead of defaults
+(`get_health()["source"] == "offline_cache"`).
+
+Saving is debounced: the first change after a quiet period is saved at once,
+and later ones at most once per `persist_interval_ms` (default 500 ms), each
+time the newest flag set, so a burst of changes costs a few writes, not one
+per change. The client takes a copy of the flag set under its lock and
+encodes and writes it outside the lock, on the sync thread, so evaluations
+and `get_health()` do not wait for a write. A write never replaces a newer
+snapshot with an older one. `close()` saves the newest flag set if it
+changed since the last write (it waits for a write in progress, within its
+`timeout`).
+
+`FileStorage` writes a temporary file, fsyncs it and renames it over the old
+one, so a crash leaves the previous snapshot or the new one, never a partial
+file, and several workers may share one directory (the last writer wins).
+Storage errors are logged and ignored: the flags in memory are not affected,
+and the next change or `close()` tries again.
 
 ## Platform compatibility
 

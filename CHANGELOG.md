@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   64 MiB) caps them; a stream that stays over it is dropped and the client
   reconnects, resuming from the flags it holds (nothing applied out of order).
   `get_health()` reports it as a reconnect and a `network` `last_error`.
+- **Python SDK: offline snapshot writes are debounced and no longer block the
+  client lock** (#77). With `storage`, every change used to re-encode the
+  whole flag set under the client lock and write it. Writes now happen at most
+  once per `persist_interval_ms` (new option, default 500 ms) with the newest
+  flag set; the snapshot is copied under the lock and encoded (in steps, so
+  evaluations on other threads are not stalled for a whole encode) and
+  written outside it. An older snapshot never overwrites a newer one,
+  `close()` flushes a pending write, and writes stay atomic.
 
 ## [0.2.0] - 2026-11-22
 

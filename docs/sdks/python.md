@@ -75,6 +75,7 @@ microseconds and does no I/O, so call it directly from async handlers.
 | `request_timeout_ms` | `30000` | Socket timeout of a poll request |
 | `max_stream_backlog_bytes` | 64 MiB | Most bytes of received stream events waiting to be applied (at least 1 MiB). A stream that stays over it for 250 ms is dropped and the client reconnects; reported in `get_health()` as a reconnect and a `network` `last_error`. Since 0.2.1 |
 | `storage` | `None` | Offline cache: `FileStorage(directory)`, `MemoryStorage()`, or any object with `get_item(key)` / `set_item(key, value)` |
+| `persist_interval_ms` | `500` | With `storage`: the flag set is saved at most once per interval (the newest each time), and by `close()` if it changed since. Since 0.2.1 |
 
 ### Evaluating flags
 
@@ -175,8 +176,9 @@ also polls the snapshot until the stream returns.
 
 With `storage=FileStorage("/var/cache/myapp/checkgate")` the last flag set
 is persisted and loaded on the next start, so a restart while the server is
-unreachable serves the last known flags. Writes are atomic, so workers may
-share the directory.
+unreachable serves the last known flags. Writes are debounced
+(`persist_interval_ms`, default 500 ms), encoded outside the client's lock,
+flushed by `close()`, and atomic, so workers may share the directory.
 
 ## Limitations
 
