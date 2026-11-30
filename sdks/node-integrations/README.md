@@ -88,12 +88,12 @@ importing the module adds `checkgate: RequestFlags` to Express's `Request`.
 
 ```js
 import Fastify from 'fastify'
-import { checkgatePlugin } from '@checkgate/node-integrations/fastify'
+import checkgate from '@checkgate/node-integrations/fastify'
 
 const app = Fastify()
 
 // Creates the client, connects while the plugin loads, disconnects on close.
-await app.register(checkgatePlugin, {
+await app.register(checkgate, {
   clientOptions: { serverUrl: process.env.CHECKGATE_URL, sdkKey: process.env.CHECKGATE_SDK_KEY },
   context: (request) => (request.user ? { key: request.user.id, attributes: { plan: request.user.plan } } : null),
   readyTimeoutMs: 5000,
@@ -111,7 +111,8 @@ one you built; either way it is disconnected in `onClose`. `fastify.checkgate`
 is the shared client and `request.checkgate` the request's evaluator. The
 plugin is not encapsulated, so routes in every child plugin see both.
 `readyTimeoutMs` must be below Fastify's `pluginTimeout` (10 s by default),
-otherwise registration fails.
+otherwise registration fails. `import { checkgatePlugin } from
+'@checkgate/node-integrations/fastify'` is the same plugin.
 
 ## NestJS
 
@@ -195,9 +196,10 @@ controller, then method. Put authentication at the global or controller level
   returns whether this call did. Exported from every entry point.
 - **Express:** `checkgateMiddleware(options)`,
   `listenWithCheckgate(app, options)` resolving `{ server, startup, close }`.
-- **Fastify:** `checkgatePlugin`, also the default export. From TypeScript
-  ES modules, use the named import: the default import does not type-check
-  there.
+- **Fastify:** the plugin is the default export and the named export
+  `checkgatePlugin`; both type-check from TypeScript ES modules and CommonJS
+  (`module: nodenext`). In 0.2.0 only the named import type-checked from an
+  ES module (#83).
 - **NestJS:** `CheckgateModule.forRoot(options)`,
   `forRootAsync({ imports, inject, useFactory })`, `forTesting(flags)`;
   `CheckgateService` (`client`, `startup`, `forRequest(req)`,

@@ -21,6 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `refreshed: false` and an `error` instead of rejecting; a flag the core
   rejects part-way through a load puts the previous snapshot back. The first
   load still rejects. Network errors and non-2xx answers are unchanged.
+- **`@checkgate/node-integrations`: the Fastify default import type-checks
+  under `module: nodenext`** (#83). `fastify.d.ts` declared `export default`
+  for a CommonJS module whose `module.exports` is the plugin, so
+  `import checkgate from '@checkgate/node-integrations/fastify'` typed as the
+  module namespace and `app.register(checkgate, …)` failed in TypeScript ES
+  modules. It is now declared with `export =` and a namespace; the default
+  import, the named `checkgatePlugin` and `require()` type-check from `.mts`
+  and `.cts` consumers. Runtime exports are unchanged. The README, docs and
+  example use the default import again.
+
+### Changed
+
+- `scripts/check-npm-packages.mjs` type-checks an ES module and a CommonJS
+  consumer that register the Fastify plugin through both its default and its
+  named import, and registers it at runtime through every import form, from
+  the installed tarball (#83).
 
 ## [0.2.0] - 2026-11-22
 
