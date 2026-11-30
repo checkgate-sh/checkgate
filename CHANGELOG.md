@@ -38,6 +38,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   servers on port 0 through the shared harness instead of picking a free port
   and binding it later, which could race on busy CI runners (#79).
 
+- **Kubernetes operator: no duplicate change requests in environments that
+
+  require approval** (#78). Every retry and resync used to propose the same
+  update again, opening another pending change request each time (also when
+  the flag already matched). The operator now writes nothing to a flag that
+  matches its spec, reuses its own pending request when it would produce the
+  spec (compared by effect, not JSON text), withdraws its own stale request
+  when the spec changes, and never approves or applies. `FeatureFlag` status
+  gains `pendingChangeRequestId` (cleared once the request is approved,
+  rejected or withdrawn), `requestedBy`, and `rejectedChangeRequestId` (a
+  rejected spec is not proposed again until it changes). Re-apply the CRD
+  (`config/crd/bases`) when upgrading. The Go client adds
+  `ListChangeRequests`, `CancelChangeRequest`, `CreateFlagOrPropose` and
+  `ReplaceFlagOrPropose`.
+
+
 - **Python SDK: the stream's event backlog is bounded** (#74). Events read
 
   from the stream but not yet applied were queued without limit, so a server

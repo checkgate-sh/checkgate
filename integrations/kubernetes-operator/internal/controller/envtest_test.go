@@ -1,0 +1,165 @@
+package controller
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	flagsv1alpha1 "github.com/checkgate-sh/checkgate-operator/api/v1alpha1"
+)
+
+// startManager runs the FeatureFlag controller in a manager against cfg
+// until the returned stop function is called.
+func startManager(t *testing.T, cfg *rest.Config, s *runtime.Scheme, r *FeatureFlagReconciler) func() {
+	t.Helper()
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:                 s,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Client, r.Scheme = mgr.GetClient(), mgr.GetScheme()
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := mgr.Start(ctx); err != nil {
+			t.Errorf("manager: %v", err)
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", what)
+}
+
+// TestEnvtestApprovalLifecycle runs the controller in a manager against a
+// real API server (envtest) and the stub Checkgate server: the CRD's status
+// schema must keep the new fields, and the controller's own requeues (here
+// every 20ms while a request is pending) must not pile up requests. Skipped
+// unless KUBEBUILDER_ASSETS points at envtest binaries:
+//
+//	export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.19 use 1.31.x -p path)"
+func TestEnvtestApprovalLifecycle(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS not set; see the test's comment")
+	}
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("starting envtest: %v", err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+	s := testScheme(t)
+	ctx := context.Background()
+
+	cg, _ := approvalFixture(t)
+	newR := func() *FeatureFlagReconciler {
+		r := newApprovalReconciler(s, nil)
+		r.PendingPollInterval = 20 * time.Millisecond
+		r.ResyncInterval = 20 * time.Millisecond
+		return r
+	}
+	// The test reads and writes through an uncached client.
+	k8s, err := client.New(cfg, client.Options{Scheme: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startManager(t, cfg, s, newR())
+	if err := k8s.Create(ctx, tokenSecret()); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Create(ctx, newFF(cg.URL(), false)); err != nil {
+		t.Fatal(err)
+	}
+	get := func() *flagsv1alpha1.FeatureFlag {
+		var ff flagsv1alpha1.FeatureFlag
+		if err := k8s.Get(ctx, ffName, &ff); err != nil {
+			t.Fatal(err)
+		}
+		return &ff
+	}
+
+	// Pending, then at least ten more reconciles: still one request.
+	eventually(t, "a pending change request in status", func() bool { return get().Status.PendingChangeRequestID != 0 })
+	lists := cg.listCount()
+	eventually(t, "ten more reconciles", func() bool { return cg.listCount() >= lists+10 })
+	first := onePending(t, cg)
+	if ff := get(); ff.Status.PendingChangeRequestID != first.ID || ff.Status.RequestedBy != operatorEmail {
+		t.Fatalf("status = %+v, pending %+v", ff.Status, first)
+	}
+
+	// Spec change: the stale request is withdrawn, the new one recorded.
+	ff := get()
+	ff.Spec.RolloutPercentage = ptrInt(40)
+	if err := k8s.Update(ctx, ff); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the new request in status", func() bool {
+		id := get().Status.PendingChangeRequestID
+		return id != 0 && id != first.ID
+	})
+	second := onePending(t, cg)
+	if cg.exists(first.ID) || get().Status.PendingChangeRequestID != second.ID {
+		t.Fatalf("stale request kept or status wrong: %+v", get().Status)
+	}
+
+	// Restart with the status lost: the request is rediscovered.
+	stop()
+	ff = get()
+	ff.Status = flagsv1alpha1.FeatureFlagStatus{}
+	if err := k8s.Status().Update(ctx, ff); err != nil {
+		t.Fatal(err)
+	}
+	stop = startManager(t, cfg, s, newR())
+	defer func() { stop() }()
+	eventually(t, "the request rediscovered", func() bool { return get().Status.PendingChangeRequestID == second.ID })
+	lists = cg.listCount()
+	eventually(t, "ten more reconciles", func() bool { return cg.listCount() >= lists+10 })
+	if p := onePending(t, cg); p.ID != second.ID {
+		t.Fatalf("after restart: pending %+v", p)
+	}
+
+	// Approved: status cleared, synced, nothing proposed again.
+	cg.approve(second.ID)
+	eventually(t, "status cleared", func() bool {
+		ff := get()
+		return ff.Status.Synced && ff.Status.PendingChangeRequestID == 0
+	})
+	patchCount := func() int { cg.mu.Lock(); defer cg.mu.Unlock(); return cg.patches }
+	patches := patchCount()
+	lists = cg.listCount()
+	eventually(t, "ten more reconciles", func() bool { return cg.listCount() >= lists+10 })
+	if len(cg.pending()) != 0 || patchCount() != patches {
+		t.Fatalf("proposed again after approval: %+v", cg.pending())
+	}
+}

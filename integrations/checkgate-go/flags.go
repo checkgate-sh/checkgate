@@ -56,7 +56,9 @@ type Flag struct {
 // CreateFlag for any flag that is not disabled-with-the-default-off-value
 // (server 0.2.0 and later). An infrastructure-as-code apply cannot complete
 // synchronously behind that review gate; once someone else approves the
-// request, the flag exists and can be imported or updated.
+// request, the flag exists and can be imported or updated. Callers that need
+// the queued request itself (its ID, to track or withdraw it) use
+// CreateFlagOrPropose or ReplaceFlagOrPropose instead.
 var ErrApprovalRequired = errors.New("checkgate: change requires approval (environment has require_approval enabled); apply cannot complete synchronously")
 
 func flagsPath(envID string) string {
@@ -81,15 +83,7 @@ func (c *Client) GetFlag(ctx context.Context, envID, key string) (*Flag, error) 
 // (HTTP 202): nothing was created yet. A second creation of the same key
 // while one is pending is an *APIError with status 409.
 func (c *Client) CreateFlag(ctx context.Context, envID string, flag *Flag) (*Flag, error) {
-	var out Flag
-	status, err := c.do(ctx, http.MethodPost, flagsPath(envID), flag, &out)
-	if err != nil {
-		return nil, err
-	}
-	if status == http.StatusAccepted {
-		return nil, ErrApprovalRequired
-	}
-	return &out, nil
+	return approvalAsError(c.CreateFlagOrPropose(ctx, envID, flag))
 }
 
 // UpdateFlag applies a partial update (PATCH) to a flag. Fields left empty
@@ -111,15 +105,18 @@ func (c *Client) ReplaceFlag(ctx context.Context, envID, key string, flag *Flag)
 }
 
 func (c *Client) patchFlag(ctx context.Context, envID, key string, body any) (*Flag, error) {
-	var out Flag
-	status, err := c.do(ctx, http.MethodPatch, flagPath(envID, key), body, &out)
+	return approvalAsError(c.writeFlag(ctx, http.MethodPatch, flagPath(envID, key), body))
+}
+
+// approvalAsError maps a queued write (a change request) to ErrApprovalRequired.
+func approvalAsError(f *Flag, cr *ChangeRequest, err error) (*Flag, error) {
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusAccepted {
+	if cr != nil {
 		return nil, ErrApprovalRequired
 	}
-	return &out, nil
+	return f, nil
 }
 
 // flagReplacement is the PATCH body ReplaceFlag sends. Unlike Flag, nothing
