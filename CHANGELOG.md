@@ -228,7 +228,11 @@ No breaking API change and no database migration.
   (#91). The default is unchanged: proxies from the environment are honoured.
 - **Dependencies:** `cookie` 0.18.3 (RUSTSEC-2026-0594: private cookie nonces
   could repeat in forked processes) and `url` 2.5.9 (RUSTSEC-2026-0592: stack
-  overflow in `Url::origin()` on nested `blob:` URLs).
+  overflow in `Url::origin()` on nested `blob:` URLs). The MCP server's
+  lockfile moves `cross-spawn` (via `@modelcontextprotocol/sdk`) to 7.1.2
+  (GHSA-ghv9-86vm-4v8m: command injection on Windows when spawning batch
+  files); new installs of `@checkgate/mcp-server` already resolve the fixed
+  version from the SDK's `^7.0.5` range.
 - **Server:** removing a project member closes that user's open `/stream`
   connections for the project on every instance, through Redis, and nobody
   else's. Session- and token-authenticated streams also re-check their user's
