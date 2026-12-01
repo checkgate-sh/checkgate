@@ -5,7 +5,7 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.2.1] - 2026-11-30
+## [0.2.1] - 2026-12-02
 
 Stabilization release: security hardening of the server, resource isolation,
 SDK reliability fixes, a Kubernetes operator fix and a core performance fix.
