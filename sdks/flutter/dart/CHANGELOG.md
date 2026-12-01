@@ -1,4 +1,4 @@
-## 0.2.1 (unreleased)
+## 0.2.1 (2026-12-02)
 
 - `connect()` completes with the error when the native engine cannot be
   loaded, instead of throwing and leaving every later `connect()` waiting
