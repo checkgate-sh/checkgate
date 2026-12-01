@@ -140,13 +140,15 @@ jobs:
             target: x86_64-unknown-linux-musl
             artifact: checkgate.linux-x64-musl.node
 
-          # macOS x64 — cross-compile natively from arm64 runner
-          - os: macos-latest
+          # macOS x64 — cross-compile natively from arm64 runner. macOS runners are
+          # pinned to macos-15 (arm64): the macos-latest (macOS 26) arm64 pool left
+          # every macOS job of the 0.2.1 tag run unassigned for 15 min.
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact: checkgate.darwin-x64.node
 
           # macOS arm64 (Apple Silicon)
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: checkgate.darwin-arm64.node
 
@@ -333,11 +335,11 @@ jobs:
             target: aarch64
             manylinux: auto
             test: false   # cross-built; not run on this runner
-          - os: macos-latest
+          - os: macos-15
             platform: macos-x86_64
             target: x86_64
             test: false   # cross-built on an arm64 runner
-          - os: macos-latest
+          - os: macos-15
             platform: macos-arm64
             target: aarch64
             test: true
