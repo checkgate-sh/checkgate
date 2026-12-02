@@ -106,16 +106,16 @@ client.isEnabled('new-checkout', 'user-123', { plan: 'pro' }) // local: no netwo
 
 | Runtime | Package | Status |
 |---|---|---|
-| Node.js | [`@checkgate/node`](docs/sdks/nodejs.md) (NAPI) | npm 0.2.0 |
-| Browser | [`@checkgate/web`](docs/sdks/web.md) (WebAssembly) | npm 0.2.0 |
-| React Native | [`@checkgate/react-native`](docs/sdks/react-native.md) (JSI) | npm 0.2.0 · Android build verified in CI; iOS not certified |
-| Flutter | [`checkgate_flutter`](docs/sdks/flutter.md) (FFI) | pub.dev 0.2.0 · bundles no engine: you build and link it |
-| Python | [`checkgate`](docs/sdks/python.md) (PyO3) | PyPI 0.2.0 · new in 0.2.0; CPython 3.11+ |
-| OpenFeature | [`@checkgate/openfeature-provider`](docs/sdks/openfeature.md) (Node.js server) | npm 0.2.0 · new in 0.2.0 |
-| Express · Fastify · NestJS | [`@checkgate/node-integrations`](docs/sdks/node-frameworks.md) | npm 0.2.0 · new in 0.2.0 |
-| SSR / edge | [`@checkgate/ssr`](docs/ecosystem/ssr.md), [`@checkgate/edge`](docs/ecosystem/edge.md) | npm 0.2.0 |
-| Typed flags | [`@checkgate/cli`](docs/ecosystem/cli.md) | npm 0.2.0 |
-| AI agents | [`@checkgate/mcp-server`](docs/ecosystem/mcp.md) | npm 0.2.0 · new in 0.2.0 · read-only by default; can propose, never apply or approve |
+| Node.js | [`@checkgate/node`](docs/sdks/nodejs.md) (NAPI) | npm 0.2.1 |
+| Browser | [`@checkgate/web`](docs/sdks/web.md) (WebAssembly) | npm 0.2.1 |
+| React Native | [`@checkgate/react-native`](docs/sdks/react-native.md) (JSI) | npm 0.2.1 · Android build verified in CI; iOS not certified |
+| Flutter | [`checkgate_flutter`](docs/sdks/flutter.md) (FFI) | pub.dev 0.2.1 · bundles no engine: you build and link it |
+| Python | [`checkgate`](docs/sdks/python.md) (PyO3) | PyPI 0.2.1 · new in 0.2.0; CPython 3.11+ |
+| OpenFeature | [`@checkgate/openfeature-provider`](docs/sdks/openfeature.md) (Node.js server) | npm 0.2.1 · new in 0.2.0 |
+| Express · Fastify · NestJS | [`@checkgate/node-integrations`](docs/sdks/node-frameworks.md) | npm 0.2.1 · new in 0.2.0 |
+| SSR / edge | [`@checkgate/ssr`](docs/ecosystem/ssr.md), [`@checkgate/edge`](docs/ecosystem/edge.md) | npm 0.2.1 |
+| Typed flags | [`@checkgate/cli`](docs/ecosystem/cli.md) | npm 0.2.1 |
+| AI agents | [`@checkgate/mcp-server`](docs/ecosystem/mcp.md) | npm 0.2.1 · new in 0.2.0 · read-only by default; can propose, never apply or approve |
 | Infrastructure as code | [Terraform / OpenTofu provider](docs/ecosystem/terraform.md), [Kubernetes operator](docs/ecosystem/kubernetes.md) | build from source |
 
 Every SDK runs the same evaluation engine and checks the same shared test vectors. Also new in

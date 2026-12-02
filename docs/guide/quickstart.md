@@ -56,7 +56,7 @@ Use a Python 3.11+ interpreter: if `python3 --version` prints an older one, writ
 
 ```bash
 cd quickstart/python
-python3 -m venv .venv && .venv/bin/pip install "checkgate==0.2.0"
+python3 -m venv .venv && .venv/bin/pip install "checkgate==0.2.1"
 set -a && . ../.env && set +a
 .venv/bin/python main.py
 ```

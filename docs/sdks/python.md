@@ -23,7 +23,7 @@ x86_64, for CPython 3.11 and newer (one abi3 wheel per platform). See
 ## Installation
 
 ```bash
-pip install checkgate==0.2.0   # Python 3.11 or newer
+pip install checkgate==0.2.1   # Python 3.11 or newer
 ```
 
 ### Build from source
