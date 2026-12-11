@@ -77,6 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Bearer tokens are routed by prefix (`pat_` to tokens, anything else to SDK
   keys), and a token's `last_used_at` is written at most every five minutes,
   so a token request costs one database statement instead of three.
+- **Webhook and integration delivery fails closed** (#113). If the delivery
+  HTTP client cannot be built, the server now refuses to start instead of
+  falling back to a default client without the destination filter, the
+  redirect policy and the timeout. Link-local and cloud-metadata addresses
+  (`169.254.0.0/16`) are now also refused in their IPv4-compatible
+  (`::169.254.169.254`), 6to4 (`2002:a9fe:a9fe::/48`) and NAT64
+  (`64:ff9b::a9fe:a9fe`) spellings, whatever `WEBHOOK_ALLOW_PRIVATE_TARGETS`
+  says.
 
 ### Database
 
