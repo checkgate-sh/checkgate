@@ -1,0 +1,8 @@
+# Kanidm test server: TLS only, private CA, one origin for browser and
+# server-to-server traffic (https://localhost:8444 on the host).
+bindaddress = "0.0.0.0:8443"
+db_path = "/data/db/kanidm.db"
+tls_chain = "/certs/chain.pem"
+tls_key = "/certs/key.pem"
+domain = "localhost"
+origin = "https://localhost:8444"

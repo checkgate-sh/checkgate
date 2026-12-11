@@ -1,0 +1,32 @@
+# Throwaway Kanidm for the OpenID Connect tests (server/tests/oidc_kanidm.rs).
+# Started by start.sh, which generates the private CA and certificate into
+# $KANIDM_CERTS first. Every credential here is for tests only.
+#
+# Images are pinned by digest (Kanidm 1.12.3).
+name: checkgate-kanidm
+services:
+  kanidm:
+    image: kanidm/server@sha256:584c9b301e1c24cf7e62b808b19d13904f11e4a55887b68368e157824fa39b6c
+    container_name: cg-kanidm
+    ports:
+      - "127.0.0.1:8444:8443"
+    volumes:
+      - ${KANIDM_CERTS:?set KANIDM_CERTS}:/certs:ro
+      - ./server.toml:/data/server.toml:ro
+      - kanidm-data:/data/db
+  # The administration CLI, run on demand:
+  #   docker compose -f test/idp/kanidm/compose.yml run --rm tools kanidm ...
+  tools:
+    image: kanidm/tools@sha256:f910baf277fa46f39f005b1c7bf601929a069054c2e81e7545e78ea59879357d
+    profiles: ["tools"]
+    network_mode: "service:kanidm"
+    environment:
+      HOME: /home/kanidm
+      KANIDM_URL: https://localhost:8443
+      KANIDM_CA_PATH: /certs/ca.pem
+      KANIDM_NAME: idm_admin
+    volumes:
+      - ${KANIDM_CERTS:?set KANIDM_CERTS}:/certs:ro
+      - ${KANIDM_HOME:?set KANIDM_HOME}:/home/kanidm
+volumes:
+  kanidm-data:

@@ -1953,7 +1953,8 @@ async fn linking_requires_fresh_authentication() {
         k.claims.insert("auth_time".into(), json!(old));
     });
     let landing = finish(&b, &w.server.base, &url).await;
-    assert_eq!(landing.location, "/account?sso_error=invalid_response");
+    // M2: a plain reason ("sign in at the provider again"), not a generic one.
+    assert_eq!(landing.location, "/account?sso_error=not_fresh");
     w.idp.reset();
     link_admin(&w).await;
     // A fresh SSO session cannot link another provider without the password.

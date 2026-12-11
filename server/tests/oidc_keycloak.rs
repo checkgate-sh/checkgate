@@ -6,7 +6,8 @@
     clippy::arithmetic_side_effects,
     reason = "test code: a panic here is an assertion failure, not a DoS"
 )]
-//! OpenID Connect against a real Keycloak (v0.3.0 M1b).
+//! OpenID Connect against a real Keycloak (v0.3.0 M1b; preset, group and
+//! role claims, test sign-in: M2).
 //!
 //! Keycloak 26.8.2 (pinned by digest in `test/idp/keycloak/start.sh`), over
 //! HTTPS with a certificate from a private CA, realm
@@ -183,7 +184,7 @@ async fn keycloak_sign_in_link_rotation_and_private_ca() {
         Some(json!({
             "slug": "keycloak", "display_name": "Keycloak", "issuer": kc.issuer(),
             "client_id": "checkgate", "client_secret": CLIENT_SECRET, "enabled": true,
-            "signing_algs": ["RS256"],
+            "preset": "keycloak", "signing_algs": ["RS256"],
         })),
         201,
     )
@@ -239,6 +240,64 @@ async fn keycloak_sign_in_link_rotation_and_private_ca() {
     )
     .await;
     assert_eq!(callback(&me, &cb).await, "/account?sso_linked=keycloak");
+
+    // M2: the Keycloak preset. A test sign-in (fresh authentication) shows
+    // the group and realm-role claims and verifies the provider.
+    assert_eq!(provider["preset"], "keycloak");
+    assert_eq!(provider["groups_claim"], "groups");
+    assert_eq!(provider["roles_claim"], "realm_access.roles");
+    let r = request(
+        &me,
+        "POST",
+        &server.url(&format!("/api/identity-providers/{id}/test-sign-in")),
+        None,
+        200,
+    )
+    .await;
+    let cb = keycloak_login(
+        &me,
+        r["authorize_url"].as_str().unwrap(),
+        "alice",
+        "alice-ci-password",
+        &server,
+    )
+    .await;
+    assert_eq!(callback(&me, &cb).await, "/settings/sso?sso_test=keycloak");
+    let preview = request(
+        &me,
+        "GET",
+        &server.url("/api/identity-providers/test-result"),
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(preview["verified"], true, "{preview}");
+    assert_eq!(preview["linked"], "yours", "{preview}");
+    assert_eq!(
+        preview["groups"]["sample"],
+        json!(["/checkgate-admins"]),
+        "{preview}"
+    );
+    assert!(
+        preview["roles"]["sample"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("release-manager")),
+        "{preview}"
+    );
+    // The realm path is part of the preset's issuer rule.
+    let (bad, _) = {
+        let r = me
+            .post(server.url("/api/identity-providers"))
+            .header("X-Checkgate-Request", "1")
+            .json(&json!({ "slug": "kc2", "display_name": "KC2", "preset": "keycloak",
+                "issuer": format!("{}/checkgate", kc.base), "client_id": "x", "client_secret": "y" }))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), ())
+    };
+    assert_eq!(bad, 422);
 
     // SSO sign-in.
     let b = kc.browser();
