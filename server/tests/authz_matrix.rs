@@ -48,6 +48,10 @@ use std::path::Path;
 use std::time::Duration;
 
 const BASELINE_FILE: &str = "tests/authz_matrix_v0.2.1.txt";
+/// Expected codes for routes v0.2.1 did not have, recorded from the release
+/// that added them and reviewed row by row (`CHECKGATE_AUTHZ_MATRIX_RECORD_ADDITIONS`).
+/// It never overrides a v0.2.1 row: a row in both files is an error.
+const ADDITIONS_FILE: &str = "tests/authz_matrix_additions.txt";
 
 /// Cells whose status differs from v0.2.1 on purpose:
 /// `(row, principal, v0.2.1 status, current status, reason)`. Empty: M1.0
@@ -148,6 +152,26 @@ impl P {
             _ => None,
         }
     }
+
+    /// The address of the account behind a session or token principal.
+    fn account(self) -> Option<&'static str> {
+        match self {
+            P::Viewer | P::ViewerRw => Some("viewer@acme.test"),
+            P::Outsider | P::OutsiderRw => Some("outsider@acme.test"),
+            P::WsEditor => Some("wseditor@acme.test"),
+            P::Editor | P::EditorRo | P::EditorPropose | P::EditorRw => Some("editor@acme.test"),
+            P::ProjectAdmin | P::ProjectAdminRw => Some("padmin@acme.test"),
+            P::Admin | P::AdminRo | P::AdminPropose | P::AdminRw => Some("admin2@acme.test"),
+            _ => None,
+        }
+    }
+
+    fn is_session(self) -> bool {
+        matches!(
+            self,
+            P::Viewer | P::Outsider | P::WsEditor | P::Editor | P::ProjectAdmin | P::Admin
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -218,8 +242,8 @@ const fn v(method: &'static str, route: &'static str, variant: &'static str) -> 
 
 use Mount::{Api, ApiAuth, Metrics, Root};
 
-/// Every route, in the order the matrix runs them. Logout runs last: from
-/// M1a on it ends the session server-side.
+/// Every route, in the order the matrix runs them. Sign-in and logout run
+/// last: from M1a on both end the session the principal presented.
 const CASES: &[Case] = &[
     // Root and public routes.
     c("GET", "/health", Root),
@@ -228,7 +252,6 @@ const CASES: &[Case] = &[
     c("GET", "/stream", Root),
     c("GET", "/flags/snapshot", Root),
     c("GET", "/metrics", Metrics),
-    c("POST", "/login", ApiAuth),
     c("GET", "/me", ApiAuth),
     c("GET", "/workspace", ApiAuth),
     c("GET", "/setup/key", Api),
@@ -239,6 +262,16 @@ const CASES: &[Case] = &[
     c("GET", "/users", Api),
     c("POST", "/users", Api),
     c("DELETE", "/users/{id}", Api),
+    // v0.3.0 M1a: account lifecycle and sessions (expected codes in
+    // ADDITIONS_FILE).
+    c("POST", "/users/{id}/disable", Api),
+    c("POST", "/users/{id}/enable", Api),
+    c("GET", "/users/{id}/sessions", Api),
+    c("DELETE", "/users/{id}/sessions", Api),
+    c("DELETE", "/users/{id}/sessions/{session_id}", Api),
+    c("GET", "/account/sessions", Api),
+    c("DELETE", "/account/sessions/{id}", Api),
+    v("DELETE", "/account/sessions/{id}", "others"),
     c("GET", "/tokens", Api),
     c("POST", "/tokens", Api),
     v("DELETE", "/tokens/{id}", "editor's token"),
@@ -370,7 +403,13 @@ const CASES: &[Case] = &[
         Api,
     ),
     c("POST", "/environments/{env_id}/integrations/{id}/test", Api),
-    // Last: see above.
+    // Last: see above. A password change and "sign out everywhere" end every
+    // session of the account (they run on throwaway sessions, see
+    // `Fx::session_override`). Sign-in runs just before logout: since M1a it
+    // ends the session its caller presented (a sign-in always gets a new id).
+    c("POST", "/account/password", Api),
+    c("POST", "/account/sessions/revoke-all", Api),
+    c("POST", "/login", ApiAuth),
     c("POST", "/logout", ApiAuth),
 ];
 
@@ -653,7 +692,7 @@ async fn session_principal(server: &Server, email: &str) -> reqwest::Client {
         .get_all("set-cookie")
         .iter()
         .map(|v| v.to_str().unwrap())
-        .find(|v| v.starts_with("lg_session="))
+        .find(|v| v.starts_with("cg_session=") || v.starts_with("lg_session="))
         .expect("session cookie")
         .split(';')
         .next()
@@ -987,7 +1026,13 @@ impl Fx {
     /// Fills the route's parameters (creating a fresh target where the route
     /// changes something) and returns the path and body for one cell, or
     /// `None` where the row does not apply to the principal.
-    async fn prepare(&self, case: &Case, p: P, n: u32) -> Option<(String, Option<Value>)> {
+    async fn prepare(
+        &self,
+        case: &Case,
+        p: P,
+        n: u32,
+    ) -> Option<(String, Option<Value>, Option<reqwest::Client>)> {
+        let mut client_override = None;
         let mut params: Vec<(&str, String)> = vec![
             ("{env_id}", self.env.clone()),
             ("{project_id}", self.project.clone()),
@@ -1008,6 +1053,54 @@ impl Fx {
             }
             ("DELETE", "/users/{id}", _) => {
                 params.push(("{id}", self.fresh_user(n).await));
+                None
+            }
+            ("POST", "/users/{id}/disable" | "/users/{id}/enable", _) => {
+                let user = self.fresh_user(n).await;
+                if case.route.ends_with("/enable") {
+                    self.post(&format!("/api/users/{user}/disable"), json!({}))
+                        .await;
+                }
+                params.push(("{id}", user));
+                None
+            }
+            ("GET" | "DELETE", "/users/{id}/sessions", _) => {
+                let user = self.fresh_user(n).await;
+                self.fresh_session(&format!("target{n}@acme.test")).await;
+                params.push(("{id}", user));
+                None
+            }
+            ("DELETE", "/users/{id}/sessions/{session_id}", _) => {
+                let user = self.fresh_user(n).await;
+                let (_, session) = self.fresh_session(&format!("target{n}@acme.test")).await;
+                params.push(("{id}", user));
+                params.push(("{session_id}", session.to_string()));
+                None
+            }
+            ("DELETE", "/account/sessions/{id}", "") => {
+                // A second session of the caller's own account (a token's
+                // owner); someone else's for principals without one.
+                let email = p.account().unwrap_or("requester@acme.test");
+                let (_, session) = self.fresh_session(email).await;
+                params.push(("{id}", session.to_string()));
+                None
+            }
+            ("DELETE", "/account/sessions/{id}", "others") => {
+                p.account()?;
+                let (_, session) = self.fresh_session("requester@acme.test").await;
+                params.push(("{id}", session.to_string()));
+                None
+            }
+            ("POST", "/account/password", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                Some(json!({ "current_password": PASSWORD, "new_password": PASSWORD }))
+            }
+            ("POST", "/account/sessions/revoke-all", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
                 None
             }
             ("POST", "/tokens", _) => {
@@ -1249,7 +1342,29 @@ impl Fx {
             path.push_str("?flag_key=shared");
         }
         assert!(!path.contains('{'), "unfilled parameter in {path}");
-        Some((path, body))
+        Some((path, body, client_override))
+    }
+
+    /// A new session of `email`'s account (password `PASSWORD`), as a client
+    /// with a fixed cookie, and its session id.
+    async fn fresh_session(&self, email: &str) -> (reqwest::Client, i64) {
+        let client = session_principal(&self.server, email).await;
+        let list = request(
+            &client,
+            "GET",
+            &self.server.url("/api/account/sessions"),
+            None,
+            200,
+        )
+        .await;
+        let id = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["current"] == json!(true))
+            .and_then(|s| s["id"].as_i64())
+            .expect("current session listed");
+        (client, id)
     }
 }
 
@@ -1260,6 +1375,7 @@ impl Fx {
 /// analytics) are left out.
 const COUNTED: &[&str] = &[
     "/users",
+    "/users/{id}/sessions",
     "/tokens",
     "/projects",
     "/projects/{id}/members",
@@ -1335,7 +1451,9 @@ fn render(table: &Table, header: &str) -> String {
     ));
     for case in CASES {
         let row = case.row();
-        let cells = &table[&row];
+        let Some(cells) = table.get(&row) else {
+            continue;
+        };
         let line: Vec<String> = cells
             .iter()
             .zip(PRINCIPALS)
@@ -1380,12 +1498,35 @@ async fn authorization_matches_v0_2_1() {
         for p in PRINCIPALS {
             n += 1;
             let cell = match fx.prepare(case, p, n).await {
-                Some((path, body)) => call(&fx, &fx.principals[&p], case, &path, body).await,
+                Some((path, body, client)) => {
+                    let client = client.as_ref().unwrap_or(&fx.principals[&p]);
+                    call(&fx, client, case, &path, body).await
+                }
                 None => "-".to_string(),
             };
             cells.push(cell);
         }
         observed.insert(case.row(), cells);
+    }
+
+    let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_FILE);
+    let additions_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(ADDITIONS_FILE);
+    if let Ok(path) = std::env::var("CHECKGATE_AUTHZ_MATRIX_RECORD_ADDITIONS") {
+        let v021 = parse(&std::fs::read_to_string(&baseline_path).unwrap());
+        let label = std::env::var("CHECKGATE_AUTHZ_MATRIX_LABEL").unwrap_or_default();
+        let added: Table = observed
+            .iter()
+            .filter(|(row, _)| !v021.contains_key(*row))
+            .map(|(row, cells)| (row.clone(), cells.clone()))
+            .collect();
+        let header = format!(
+            "# Authorization matrix: routes added after v0.2.1 (HTTP status per route and principal).\n\
+             # Recorded by server/tests/authz_matrix.rs against {label}, then reviewed row by row.\n\
+             # \"-\" = the row does not apply to the principal. v0.2.1 rows live in authz_matrix_v0.2.1.txt.\n"
+        );
+        std::fs::write(&path, render(&added, &header)).unwrap();
+        eprintln!("recorded {} added rows to {path}", added.len());
+        return;
     }
 
     if let Ok(path) = std::env::var("CHECKGATE_AUTHZ_MATRIX_RECORD") {
@@ -1401,8 +1542,17 @@ async fn authorization_matches_v0_2_1() {
         return;
     }
 
-    let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_FILE);
     let mut expected = parse(&std::fs::read_to_string(&baseline_path).unwrap());
+    let additions = std::fs::read_to_string(&additions_path)
+        .map(|t| parse(&t))
+        .unwrap_or_default();
+    for (row, cells) in additions {
+        assert!(
+            !expected.contains_key(&row),
+            "{row} is in both {BASELINE_FILE} and {ADDITIONS_FILE}: v0.2.1 rows are never overridden"
+        );
+        expected.insert(row, cells);
+    }
     for (row, principal, from, to, reason) in INTENDED_CHANGES {
         let column = PRINCIPALS
             .iter()
@@ -1422,7 +1572,7 @@ async fn authorization_matches_v0_2_1() {
         let row = case.row();
         let Some(want) = expected.get(&row) else {
             differences.push(format!(
-                "{row}: no v0.2.1 baseline (a new route: record it and review)"
+                "{row}: no expected codes (a new route: record it into {ADDITIONS_FILE} and review)"
             ));
             continue;
         };

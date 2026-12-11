@@ -224,8 +224,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # The real v0.2.1 server, copied out of the published image (pinned by
-      # digest), for the migration 031 upgrade -> rollback -> re-upgrade test
-      # in identity_migration.rs.
+      # digest), for the upgrade -> rollback -> re-upgrade tests in
+      # identity_migration.rs (031) and credential_migration.rs (032, 033).
       - name: Fetch the v0.2.1 server for the rollback test
         run: |
           image=ghcr.io/checkgate-sh/checkgate:0.2.1@sha256:57c41aedcde288f2991395ee9d8a5396560f6b43ad857806195bee4874801c03
@@ -254,6 +254,10 @@ jobs:
           cargo test -p server --test identity -- --nocapture
           cargo test -p server --test identity_migration -- --nocapture
           cargo test -p server --test authz_matrix -- --nocapture
+          # v0.3.0 M1a: revocable sessions, credential lifecycle, audit events,
+          # migrations 032/033 and the rollback script.
+          cargo test -p server --test credentials -- --nocapture
+          cargo test -p server --test credential_migration -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.

@@ -26,7 +26,7 @@ pub const SERVER_BIN: &str = "__CHECKGATE_SERVER_BIN";
 pub const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
 pub const ADMIN_EMAIL: &str = "admin@acme.test";
 pub const ADMIN_PASSWORD: &str = "supersecret1";
-const SESSION_SECRET: &str = "test-secret-0123456789-0123456789-0123456789-0123456789";
+pub const SESSION_SECRET: &str = "test-secret-0123456789-0123456789-0123456789-0123456789";
 
 pub struct TestEnv {
     pub admin_db_url: String,

@@ -9,6 +9,13 @@
 //! Migration 031 (`identity_by_user_id`): upgrade from v0.2.1, rollback and
 //! re-upgrade.
 //!
+//! Since migration 032 (M1a review of 031), an id that 031 or its trigger
+//! **inferred** from an email address is a display hint only: no historical
+//! request, and no request an older binary writes, is anybody's own, and
+//! nobody can approve one (`requester_id_verified` is false). Reviewers can
+//! reject them and administrators cancel them. Only ids this release writes
+//! from the authenticated account decide.
+//!
 //! - [`upgrade_backfill_never_guesses`] builds a v0.2.1 database by running
 //!   migrations up to 030, writes the rows v0.2.1 would have written, then
 //!   starts this build. No old binary needed: it runs in CI.
@@ -25,6 +32,28 @@ use serde_json::json;
 use std::path::Path;
 
 const MIGRATION_031: i64 = 20_261_211_000_031;
+const ROLLBACK_SCRIPT: &str = "../scripts/rollback/v0.3.0-to-v0.2.1.sql";
+
+/// Runs the shipped rollback script the way its header says to.
+async fn run_rollback_script(db: &sqlx::PgPool) {
+    let script =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(ROLLBACK_SCRIPT))
+            .unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    sqlx::raw_sql("SET checkgate.session_secret_rotated = 'yes'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&script).execute(&mut *conn).await.unwrap();
+}
+
+async fn verified(db: &sqlx::PgPool, cr: i64) -> bool {
+    sqlx::query_scalar("SELECT requester_id_verified FROM change_requests WHERE id = $1")
+        .bind(cr)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
 const PASSWORD: &str = "migration-password-1";
 
 async fn ids(db: &sqlx::PgPool, cr: i64) -> (Option<i64>, Option<i64>) {
@@ -172,6 +201,20 @@ async fn upgrade_backfill_never_guesses() {
             .await
             .unwrap();
     assert_eq!(audit, (Some("alice@acme.test".into()), None));
+    // An inferred id is a hint, never proof of who asked (migration 032).
+    for cr in [
+        alice_pending,
+        reviewed,
+        dave_old,
+        reviewed_by_old_dave,
+        ghost,
+        eve_early,
+    ] {
+        assert!(
+            !verified(&db, cr).await,
+            "row {cr} must not count as verified"
+        );
+    }
 
     // Behaviour on top of it.
     let (admin, _, _) = complete_setup(&server).await;
@@ -211,11 +254,68 @@ async fn upgrade_backfill_never_guesses() {
         status(&admin, "POST", &format!("{}/approve", cr(dave_old))).await,
         403
     );
+    // Alice probably made `alice_pending`, but the database cannot prove it:
+    // she cannot withdraw it as her own, and nobody can approve it.
     let alice_client = login(&server, "alice@acme.test", ADMIN_PASSWORD).await;
     assert_eq!(
         status(&alice_client, "DELETE", &cr(alice_pending)).await,
+        404
+    );
+    let bob_client = login(&server, "bob@acme.test", ADMIN_PASSWORD).await;
+    assert_eq!(
+        status(
+            &bob_client,
+            "POST",
+            &format!("{}/approve", cr(alice_pending))
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        status(&admin, "POST", &format!("{}/approve", cr(alice_pending))).await,
+        403
+    );
+    // The way out: reject (any reviewer) or cancel (an admin), and propose again.
+    assert_eq!(
+        status(
+            &bob_client,
+            "POST",
+            &format!("{}/reject", cr(alice_pending))
+        )
+        .await,
         204
     );
+    // A request made by this release is Alice's for certain.
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/flags")),
+        Some(json!({ "key": "f-new", "is_enabled": false, "rollout_percentage": 0, "rules": [] })),
+        200,
+    )
+    .await;
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!(
+            "/api/projects/{project}/environments/{env_id}/require-approval"
+        )),
+        Some(json!({ "require_approval": true })),
+        200,
+    )
+    .await;
+    let fresh = request(
+        &alice_client,
+        "PATCH",
+        &server.url(&format!("/api/environments/{env_id}/flags/f-new")),
+        Some(json!({ "description": "proposed again" })),
+        202,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    assert!(verified(&db, fresh).await);
+    assert_eq!(status(&alice_client, "DELETE", &cr(fresh)).await, 204);
     assert_eq!(status(&admin, "DELETE", &cr(dave_old)).await, 204);
     assert_eq!(status(&admin, "DELETE", &cr(ghost)).await, 204);
 
@@ -445,6 +545,9 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
         403,
         "requester unknown: nobody approves"
     );
+    // r1 is Alice's by inference only: nobody approves it; a reviewer rejects
+    // it instead (migration 032).
+    assert!(!verified(&db, r1).await);
     let bob_client = login(&server, "bob@acme.test", PASSWORD).await;
     assert_eq!(
         status(
@@ -453,7 +556,16 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
             &format!("{}/approve", cr(&server.base, r1))
         )
         .await,
-        200
+        403
+    );
+    assert_eq!(
+        status(
+            &bob_client,
+            "POST",
+            &format!("{}/reject", cr(&server.base, r1))
+        )
+        .await,
+        204
     );
     assert_eq!(ids(&db, r1).await, (Some(alice), Some(bob)));
     drop(server);
@@ -463,12 +575,8 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
     let log = expect_startup_failure(&url, &env.redis_url, &old).await;
     assert!(log.contains("migrat"), "expected a migration error:\n{log}");
 
-    // 4. Rollback, as documented in the migration header.
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
-        .bind(MIGRATION_031)
-        .execute(&db)
-        .await
-        .unwrap();
+    // 4. Rollback with the shipped script.
+    run_rollback_script(&db).await;
     let server = Server::spawn(&url, &env.redis_url, &old).await;
     let alice_old = login(&server, "alice@acme.test", PASSWORD).await;
     let r3 = propose(server.base.clone(), alice_old.clone(), "f3", prod.clone()).await;
@@ -482,8 +590,10 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
         .await,
         200
     );
-    // The trigger named both people although v0.2.1 wrote addresses only.
+    // The trigger named both people although v0.2.1 wrote addresses only;
+    // a hint, not proof.
     assert_eq!(ids(&db, r3).await, (Some(alice), Some(bob)));
+    assert!(!verified(&db, r3).await);
     let r4 = propose(server.base.clone(), alice_old, "f4", prod.clone()).await;
     drop(server);
 
@@ -492,9 +602,16 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
     assert_eq!(ids(&db, r2).await, (None, None));
     assert_eq!(ids(&db, r3).await, (Some(alice), Some(bob)));
     assert_eq!(ids(&db, r4).await, (Some(alice), None));
+    // r4 was written by v0.2.1 during the rollback: ownerless here.
+    assert!(!verified(&db, r4).await);
     let alice_new = login(&server, "alice@acme.test", PASSWORD).await;
     assert_eq!(
         status(&alice_new, "DELETE", &cr(&server.base, r4)).await,
+        404
+    );
+    let admin_new = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    assert_eq!(
+        status(&admin_new, "DELETE", &cr(&server.base, r4)).await,
         204
     );
     let new_dave = login(&server, "dave@acme.test", PASSWORD).await;
