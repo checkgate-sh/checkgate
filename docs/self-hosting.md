@@ -210,6 +210,14 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SESSION_SECRET` | _(none — required)_ | Secret for encrypting session cookies. At least 32 random bytes; a shorter value stops the server at startup with an error. Release builds refuse to start without it. Changing it signs everybody out once. |
 | `SESSION_MAX_AGE_HOURS` | `168` | Absolute lifetime of a dashboard session (1–720 hours) |
 | `SESSION_IDLE_TIMEOUT_MINUTES` | _(unset: off)_ | End a dashboard session after this long without a request (5–43200 minutes); `0` or unset turns it off |
+| `SSO_SESSION_MAX_AGE_MINUTES` | `480` | Absolute lifetime of a session started with single sign-on (15–10080 minutes). See [Single sign-on](#single-sign-on-openid-connect) |
+| `CHECKGATE_PUBLIC_URL` | _(unset)_ | The address people use to open Checkgate, e.g. `https://flags.example.com`. Required to turn on single sign-on: callback URLs are built from it, never from the request |
+| `CHECKGATE_SECRET_KEY` / `CHECKGATE_SECRET_KEY_FILE` | _(unset)_ | 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts identity-provider client secrets stored in the database. Same value on every server; must differ from `SESSION_SECRET` |
+| `OIDC_ALLOW_PRIVATE_ISSUERS` | `true` | Whether identity providers may be on loopback or private networks. Link-local and cloud-metadata addresses are always refused |
+| `OIDC_EXTRA_CA_FILE` | _(unset)_ | PEM certificates to trust in addition to the public roots, for a provider behind a private CA (for example a self-hosted Kanidm) |
+| `OIDC_HTTPS_PROXY` | _(unset)_ | The only proxy identity-provider requests use. `HTTP(S)_PROXY` are ignored for them |
+| `OIDC_CLOCK_SKEW_SECS` | `0` | Tolerance (0–120 s) for the time claims of ID tokens. Raise only if a provider's clock drifts |
+| `OIDC_ALLOW_INSECURE_HTTP` | `false` | Allow `http://` providers and public URL. Local development and tests only |
 | `SETUP_TOKEN` | _(generated)_ | One-time token for the setup wizard, ≥16 chars. Unset: each instance generates one (see [First-run setup](#first-run-setup)). |
 | `SETUP_TOKEN_FILE` | `checkgate-setup-token` (image: `/var/lib/checkgate/setup-token`) | Where a generated setup token is written. |
 | `DATABASE_URL` | _(none — required)_ | PostgreSQL connection string. Set by the image in all-in-one mode; required in external mode and for the bare binary. |
@@ -319,6 +327,58 @@ This is defence in depth, not a replacement for network policy: also restrict
 the server's egress (security group, Kubernetes `NetworkPolicy`, firewall) to
 the destinations your webhooks need, which covers translation prefixes and
 anything else an application-level check cannot know about.
+
+## Single sign-on (OpenID Connect)
+
+People can sign in with an OpenID Connect provider (Kanidm, Keycloak, and any
+provider that follows the standard; presets for Microsoft Entra ID, Okta and
+Google Workspace are planned). Password sign-in keeps working.
+
+**Set up** (Settings → Single sign-on, workspace administrators):
+
+1. Set `CHECKGATE_PUBLIC_URL` on every server, and `CHECKGATE_SECRET_KEY` if
+   the client secret is to be stored by Checkgate (otherwise set
+   `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET`, or `..._FILE`, on every server).
+2. Add the provider: a short name (part of the callback URL; it cannot change),
+   the button label, the issuer URL exactly as the provider shows it, the
+   client ID and secret, and the accepted signature algorithms (RS256, ES256
+   and EdDSA by default; Kanidm signs with ES256). Unsigned and shared-secret
+   (`HS256`) ID tokens are always refused.
+3. Register the callback URL Checkgate shows
+   (`<CHECKGATE_PUBLIC_URL>/api/auth/oidc/<short name>/callback`) at the
+   provider as a confidential client with the authorization code flow.
+4. **Test connection**, then turn the provider on.
+
+**Linking accounts.** A provider identity is used only after its owner links
+it from **My account → Single sign-on** (a recent sign-in or the password is
+required, and the provider asks them to sign in again). Checkgate never
+links or creates accounts by email address. An identity that is not linked
+cannot sign in. Unlinking an identity ends the sessions it started.
+
+**What Checkgate checks:** authorization code flow with PKCE (S256), `state`
+bound to the browser, `nonce`, the issuer, a single audience equal to the
+client ID, `azp`, `iat`, `nbf` and `exp`, the signature against the
+provider's published keys, and the RFC 9207 `iss` response parameter when the
+provider advertises it. An account is identified by the provider's issuer and
+subject, never by email.
+
+**Sessions.** SSO sessions last `SSO_SESSION_MAX_AGE_MINUTES` (8 hours by
+default). Providers do not tell Checkgate when they disable someone, so this
+is how long such a person keeps an open session; disabling the account in
+Checkgate ends it at once. Turning a provider off or deleting it signs out
+everyone who signed in with it. Checkgate stores no provider tokens.
+
+**Network.** With no provider configured, Checkgate makes no requests to
+identity providers. Otherwise it fetches the provider's metadata and keys
+lazily (no background polling), caches them (keys follow `Cache-Control`
+between 5 minutes and 24 hours; an unknown signing key triggers at most one
+refresh per 5 minutes), and stops using them 48 hours after the last
+successful fetch. Every request goes to an `https` address that passes the
+same destination checks as webhooks (link-local and metadata addresses
+always refused; private networks only while `OIDC_ALLOW_PRIVATE_ISSUERS` is
+true), follows no redirects, ignores `HTTP(S)_PROXY`, times out after 5
+seconds and reads at most 64 KiB. A provider outage affects only new sign-ins
+with that provider.
 
 ## First-run setup
 
@@ -708,6 +768,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 The script keeps disabled accounts unable to sign in or use their tokens
 under 0.2.1, and removes the 0.3.0 migration records. Starting 0.3.0 again
 restores those accounts as they were (still disabled).
+
+**Single sign-on and rollback.** 0.2.1 has no single sign-on: people sign in
+with their passwords. The rollback script keeps provider settings, linked
+identities and the encrypted client secrets; starting 0.3.0 again restores
+them. Because `CHECKGATE_SECRET_KEY` is separate from `SESSION_SECRET`,
+rotating the session secret for the rollback does not affect them.
 
 ### Upgrading to the release with deployment modes and setup tokens
 

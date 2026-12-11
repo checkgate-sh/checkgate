@@ -28,6 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sessions (`GET`/`DELETE /api/users/{id}/sessions`,
   `DELETE /api/users/{id}/sessions/{session_id}`). The last active workspace
   administrator cannot be disabled or deleted.
+- **Single sign-on with OpenID Connect** (issue #106): one generic engine for
+  every standard provider, tested against Keycloak and a Kanidm-shaped
+  provider. Authorization code flow with PKCE (S256); RS256, ES256 and EdDSA
+  ID tokens (RS384/512, PS256/384/512 and ES384 on request; `HS*` and
+  unsigned tokens are always refused); RFC 9207; key rotation. Accounts are
+  linked explicitly from My account and identified by issuer and subject,
+  never by email; unlinked identities cannot sign in. SSO sessions last 8
+  hours (`SSO_SESSION_MAX_AGE_MINUTES`). Administrators configure providers in
+  Settings (`/api/identity-providers`, with a connection test); client secrets
+  are write-only and stored encrypted under the new `CHECKGATE_SECRET_KEY`, or
+  read from `CHECKGATE_OIDC_<SLUG>_CLIENT_SECRET`. New settings:
+  `CHECKGATE_PUBLIC_URL`, `CHECKGATE_SECRET_KEY(_FILE)`,
+  `OIDC_ALLOW_PRIVATE_ISSUERS`, `OIDC_EXTRA_CA_FILE`, `OIDC_HTTPS_PROXY`,
+  `OIDC_CLOCK_SKEW_SECS`, `OIDC_ALLOW_INSECURE_HTTP`. Without a configured
+  provider nothing changes and no request is made to any provider.
 - **Audit events** (`audit_events` table) for sign-in success and failure,
   logout, session revocation, password changes, account disable/enable,
   account creation and deletion, and token creation and revocation. A
@@ -77,6 +92,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Bearer tokens are routed by prefix (`pat_` to tokens, anything else to SDK
   keys), and a token's `last_used_at` is written at most every five minutes,
   so a token request costs one database statement instead of three.
+- **Identity-provider requests are fenced in.** Every metadata, key, token
+  and userinfo request is checked against the destination rules (including
+  addresses taken from a provider's discovery document), follows no
+  redirects, ignores `HTTP(S)_PROXY`, is bounded in time, size and
+  concurrency, and fails closed if its HTTP client cannot be built. A
+  completed sign-in cannot be replayed, on any instance.
 - **Webhook and integration delivery fails closed** (#113). If the delivery
   HTTP client cannot be built, the server now refuses to start instead of
   falling back to a default client without the destination filter, the
