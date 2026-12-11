@@ -292,7 +292,8 @@ that is being abused; its open streams close on every instance.
 Webhook and chat-integration URLs are chosen by project admins, and the server
 connects to them. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, where
 cloud metadata services answer), `fd00:ec2::254` and the unspecified address are
-always refused. Loopback and private networks are allowed by default, because
+always refused, including their IPv4-mapped, IPv4-compatible, 6to4 and NAT64
+(`64:ff9b::/96`) spellings. Loopback and private networks are allowed by default, because
 internal receivers are a supported use.
 
 | Variable | Default | Description |

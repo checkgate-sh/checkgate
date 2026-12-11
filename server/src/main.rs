@@ -416,7 +416,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── App state ─────────────────────────────────────────────────────────────
 
-    let webhook_client = webhook_fire::delivery_client();
+    // Fail closed (#113): never fall back to a default client, which would
+    // have no destination filter, follow redirects and never time out.
+    let webhook_client = webhook_fire::delivery_client().map_err(|e| {
+        error!(error = %e, "Cannot build the webhook and integration HTTP client; refusing to start");
+        e
+    })?;
 
     let metrics = metrics::Metrics::new(max_conns);
     let lifecycle = Arc::new(lifecycle::Lifecycle::new(lifecycle_config));

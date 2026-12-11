@@ -64,7 +64,14 @@ pub(crate) async fn read_capped_body(mut resp: reqwest::Response) -> String {
 /// therefore connects directly and ignores those variables, so the setting
 /// holds. Deployments that must send webhooks through a proxy keep the
 /// default and enforce destination rules at the proxy.
-pub(crate) fn delivery_client() -> reqwest::Client {
+///
+/// # Errors
+///
+/// Fails when the client cannot be built (for example, the TLS backend cannot
+/// load its roots). The caller must refuse to start rather than fall back to
+/// a default client: a default client has no destination filter, follows
+/// redirects and never times out (#113).
+pub(crate) fn delivery_client() -> Result<reqwest::Client, reqwest::Error> {
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -75,7 +82,7 @@ pub(crate) fn delivery_client() -> reqwest::Client {
     } else {
         builder.no_proxy()
     };
-    builder.build().unwrap_or_default()
+    builder.build()
 }
 
 /// Why a delivery to a refused destination did not happen; stored in the
@@ -171,19 +178,13 @@ fn private_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4() {
                 return private_ip(IpAddr::V4(v4));
             }
-            let seg = v6.segments();
-            let embedded = |hi: u16, lo: u16| {
-                let [a, b] = hi.to_be_bytes();
-                let [c, d] = lo.to_be_bytes();
-                IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
-            };
-            match seg {
-                // Well-known NAT64 prefix 64:ff9b::/96.
-                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => private_ip(embedded(hi, lo)),
+            // Well-known NAT64 64:ff9b::/96 and 6to4 2002:AABB:CCDD::/48.
+            if let Some(v4) = embedded_ipv4(v6) {
+                return private_ip(IpAddr::V4(v4));
+            }
+            match v6.segments() {
                 // Local-use NAT64 64:ff9b:1::/48 (RFC 8215): translator-defined.
                 [0x64, 0xff9b, 1, ..] => true,
-                // 6to4 2002:AABB:CCDD::/48 carries the IPv4 address AA.BB.CC.DD.
-                [0x2002, hi, lo, ..] => private_ip(embedded(hi, lo)),
                 // ULA fc00::/7, deprecated site-local fec0::/10.
                 [first, ..] => first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfec0,
             }
@@ -205,14 +206,45 @@ fn refused_ip_under(ip: std::net::IpAddr, policy: EgressPolicy) -> bool {
     (!policy.allow_private && private_ip(ip)) || always_refused_ip(ip)
 }
 
-fn always_refused_ip(ip: std::net::IpAddr) -> bool {
+/// Also refuses the IPv6 forms that embed a refused IPv4 address:
+/// IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, 6to4
+/// `2002:AABB:CCDD::/48` and well-known NAT64 `64:ff9b::/96` (#113). These
+/// are the same unwrappings [`private_ip`] applies, so `169.254.169.254` is
+/// refused in every spelling whatever `WEBHOOK_ALLOW_PRIVATE_TARGETS` says.
+pub(crate) fn always_refused_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => v4.is_link_local() || matches!(v4.octets(), [0, ..]),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => always_refused_ip(IpAddr::V4(v4)),
-            None => v6.is_unspecified() || v6.is_unicast_link_local() || v6 == AWS_METADATA_V6,
-        },
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_unicast_link_local() || v6 == AWS_METADATA_V6 {
+                return true;
+            }
+            // `::1` is loopback, not the IPv4-compatible form of 0.0.0.1.
+            if v6.is_loopback() {
+                return false;
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return always_refused_ip(IpAddr::V4(v4));
+            }
+            match embedded_ipv4(v6) {
+                Some(v4) => always_refused_ip(IpAddr::V4(v4)),
+                None => false,
+            }
+        }
+    }
+}
+
+/// The IPv4 address carried by a 6to4 (`2002::/16`) or well-known NAT64
+/// (`64:ff9b::/96`) address.
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let v4 = |hi: u16, lo: u16| {
+        let [a, b] = hi.to_be_bytes();
+        let [c, d] = lo.to_be_bytes();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    };
+    match v6.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => Some(v4(hi, lo)),
+        _ => None,
     }
 }
 
@@ -502,6 +534,7 @@ mod tests {
         ])
         .await;
         let resp = delivery_client()
+            .unwrap()
             .post(&base)
             .body("{}")
             .send()
@@ -519,6 +552,7 @@ mod tests {
         );
         let base = serve(vec![response.into_bytes()]).await;
         let resp = delivery_client()
+            .unwrap()
             .post(&base)
             .body("{}")
             .send()
@@ -622,6 +656,74 @@ mod tests {
         for policy in [allow, refuse] {
             assert!(refused_destination_under("http://169.254.169.254/", policy));
             assert!(refused_destination_under("https://[fe80::1]/", policy));
+        }
+    }
+
+    /// #113: the always-refused set unwraps the same embedded IPv4 forms as
+    /// the private set, whatever the policy says.
+    #[test]
+    fn embedded_link_local_forms_are_always_refused() {
+        let allow = EgressPolicy {
+            allow_private: true,
+        };
+        let refuse = EgressPolicy {
+            allow_private: false,
+        };
+        let cases = [
+            ("IPv4-mapped", "https://[::ffff:169.254.169.254]/"),
+            ("IPv4-compatible", "https://[::169.254.169.254]/"),
+            ("IPv4-compatible, hex", "https://[::a9fe:a9fe]/"),
+            ("6to4", "https://[2002:a9fe:a9fe::1]/"),
+            ("6to4, bare prefix", "https://[2002:a9fe:a9fe::]/"),
+            ("NAT64", "https://[64:ff9b::a9fe:a9fe]/"),
+            ("NAT64, dotted", "https://[64:ff9b::169.254.169.254]/"),
+            ("IPv4-compatible unspecified", "https://[::0.0.0.7]/"),
+            ("6to4 unspecified", "https://[2002:0:1::]/"),
+            ("NAT64 unspecified", "https://[64:ff9b::0.1.2.3]/"),
+        ];
+        for (form, url) in cases {
+            for policy in [allow, refuse] {
+                assert!(
+                    refused_destination_under(url, policy),
+                    "{form} must be refused under {policy:?}: {url}"
+                );
+            }
+        }
+        // Loopback stays loopback (allowed by default), not 0.0.0.1.
+        assert!(!refused_destination_under("http://[::1]/", allow));
+        // Embedded public addresses stay allowed.
+        for url in [
+            "https://[2002:808:808::1]/",
+            "https://[64:ff9b::808:808]/",
+            "https://[::ffff:8.8.8.8]/",
+        ] {
+            assert!(!refused_destination_under(url, allow), "{url}");
+            assert!(!refused_destination_under(url, refuse), "{url}");
+        }
+    }
+
+    /// The connect-time resolver applies the same rule to names that resolve
+    /// to an embedded form (an IP literal given as a name exercises it).
+    #[tokio::test]
+    async fn the_resolver_refuses_embedded_link_local_forms() {
+        for policy in [
+            EgressPolicy {
+                allow_private: true,
+            },
+            EgressPolicy {
+                allow_private: false,
+            },
+        ] {
+            for host in [
+                "::169.254.169.254",
+                "2002:a9fe:a9fe::1",
+                "64:ff9b::a9fe:a9fe",
+            ] {
+                assert!(
+                    resolve_allowed_under(host.into(), policy).await.is_err(),
+                    "{host} under {policy:?}"
+                );
+            }
         }
     }
 
