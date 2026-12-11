@@ -258,6 +258,10 @@ jobs:
           # migrations 032/033 and the rollback script.
           cargo test -p server --test credentials -- --nocapture
           cargo test -p server --test credential_migration -- --nocapture
+          # v0.3.0 M1b: OpenID Connect against the in-repo mock provider
+          # (protocol checks, linking, replay, revocation, egress, secrets,
+          # admin API, and rollback with the v0.2.1 binary).
+          cargo test -p server --test oidc -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.
@@ -449,6 +453,63 @@ jobs:
   # and external PostgreSQL/Redis), restarts, persistence and refusal of
   # half-specified configuration.
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # OpenID Connect against a real provider: Keycloak 26.8.2 (pinned by digest
+  # in test/idp/keycloak/start.sh) over HTTPS from a private CA, so the
+  # private-CA path (OIDC_EXTRA_CA_FILE) runs too. Sign-in, linking, RFC 9207,
+  # PKCE S256, replay and live key rotation.
+  # ---------------------------------------------------------------------------
+  identity-providers:
+    name: Identity providers (Keycloak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: checkgate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7@sha256:4fa24486b8bcca8eec45ee0eb166edc674795e53a2b53d1a9ef263eecebaac85
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CHECKGATE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/checkgate_test
+      CHECKGATE_TEST_REDIS_URL: redis://localhost:6379
+      CHECKGATE_REQUIRE_INTEGRATION: "1"
+      CHECKGATE_REQUIRE_KEYCLOAK: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Start Keycloak
+        run: test/idp/keycloak/start.sh "$RUNNER_TEMP/keycloak" | sed 's/^export //' >> "$GITHUB_ENV"
+
+      - name: OpenID Connect against Keycloak
+        run: cargo test -p server --test oidc_keycloak -- --nocapture
+
+      - name: Keycloak log on failure
+        if: failure()
+        run: docker logs cg-keycloak 2>&1 | tail -200
+
   docker-smoke:
     name: Docker image smoke tests
     runs-on: ubuntu-latest
