@@ -223,6 +223,18 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
+      # The real v0.2.1 server, copied out of the published image (pinned by
+      # digest), for the migration 031 upgrade -> rollback -> re-upgrade test
+      # in identity_migration.rs.
+      - name: Fetch the v0.2.1 server for the rollback test
+        run: |
+          image=ghcr.io/checkgate-sh/checkgate:0.2.1@sha256:57c41aedcde288f2991395ee9d8a5396560f6b43ad857806195bee4874801c03
+          docker create --platform linux/amd64 --name checkgate-v021 "$image"
+          docker cp checkgate-v021:/usr/local/bin/checkgate-server "$RUNNER_TEMP/checkgate-v021"
+          docker rm checkgate-v021
+          echo "CHECKGATE_BASELINE_SERVER_BIN=$RUNNER_TEMP/checkgate-v021" >> "$GITHUB_ENV"
+          echo "CHECKGATE_REQUIRE_BASELINE=1" >> "$GITHUB_ENV"
+
       - name: Run server integration + SSE e2e tests
         run: |
           cargo test -p server --test integration -- --nocapture
@@ -237,6 +249,11 @@ jobs:
           cargo test -p server --test analytics_hardening -- --nocapture
           cargo test -p server --test propose_scope -- --nocapture
           cargo test -p server --test governance -- --nocapture
+          # v0.3.0 M1.0: identity by user id, migration 031, and the
+          # route-by-principal authorization matrix against v0.2.1.
+          cargo test -p server --test identity -- --nocapture
+          cargo test -p server --test identity_migration -- --nocapture
+          cargo test -p server --test authz_matrix -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.
