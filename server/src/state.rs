@@ -68,6 +68,8 @@ pub struct AppState {
     pub sdk_keys: Arc<RwLock<Vec<SdkKeyEntry>>>,
     /// Encryption key for `PrivateCookieJar`. Derived from `SESSION_SECRET` env var.
     pub session_key: Key,
+    /// Session lifetimes, cookie name and the legacy-cookie cutoff.
+    pub sessions: Arc<crate::sessions::SessionConfig>,
     /// Live SSE connections keyed by connection_id. Per-instance only: each
     /// server reports its own clients on the SDK health page.
     pub connected_clients: Arc<DashMap<String, ConnectedClient>>,

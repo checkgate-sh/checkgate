@@ -169,6 +169,7 @@ mod tests {
             flag_tx: broadcast::channel(256).0,
             sdk_keys: Arc::new(RwLock::new(vec![])),
             session_key: Key::generate(),
+            sessions: Arc::new(crate::sessions::SessionConfig::from_lookup(|_| None).unwrap()),
             connected_clients: Arc::new(DashMap::new()),
             webhook_client: reqwest::Client::new(),
             setup_token: None,

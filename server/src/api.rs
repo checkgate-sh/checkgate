@@ -1,3 +1,4 @@
+pub mod account;
 pub mod audit;
 pub mod change_requests;
 pub mod environments;
@@ -22,7 +23,7 @@ use crate::state::AppState;
 use axum::{
     Router,
     body::Body,
-    http::{HeaderValue, Method, Request, StatusCode, header},
+    http::{HeaderValue, Request, StatusCode, header},
     middleware::Next,
     response::Response,
     routing::{get, post},
@@ -99,10 +100,7 @@ fn is_dashboard_path(path: &str) -> bool {
 /// CSRF'd because the attacker cannot obtain the SDK key from another origin.
 pub async fn csrf_protection(req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
     let method = req.method();
-    let is_mutating = matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
+    let is_mutating = crate::auth::is_mutating(method);
 
     if is_mutating {
         let has_bearer = req
@@ -111,13 +109,11 @@ pub async fn csrf_protection(req: Request<Body>, next: Next) -> Result<Response,
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("Bearer "));
 
-        let has_csrf_header = req
-            .headers()
-            .get("X-Checkgate-Request")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| !v.is_empty());
-
-        if !has_bearer && !has_csrf_header {
+        // The bearer exemption is safe only when the bearer is what
+        // authenticates the request: `auth::require_auth` refuses a
+        // session-authenticated mutating request without the header, whatever
+        // else the request carries (S-11).
+        if !has_bearer && !crate::auth::has_csrf_header(req.headers()) {
             warn!(
                 method = %method,
                 path = %req.uri().path(),
@@ -155,7 +151,7 @@ pub fn read_router() -> Router<AppState> {
 /// required. Handlers enforce their own "self only" scoping (e.g. a user
 /// managing their own personal access tokens).
 pub fn self_service_router() -> Router<AppState> {
-    tokens::self_service_router()
+    tokens::self_service_router().merge(account::router())
 }
 
 /// SDK ingest routes — authorized per environment inside the handlers.

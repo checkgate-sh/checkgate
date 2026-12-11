@@ -103,7 +103,9 @@ pub struct RejectRequest {
 ///
 /// The requester is stored by user id (`requested_by_user_id`, which decides
 /// ownership and self-approval) and by email (`requested_by`, the snapshot
-/// the API shows).
+/// the API shows). `requester_id_verified` records that the id is the account
+/// this request was authenticated as, not one inferred from an address
+/// (migration 032).
 pub(crate) async fn create_change_request(
     db: impl sqlx::PgExecutor<'_>,
     env_id: &str,
@@ -114,8 +116,9 @@ pub(crate) async fn create_change_request(
 ) -> Result<ChangeRequestInfo, StatusCode> {
     let row = sqlx::query(
         "INSERT INTO change_requests \
-             (environment_id, flag_key, patch, requested_by, requested_by_user_id, action) \
-         VALUES ($1::uuid, $2, $3, $4, $5, $6) \
+             (environment_id, flag_key, patch, requested_by, requested_by_user_id, \
+              requester_id_verified, action) \
+         VALUES ($1::uuid, $2, $3, $4, $5, true, $6) \
          RETURNING id, environment_id::text, flag_key, action, patch, requested_by, status, \
                    reviewed_by, reason, created_at, reviewed_at",
     )
@@ -152,7 +155,9 @@ async fn lock_pending(
 ) -> Result<sqlx::postgres::PgRow, StatusCode> {
     sqlx::query(
         "SELECT id, environment_id::text, flag_key, action, patch, requested_by, \
-                requested_by_user_id, status, reviewed_by, reason, created_at, reviewed_at \
+                CASE WHEN requester_id_verified THEN requested_by_user_id END \
+                    AS requested_by_user_id, \
+                status, reviewed_by, reason, created_at, reviewed_at \
          FROM change_requests WHERE id = $1 AND environment_id = $2::uuid FOR UPDATE",
     )
     .bind(id)
@@ -170,10 +175,11 @@ async fn lock_pending(
 /// `requested_by_user_id` (snapshot address `requested_by`).
 ///
 /// The user id decides: nobody approves their own request, and a request
-/// whose requester could not be identified (`None`: made before 0.3.0 by an
-/// account later deleted, see migration 031) cannot be approved at all,
-/// because its requester cannot be told apart from the reviewer. It can still
-/// be rejected, or cancelled by an admin, and proposed again.
+/// whose requester is not known for certain (`None`: written before 0.3.0 or
+/// by an older binary, whose id was at best inferred from an address; see
+/// migrations 031 and 032) cannot be approved at all, because its requester
+/// cannot be told apart from the reviewer. It can still be rejected, or
+/// cancelled by an admin, and proposed again.
 ///
 /// The address can only add a refusal, never grant: a reviewer whose current
 /// address equals the request's snapshot is refused even under another id.
@@ -395,9 +401,10 @@ pub async fn reject_change_request(
 /// mirroring how workspace admins bypass project membership elsewhere) — but
 /// not through a `propose` token, which only ever withdraws its owner's own.
 ///
-/// "Your own" is decided by user id. A request whose requester could not be
-/// identified (`requested_by_user_id` NULL, see migration 031) belongs to
-/// nobody: only an admin can cancel it (or anyone with review rights reject it).
+/// "Your own" is decided by user id, and only a verified one
+/// (`requester_id_verified`, migration 032). A request whose requester is not
+/// known for certain belongs to nobody: only an admin can cancel it (or anyone
+/// with review rights reject it).
 pub async fn cancel_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
@@ -424,7 +431,7 @@ pub async fn cancel_change_request(
         sqlx::query(
             "DELETE FROM change_requests \
              WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending' \
-               AND requested_by_user_id = $3",
+               AND requester_id_verified AND requested_by_user_id = $3",
         )
         .bind(id)
         .bind(&env_id)
