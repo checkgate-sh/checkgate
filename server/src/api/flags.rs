@@ -1,4 +1,4 @@
-use crate::auth::{AuthContext, get_session_claims};
+use crate::auth::{Actor, AuthContext, SessionClaims, get_session_claims};
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -413,10 +413,11 @@ async fn create_flag(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let protected = lock_environment(&mut tx, &env_id).await?;
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
 
     if protected && !is_inert(&req.flag) {
-        let requested_by = actor_email.ok_or(StatusCode::UNAUTHORIZED)?;
+        let requested_by = actor.ok_or(StatusCode::UNAUTHORIZED)?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM flags WHERE key = $1 AND environment_id = $2::uuid)",
         )
@@ -440,7 +441,7 @@ async fn create_flag(
             &env_id,
             &req.flag.key,
             &body,
-            &requested_by,
+            requested_by,
             super::change_requests::Action::Create,
         )
         .await?;
@@ -456,7 +457,7 @@ async fn create_flag(
                 &env_id,
                 &req.flag.key,
                 cr.id,
-                Some(&requested_by),
+                Some(requested_by.email),
                 None,
             ),
         );
@@ -470,7 +471,7 @@ async fn create_flag(
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let created = emit_create(&state, &env_id, created, actor_email.as_deref(), None).await;
+    let created = emit_create(&state, &env_id, created, actor, None).await;
     info!(env_id = %env_id, "Flag created/replaced");
     Ok(Json(created).into_response())
 }
@@ -554,7 +555,7 @@ pub(crate) async fn emit_create(
     state: &AppState,
     env_id: &str,
     created: CreatedFlag,
-    actor_email: Option<&str>,
+    actor: Option<Actor<'_>>,
     metadata: Option<&serde_json::Value>,
 ) -> FlagWithMetadata {
     let key = created.result.flag.key.clone();
@@ -562,7 +563,7 @@ pub(crate) async fn emit_create(
         &state.db,
         env_id,
         &key,
-        actor_email,
+        actor,
         "CREATE",
         None,
         Some(&created.data),
@@ -584,7 +585,7 @@ pub(crate) async fn emit_create(
         env_id,
         &key,
         Some(&created.data),
-        actor_email,
+        actor.map(|a| a.email),
         metadata,
     );
     crate::notify::notify(state.clone(), env_id.to_string(), wh_payload);
@@ -655,12 +656,13 @@ async fn delete_flag(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let before_data: Option<serde_json::Value> = row.try_get("data").ok();
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
     super::audit::log_audit_event(
         &state.db,
         &path.env_id,
         &path.key,
-        actor_email.as_deref(),
+        actor,
         "DELETE",
         before_data.as_ref(),
         None,
@@ -681,7 +683,7 @@ async fn delete_flag(
         &path.env_id,
         &path.key,
         before_data.as_ref(),
-        actor_email.as_deref(),
+        actor.map(|a| a.email),
         None,
     );
     crate::notify::notify(state.clone(), path.env_id.clone(), wh_payload);
@@ -859,7 +861,7 @@ pub(crate) async fn emit_patch(
     env_id: &str,
     key: &str,
     applied: AppliedPatch,
-    actor_email: Option<&str>,
+    actor: Option<Actor<'_>>,
     scheduled_change_id: Option<&str>,
 ) -> FlagWithMetadata {
     let metadata = scheduled_change_id.map(|id| json!({"scheduled_change_id": id}));
@@ -867,7 +869,7 @@ pub(crate) async fn emit_patch(
         &state.db,
         env_id,
         key,
-        actor_email,
+        actor,
         "UPDATE",
         Some(&applied.before),
         Some(&applied.data),
@@ -893,7 +895,7 @@ pub(crate) async fn emit_patch(
         env_id,
         key,
         Some(&applied.data),
-        actor_email,
+        actor.map(|a| a.email),
         metadata.as_ref(),
     );
     crate::notify::notify(state.clone(), env_id.to_string(), wh_payload);
@@ -931,31 +933,24 @@ async fn patch_flag(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let require_approval = lock_environment(&mut tx, &path.env_id).await?;
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
     if !require_approval && !crate::auth::is_propose_token(&jar) {
         let applied = apply_patch_in_tx(&mut tx, &path.env_id, &path.key, patch).await?;
         tx.commit()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let updated = emit_patch(
-            &state,
-            &path.env_id,
-            &path.key,
-            applied,
-            actor_email.as_deref(),
-            None,
-        )
-        .await;
+        let updated = emit_patch(&state, &path.env_id, &path.key, applied, actor, None).await;
         return Ok(Json(updated).into_response());
     }
-    let requested_by = actor_email.ok_or(StatusCode::UNAUTHORIZED)?;
+    let requested_by = actor.ok_or(StatusCode::UNAUTHORIZED)?;
     merge_and_validate(&mut *tx, &path.env_id, &path.key, patch.clone()).await?;
     let cr = super::change_requests::create_change_request(
         &mut *tx,
         &path.env_id,
         &path.key,
         &patch,
-        &requested_by,
+        requested_by,
         super::change_requests::Action::Update,
     )
     .await?;
@@ -973,7 +968,7 @@ async fn patch_flag(
             &path.env_id,
             &path.key,
             cr.id,
-            Some(&requested_by),
+            Some(requested_by.email),
             None,
         ),
     );
@@ -1050,13 +1045,14 @@ async fn promote_flag(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
     let promote_meta = serde_json::json!({"from_env_id": path.env_id, "to_env_id": target_env_id});
     super::audit::log_audit_event(
         &state.db,
         &target_env_id,
         &path.key,
-        actor_email.as_deref(),
+        actor,
         "PROMOTE",
         None,
         Some(&flag_val),
@@ -1071,7 +1067,7 @@ async fn promote_flag(
         &target_env_id,
         &path.key,
         Some(&flag_val),
-        actor_email.as_deref(),
+        actor.map(|a| a.email),
         Some(&promote_meta),
     );
     crate::notify::notify(state.clone(), target_env_id.clone(), wh_payload);
@@ -1120,13 +1116,14 @@ async fn set_archived(
     let flag_with_metadata =
         row_to_flag_with_metadata(&row).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let actor_email = get_session_claims(jar).map(|c| c.email);
+    let claims = get_session_claims(jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
     let metadata = json!({ "archived": archived });
     super::audit::log_audit_event(
         &state.db,
         &path.env_id,
         &path.key,
-        actor_email.as_deref(),
+        actor,
         if archived { "ARCHIVE" } else { "UNARCHIVE" },
         None,
         None,

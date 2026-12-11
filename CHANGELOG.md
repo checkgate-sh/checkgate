@@ -5,6 +5,40 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- **Access decisions use the account id, not the email address.** Who owns a
+  change request (and may withdraw it), who may approve it, which tokens are
+  yours, which projects you belong to and whether you are deleting yourself
+  were decided by comparing email strings. An account deleted and re-created
+  with the same address inherited the old account's pending requests, and
+  once addresses can change (single sign-on, planned for 0.3.0) a requester
+  could have approved their own request. Every such check now compares the
+  immutable user id. Email stays a display and contact attribute.
+- A request whose requester cannot be identified safely (made before this
+  release by an account that was later deleted) keeps its recorded address
+  but belongs to nobody: it cannot be approved, because its requester cannot
+  be told apart from the reviewer. A reviewer can reject it, an admin can
+  cancel it, and the change can be proposed again.
+
+### Database
+
+- Migration `20261211000031_identity_by_user_id` adds nullable
+  `change_requests.requested_by_user_id`, `change_requests.reviewed_by_user_id`
+  and `flag_audit_log.actor_user_id` (no foreign keys: history survives account
+  deletion), fills the change-request columns from existing rows whose
+  account already existed five minutes before the request (a margin for
+  transaction timing; rows inside it stay unresolved), and adds a trigger that
+  names the account, with the same rule, on rows written by older instances
+  during a rolling upgrade. Until every instance runs this release, older
+  instances keep deciding by email. The
+  audit log is not backfilled; older rows keep their `actor_email`. To roll
+  back, stop every new instance and run
+  `DELETE FROM _sqlx_migrations WHERE version = 20261211000031;` before starting
+  0.2.1; starting the new version again re-applies the migration.
+
 ## [0.2.1] - 2026-12-02
 
 Stabilization release: security hardening of the server, resource isolation,

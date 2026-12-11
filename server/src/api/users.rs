@@ -158,20 +158,9 @@ pub async fn delete_user(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
     // Prevent self-deletion — the client check can be bypassed via direct API calls.
-    if let Some(claims) = get_session_claims(&jar) {
-        let self_id: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-            .bind(&claims.email)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "DB error resolving session user");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-
-        if self_id == Some(id) {
-            warn!(user_id = id, "Rejected self-delete attempt");
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
+    if get_session_claims(&jar).is_some_and(|claims| claims.user_id == id) {
+        warn!(user_id = id, "Rejected self-delete attempt");
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     // Use a transaction with FOR UPDATE so concurrent admin deletions cannot

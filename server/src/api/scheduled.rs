@@ -169,11 +169,11 @@ async fn create_scheduled(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let actor = get_session_claims(&jar).map(|c| c.email);
+    let actor_user_id = get_session_claims(&jar).map(|c| c.user_id);
     info!(
         env_id = %env_id,
         flag_key = %key,
-        actor = ?actor,
+        actor_user_id = ?actor_user_id,
         scheduled_at = %body.scheduled_at,
         "Scheduled change created"
     );

@@ -82,19 +82,13 @@ fn prefix_of(token: &str) -> String {
     format!("{}…", token.chars().take(12).collect::<String>())
 }
 
-/// Resolves the calling user's id from their session/PAT identity. Bare SDK
-/// key auth (no per-user identity) cannot own tokens — there's no "self" to
-/// scope them to.
-async fn current_user_id(db: &sqlx::PgPool, ctx: &AuthContext) -> Result<i64, StatusCode> {
-    let claims = get_session_claims(ctx).ok_or(StatusCode::UNAUTHORIZED)?;
-    sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email = $1")
-        .bind(&claims.email)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "DB error resolving caller's user id");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
+/// The calling user's id, from their session/PAT identity (which
+/// `require_auth` resolved from the account row on this very request). Bare
+/// SDK key auth (no per-user identity) cannot own tokens — there's no "self"
+/// to scope them to.
+fn current_user_id(ctx: &AuthContext) -> Result<i64, StatusCode> {
+    get_session_claims(ctx)
+        .map(|c| c.user_id)
         .ok_or(StatusCode::UNAUTHORIZED)
 }
 
@@ -106,7 +100,7 @@ pub async fn list_tokens(
     State(state): State<AppState>,
     ctx: AuthContext,
 ) -> Result<Json<Vec<TokenInfo>>, StatusCode> {
-    let user_id = current_user_id(&state.db, &ctx).await?;
+    let user_id = current_user_id(&ctx)?;
 
     let rows = sqlx::query(
         "SELECT id, name, prefix, scope, created_at, last_used_at, expires_at \
@@ -149,7 +143,7 @@ pub async fn create_token(
     ctx: AuthContext,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<NewTokenResponse>, StatusCode> {
-    let user_id = current_user_id(&state.db, &ctx).await?;
+    let user_id = current_user_id(&ctx)?;
 
     let name = req.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
@@ -199,6 +193,12 @@ pub async fn create_token(
     .fetch_one(&state.db)
     .await
     .map_err(|e| {
+        // The account was deleted between authentication and this insert.
+        if e.as_database_error()
+            .is_some_and(|d| d.is_foreign_key_violation())
+        {
+            return StatusCode::UNAUTHORIZED;
+        }
         error!(error = %e, "Failed to create personal access token");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -227,7 +227,7 @@ pub async fn revoke_token(
     // Revoking is a write: a leaked read-only token must not be able to
     // delete the user's other (read-write) tokens.
     crate::auth::check_write_scope_ctx(&ctx)?;
-    let user_id = current_user_id(&state.db, &ctx).await?;
+    let user_id = current_user_id(&ctx)?;
 
     let result = sqlx::query("DELETE FROM personal_access_tokens WHERE id = $1 AND user_id = $2")
         .bind(id)
