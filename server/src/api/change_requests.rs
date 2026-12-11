@@ -7,7 +7,7 @@
 //! `create` request. See `super::flags::patch_flag` and
 //! `super::flags::create_flag` for the queueing side.
 
-use crate::auth::{AuthContext, get_session_claims};
+use crate::auth::{Actor, AuthContext, get_session_claims};
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -100,24 +100,30 @@ pub struct RejectRequest {
 /// and `super::flags::create_flag` once they have validated that it would
 /// apply cleanly. A second pending `create` of the same key is `409` (unique
 /// index `idx_change_requests_one_pending_create`).
+///
+/// The requester is stored by user id (`requested_by_user_id`, which decides
+/// ownership and self-approval) and by email (`requested_by`, the snapshot
+/// the API shows).
 pub(crate) async fn create_change_request(
     db: impl sqlx::PgExecutor<'_>,
     env_id: &str,
     flag_key: &str,
     patch: &serde_json::Value,
-    requested_by: &str,
+    requested_by: Actor<'_>,
     action: Action,
 ) -> Result<ChangeRequestInfo, StatusCode> {
     let row = sqlx::query(
-        "INSERT INTO change_requests (environment_id, flag_key, patch, requested_by, action) \
-         VALUES ($1::uuid, $2, $3, $4, $5) \
+        "INSERT INTO change_requests \
+             (environment_id, flag_key, patch, requested_by, requested_by_user_id, action) \
+         VALUES ($1::uuid, $2, $3, $4, $5, $6) \
          RETURNING id, environment_id::text, flag_key, action, patch, requested_by, status, \
                    reviewed_by, reason, created_at, reviewed_at",
     )
     .bind(env_id)
     .bind(flag_key)
     .bind(patch)
-    .bind(requested_by)
+    .bind(requested_by.email)
+    .bind(requested_by.user_id)
     .bind(action.as_str())
     .fetch_one(db)
     .await
@@ -145,8 +151,8 @@ async fn lock_pending(
     id: i64,
 ) -> Result<sqlx::postgres::PgRow, StatusCode> {
     sqlx::query(
-        "SELECT id, environment_id::text, flag_key, action, patch, requested_by, status, \
-                reviewed_by, reason, created_at, reviewed_at \
+        "SELECT id, environment_id::text, flag_key, action, patch, requested_by, \
+                requested_by_user_id, status, reviewed_by, reason, created_at, reviewed_at \
          FROM change_requests WHERE id = $1 AND environment_id = $2::uuid FOR UPDATE",
     )
     .bind(id)
@@ -158,6 +164,23 @@ async fn lock_pending(
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Whether `reviewer` may approve a request made by the account
+/// `requested_by_user_id` (snapshot address `requested_by`).
+///
+/// The user id decides: nobody approves their own request, and a request
+/// whose requester could not be identified (`None`: made before 0.3.0 by an
+/// account later deleted, see migration 031) cannot be approved at all,
+/// because its requester cannot be told apart from the reviewer. It can still
+/// be rejected, or cancelled by an admin, and proposed again.
+///
+/// The address can only add a refusal, never grant: a reviewer whose current
+/// address equals the request's snapshot is refused even under another id.
+/// Before 0.3.0 a role change meant deleting and re-creating the account, so
+/// a new id with the same address may be the same person.
+fn may_review(requested_by_user_id: Option<i64>, requested_by: &str, reviewer: Actor<'_>) -> bool {
+    requested_by_user_id.is_some_and(|id| id != reviewer.user_id) && requested_by != reviewer.email
 }
 
 // ---------------------------------------------------------------------------
@@ -205,9 +228,8 @@ pub async fn approve_change_request(
     Path((env_id, id)): Path<(String, i64)>,
 ) -> Result<Json<super::flags::FlagWithMetadata>, StatusCode> {
     super::flags::check_env_access(&state.db, &jar, &env_id).await?;
-    let reviewer = get_session_claims(&jar)
-        .map(|c| c.email)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims = get_session_claims(&jar).ok_or(StatusCode::UNAUTHORIZED)?;
+    let reviewer = claims.actor();
 
     let mut tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
@@ -222,8 +244,13 @@ pub async fn approve_change_request(
     }
 
     let requested_by: String = row.get("requested_by");
-    if requested_by == reviewer {
-        warn!(change_request_id = id, "Rejected self-approval attempt");
+    let requested_by_user_id: Option<i64> = row.get("requested_by_user_id");
+    if !may_review(requested_by_user_id, &requested_by, reviewer) {
+        warn!(
+            change_request_id = id,
+            requester_known = requested_by_user_id.is_some(),
+            "Rejected approval: the reviewer is, or may be, the requester"
+        );
         let _ = tx.rollback().await;
         return Err(StatusCode::FORBIDDEN);
     }
@@ -249,10 +276,12 @@ pub async fn approve_change_request(
     };
 
     sqlx::query(
-        "UPDATE change_requests SET status = 'approved', reviewed_by = $1, reviewed_at = NOW() \
-         WHERE id = $2",
+        "UPDATE change_requests SET status = 'approved', reviewed_by = $1, reviewed_by_user_id = $2, \
+             reviewed_at = NOW() \
+         WHERE id = $3",
     )
-    .bind(&reviewer)
+    .bind(reviewer.email)
+    .bind(reviewer.user_id)
     .bind(id)
     .execute(&mut *tx)
     .await
@@ -268,7 +297,7 @@ pub async fn approve_change_request(
 
     let applied = match applied {
         Applied::Update(applied) => {
-            super::flags::emit_patch(&state, &env_id, &flag_key, applied, Some(&reviewer), None)
+            super::flags::emit_patch(&state, &env_id, &flag_key, applied, Some(reviewer), None)
                 .await
         }
         Applied::Create(created) => {
@@ -278,7 +307,7 @@ pub async fn approve_change_request(
                 "change_request_id": id,
                 "requested_by": requested_by,
             });
-            super::flags::emit_create(&state, &env_id, created, Some(&reviewer), Some(&metadata))
+            super::flags::emit_create(&state, &env_id, created, Some(reviewer), Some(&metadata))
                 .await
         }
     };
@@ -293,7 +322,7 @@ pub async fn approve_change_request(
             &env_id,
             &flag_key,
             id,
-            Some(&reviewer),
+            Some(reviewer.email),
             None,
         ),
     );
@@ -316,18 +345,19 @@ pub async fn reject_change_request(
     Json(req): Json<RejectRequest>,
 ) -> Result<StatusCode, StatusCode> {
     super::flags::check_env_access(&state.db, &jar, &env_id).await?;
-    let reviewer = get_session_claims(&jar)
-        .map(|c| c.email)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims = get_session_claims(&jar).ok_or(StatusCode::UNAUTHORIZED)?;
+    let reviewer = claims.actor();
 
     // RETURNING the flag key so the rejection notification can name the flag —
     // "change request rejected" alone isn't actionable in a chat channel.
     let row = sqlx::query(
-        "UPDATE change_requests SET status = 'rejected', reviewed_by = $1, reviewed_at = NOW(), reason = $2 \
-         WHERE id = $3 AND environment_id = $4::uuid AND status = 'pending' \
+        "UPDATE change_requests SET status = 'rejected', reviewed_by = $1, reviewed_by_user_id = $2, \
+             reviewed_at = NOW(), reason = $3 \
+         WHERE id = $4 AND environment_id = $5::uuid AND status = 'pending' \
          RETURNING flag_key",
     )
-    .bind(&reviewer)
+    .bind(reviewer.email)
+    .bind(reviewer.user_id)
     .bind(&req.reason)
     .bind(id)
     .bind(&env_id)
@@ -351,7 +381,7 @@ pub async fn reject_change_request(
             &env_id,
             &flag_key,
             id,
-            Some(&reviewer),
+            Some(reviewer.email),
             req.reason.as_deref(),
         ),
     );
@@ -364,6 +394,10 @@ pub async fn reject_change_request(
 /// pending request. Admins may cancel anyone's (incident-response override,
 /// mirroring how workspace admins bypass project membership elsewhere) — but
 /// not through a `propose` token, which only ever withdraws its owner's own.
+///
+/// "Your own" is decided by user id. A request whose requester could not be
+/// identified (`requested_by_user_id` NULL, see migration 031) belongs to
+/// nobody: only an admin can cancel it (or anyone with review rights reject it).
 pub async fn cancel_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
@@ -373,9 +407,7 @@ pub async fn cancel_change_request(
     let claims = get_session_claims(&jar);
     let is_admin =
         claims.as_ref().is_some_and(|c| c.role == "admin") && !crate::auth::is_propose_token(&jar);
-    let caller_email = claims.map(|c| c.email);
-
-    let Some(caller_email) = caller_email else {
+    let Some(caller_id) = claims.map(|c| c.user_id) else {
         return Err(StatusCode::FORBIDDEN);
     };
     let result = if is_admin {
@@ -391,11 +423,12 @@ pub async fn cancel_change_request(
     } else {
         sqlx::query(
             "DELETE FROM change_requests \
-             WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending' AND requested_by = $3",
+             WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending' \
+               AND requested_by_user_id = $3",
         )
         .bind(id)
         .bind(&env_id)
-        .bind(&caller_email)
+        .bind(caller_id)
         .execute(&state.db)
         .await
     }
@@ -440,4 +473,28 @@ pub fn write_router() -> Router<AppState> {
             "/environments/{env_id}/change-requests/{id}",
             delete(cancel_change_request),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actor(user_id: i64, email: &str) -> Actor<'_> {
+        Actor { user_id, email }
+    }
+
+    #[test]
+    fn approval_is_decided_by_id_and_fails_closed() {
+        // Someone else: allowed.
+        assert!(may_review(Some(1), "a@x.test", actor(2, "b@x.test")));
+        // The requester, under any address: refused.
+        assert!(!may_review(Some(1), "a@x.test", actor(1, "a@x.test")));
+        assert!(!may_review(Some(1), "a@x.test", actor(1, "renamed@x.test")));
+        // A different account holding the snapshot address: refused (may be
+        // the same person, re-created).
+        assert!(!may_review(Some(1), "a@x.test", actor(2, "a@x.test")));
+        // Requester unknown: nobody may approve.
+        assert!(!may_review(None, "a@x.test", actor(2, "b@x.test")));
+        assert!(!may_review(None, "a@x.test", actor(1, "a@x.test")));
+    }
 }

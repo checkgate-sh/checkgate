@@ -14,7 +14,12 @@ use sqlx::Row;
 use std::convert::Infallible;
 use tracing::warn;
 
-/// Full session claims — used by handlers that need the caller's email/role.
+/// Full session claims — used by handlers that need the caller's identity/role.
+///
+/// `user_id` is the caller's identity: every authorization and ownership
+/// decision compares it. `email` is re-read from the account on every request
+/// and is a display/contact attribute only (audit snapshots, webhook and chat
+/// payloads); it never decides access.
 #[derive(Deserialize, Clone)]
 pub(crate) struct SessionClaims {
     pub user_id: i64,
@@ -23,6 +28,25 @@ pub(crate) struct SessionClaims {
     #[allow(dead_code)]
     pub name: String,
     pub role: String,
+}
+
+impl SessionClaims {
+    /// The caller as the actor of a change, for attribution.
+    pub(crate) fn actor(&self) -> Actor<'_> {
+        Actor {
+            user_id: self.user_id,
+            email: &self.email,
+        }
+    }
+}
+
+/// Who performed an action. `user_id` identifies them and is stored next to
+/// every record they cause; `email` is a snapshot written alongside it so
+/// history stays readable after the account is deleted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Actor<'a> {
+    pub user_id: i64,
+    pub email: &'a str,
 }
 
 /// Identity resolved from a validated personal access token — inserted into

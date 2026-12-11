@@ -87,11 +87,10 @@ async fn project_role(
     // Look up project membership for this user.
     let row = sqlx::query(
         "SELECT pm.role FROM project_members pm \
-         JOIN users u ON u.id = pm.user_id \
-         WHERE pm.project_id = $1::uuid AND u.email = $2",
+         WHERE pm.project_id = $1::uuid AND pm.user_id = $2",
     )
     .bind(project_id)
-    .bind(&claims.email)
+    .bind(claims.user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| {
@@ -102,7 +101,7 @@ async fn project_role(
     match row {
         Some(r) => Ok(r.get::<String, _>("role")),
         None => {
-            warn!(email = %claims.email, project_id = %project_id, "Forbidden: not a project member");
+            warn!(user_id = claims.user_id, project_id = %project_id, "Forbidden: not a project member");
             Err(StatusCode::FORBIDDEN)
         }
     }
@@ -140,12 +139,11 @@ async fn list_projects(
     State(state): State<AppState>,
     jar: AuthContext,
 ) -> Result<Json<Vec<ProjectSummary>>, StatusCode> {
-    let is_admin = match get_session_claims(&jar) {
-        None => return Err(StatusCode::FORBIDDEN),
-        Some(c) => c.role == "admin",
+    let Some(claims) = get_session_claims(&jar) else {
+        return Err(StatusCode::FORBIDDEN);
     };
 
-    let rows = if is_admin {
+    let rows = if claims.role == "admin" {
         sqlx::query(
             "SELECT p.id::text, p.name, p.slug, p.created_at::text, \
              (SELECT COUNT(*) FROM environments e WHERE e.project_id = p.id) AS environment_count, \
@@ -160,20 +158,16 @@ async fn list_projects(
         })?
     } else {
         // Non-admin: only projects where the user has membership.
-        let email = get_session_claims(&jar)
-            .map(|c| c.email)
-            .unwrap_or_default();
         sqlx::query(
             "SELECT p.id::text, p.name, p.slug, p.created_at::text, \
              (SELECT COUNT(*) FROM environments e WHERE e.project_id = p.id) AS environment_count, \
              (SELECT COUNT(*) FROM project_members pm2 WHERE pm2.project_id = p.id) AS member_count \
              FROM projects p \
              JOIN project_members pm ON pm.project_id = p.id \
-             JOIN users u ON u.id = pm.user_id \
-             WHERE u.email = $1 \
+             WHERE pm.user_id = $1 \
              ORDER BY p.created_at ASC",
         )
-        .bind(&email)
+        .bind(claims.user_id)
         .fetch_all(&state.db)
         .await
         .map_err(|e| {

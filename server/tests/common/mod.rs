@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// `extra_env` key choosing the server binary for one process (see `command`).
+pub const SERVER_BIN: &str = "__CHECKGATE_SERVER_BIN";
 pub const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
 pub const ADMIN_EMAIL: &str = "admin@acme.test";
 pub const ADMIN_PASSWORD: &str = "supersecret1";
@@ -392,9 +394,16 @@ fn command(
         .open(dir.join("server.log"))
         .unwrap();
     // CHECKGATE_TEST_SERVER_BIN runs the suites against another build, e.g.
-    // a baseline binary when reproducing a failure an older commit had.
-    let bin = std::env::var("CHECKGATE_TEST_SERVER_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_server").to_string());
+    // a baseline binary when reproducing a failure an older commit had. A
+    // test that runs two versions against one database (upgrade, rollback)
+    // picks the binary per process with the `SERVER_BIN` key of `extra_env`,
+    // which is not passed to the process.
+    let bin = extra_env
+        .iter()
+        .find(|(k, _)| *k == SERVER_BIN)
+        .and_then(|(_, v)| v.map(str::to_string))
+        .or_else(|| std::env::var("CHECKGATE_TEST_SERVER_BIN").ok())
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_server").to_string());
     let mut cmd = Command::new(bin);
     cmd.env("DATABASE_URL", db_url)
         .env("REDIS_URL", redis_url)
@@ -410,7 +419,7 @@ fn command(
         .current_dir(dir)
         .stdout(Stdio::from(log))
         .stderr(Stdio::inherit());
-    for (key, value) in extra_env {
+    for (key, value) in extra_env.iter().filter(|(k, _)| *k != SERVER_BIN) {
         match value {
             // The harness reads the `server` target's startup lines (see
             // `wait_listening`), whatever level a test chooses.

@@ -88,11 +88,11 @@ async fn can_access_project(
         return Ok(());
     }
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_members pm JOIN users u ON u.id = pm.user_id \
-         WHERE pm.project_id = $1::uuid AND u.email = $2)",
+        "SELECT EXISTS(SELECT 1 FROM project_members pm \
+         WHERE pm.project_id = $1::uuid AND pm.user_id = $2)",
     )
     .bind(project_id)
-    .bind(&claims.email)
+    .bind(claims.user_id)
     .fetch_one(db)
     .await
     .map_err(|e| {
@@ -120,11 +120,10 @@ async fn can_admin_project(
     }
     let role: Option<String> = sqlx::query_scalar(
         "SELECT pm.role FROM project_members pm \
-         JOIN users u ON u.id = pm.user_id \
-         WHERE pm.project_id = $1::uuid AND u.email = $2",
+         WHERE pm.project_id = $1::uuid AND pm.user_id = $2",
     )
     .bind(project_id)
-    .bind(&claims.email)
+    .bind(claims.user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| {

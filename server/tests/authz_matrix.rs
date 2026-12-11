@@ -1,0 +1,1452 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test code: a panic here is an assertion failure, not a DoS"
+)]
+//! Authorization equivalence matrix (v0.3.0 M1.0).
+//!
+//! Every HTTP route of the server, called by every kind of principal, must
+//! answer the same status code as v0.2.1 did. The only exceptions are the
+//! security corrections listed in [`INTENDED_CHANGES`], each with its reason.
+//!
+//! - **Routes** come from the source: [`every_route_has_a_matrix_case`] scans
+//!   `server/src` for `.route(` calls and fails when a route has no case here,
+//!   or a case names a route that no longer exists. A new route cannot ship
+//!   without a row in the matrix.
+//! - **Principals**: no credentials; an SDK key of the environment under test
+//!   and of another environment; sessions of a project viewer, a member of
+//!   another project only, a workspace `editor` with no membership, a
+//!   project editor, a project admin and a workspace admin; and `read_only`,
+//!   `propose` and `read_write` personal access tokens of the project editor
+//!   and of the workspace admin.
+//! - **Expected codes**: `authz_matrix_v0.2.1.txt`, recorded by running this
+//!   test against the v0.2.1 binary:
+//!
+//!   ```text
+//!   CHECKGATE_TEST_SERVER_BIN=/path/to/v0.2.1/server \
+//!   CHECKGATE_AUTHZ_MATRIX_RECORD=server/tests/authz_matrix_v0.2.1.txt \
+//!     cargo test -p server --test authz_matrix
+//!   ```
+//!
+//! Each cell that changes something gets a fresh target (a new flag to
+//! delete, a new user to remove, …), created by the workspace admin, so the
+//! outcome of one cell never depends on another.
+//!
+//! Needs PostgreSQL and Redis like the other integration suites
+//! (`CHECKGATE_TEST_DATABASE_URL`, `CHECKGATE_TEST_REDIS_URL`); the route
+//! coverage test needs neither.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+const BASELINE_FILE: &str = "tests/authz_matrix_v0.2.1.txt";
+
+/// Cells whose status differs from v0.2.1 on purpose:
+/// `(row, principal, v0.2.1 status, current status, reason)`. Empty: M1.0
+/// changes who owns a historical request (deleted and re-created accounts,
+/// tested in `identity.rs`), and no route-level outcome for live accounts.
+const INTENDED_CHANGES: &[(&str, &str, &str, &str, &str)] = &[];
+
+// ---------------------------------------------------------------------------
+// Principals
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum P {
+    Anon,
+    SdkEnv,
+    SdkOtherEnv,
+    SdkForeign,
+    SdkLegacy,
+    Viewer,
+    Outsider,
+    WsEditor,
+    Editor,
+    ProjectAdmin,
+    Admin,
+    EditorRo,
+    EditorPropose,
+    EditorRw,
+    AdminRo,
+    AdminPropose,
+    AdminRw,
+    ViewerRw,
+    OutsiderRw,
+    ProjectAdminRw,
+}
+
+const PRINCIPALS: [P; 20] = [
+    P::Anon,
+    P::SdkEnv,
+    P::SdkOtherEnv,
+    P::SdkForeign,
+    P::SdkLegacy,
+    P::Viewer,
+    P::Outsider,
+    P::WsEditor,
+    P::Editor,
+    P::ProjectAdmin,
+    P::Admin,
+    P::EditorRo,
+    P::EditorPropose,
+    P::EditorRw,
+    P::AdminRo,
+    P::AdminPropose,
+    P::AdminRw,
+    P::ViewerRw,
+    P::OutsiderRw,
+    P::ProjectAdminRw,
+];
+
+/// The account behind a principal, for cases about "my own" requests.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Owner {
+    Editor,
+    ProjectAdmin,
+    Admin,
+}
+
+impl P {
+    fn name(self) -> &'static str {
+        match self {
+            P::Anon => "anon",
+            P::SdkEnv => "sdk_env",
+            P::SdkOtherEnv => "sdk_other",
+            P::SdkForeign => "sdk_foreign",
+            P::SdkLegacy => "sdk_legacy",
+            P::Viewer => "viewer",
+            P::Outsider => "outsider",
+            P::WsEditor => "ws_editor",
+            P::Editor => "editor",
+            P::ProjectAdmin => "p_admin",
+            P::Admin => "admin",
+            P::EditorRo => "ed_ro",
+            P::EditorPropose => "ed_prop",
+            P::EditorRw => "ed_rw",
+            P::AdminRo => "ad_ro",
+            P::AdminPropose => "ad_prop",
+            P::AdminRw => "ad_rw",
+            P::ViewerRw => "vw_rw",
+            P::OutsiderRw => "out_rw",
+            P::ProjectAdminRw => "pa_rw",
+        }
+    }
+
+    fn owner(self) -> Option<Owner> {
+        match self {
+            P::Editor | P::EditorRo | P::EditorPropose | P::EditorRw => Some(Owner::Editor),
+            P::ProjectAdmin | P::ProjectAdminRw => Some(Owner::ProjectAdmin),
+            P::Admin | P::AdminRo | P::AdminPropose | P::AdminRw => Some(Owner::Admin),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mount {
+    /// Mounted at the root of the API port.
+    Root,
+    /// Nested under `/api`.
+    Api,
+    /// Nested under `/api/auth`.
+    ApiAuth,
+    /// The separate `METRICS_ADDR` listener.
+    Metrics,
+}
+
+impl Mount {
+    fn prefix(self) -> &'static str {
+        match self {
+            Mount::Root | Mount::Metrics => "",
+            Mount::Api => "/api",
+            Mount::ApiAuth => "/api/auth",
+        }
+    }
+}
+
+struct Case {
+    method: &'static str,
+    /// The path exactly as written in the `.route(` call.
+    route: &'static str,
+    mount: Mount,
+    /// Distinguishes several rows for one route (`own`, `others`).
+    variant: &'static str,
+}
+
+impl Case {
+    fn row(&self) -> String {
+        let mut row = format!("{} {}{}", self.method, self.mount.prefix(), self.route);
+        if !self.variant.is_empty() {
+            row.push_str(&format!(" [{}]", self.variant));
+        }
+        if self.mount == Mount::Metrics {
+            row.push_str(" (metrics listener)");
+        }
+        row
+    }
+}
+
+const fn c(method: &'static str, route: &'static str, mount: Mount) -> Case {
+    Case {
+        method,
+        route,
+        mount,
+        variant: "",
+    }
+}
+
+const fn v(method: &'static str, route: &'static str, variant: &'static str) -> Case {
+    Case {
+        method,
+        route,
+        mount: Mount::Api,
+        variant,
+    }
+}
+
+use Mount::{Api, ApiAuth, Metrics, Root};
+
+/// Every route, in the order the matrix runs them. Logout runs last: from
+/// M1a on it ends the session server-side.
+const CASES: &[Case] = &[
+    // Root and public routes.
+    c("GET", "/health", Root),
+    c("GET", "/health/live", Root),
+    c("GET", "/health/ready", Root),
+    c("GET", "/stream", Root),
+    c("GET", "/flags/snapshot", Root),
+    c("GET", "/metrics", Metrics),
+    c("POST", "/login", ApiAuth),
+    c("GET", "/me", ApiAuth),
+    c("GET", "/workspace", ApiAuth),
+    c("GET", "/setup/key", Api),
+    c("POST", "/setup/complete", Api),
+    // Workspace.
+    c("GET", "/health/connections", Api),
+    c("GET", "/health/environments", Api),
+    c("GET", "/users", Api),
+    c("POST", "/users", Api),
+    c("DELETE", "/users/{id}", Api),
+    c("GET", "/tokens", Api),
+    c("POST", "/tokens", Api),
+    v("DELETE", "/tokens/{id}", "editor's token"),
+    // Projects, members, environments, SDK keys.
+    c("GET", "/projects", Api),
+    c("POST", "/projects", Api),
+    c("GET", "/projects/{id}", Api),
+    c("PATCH", "/projects/{id}", Api),
+    c("DELETE", "/projects/{id}", Api),
+    c("GET", "/projects/{id}/members", Api),
+    c("POST", "/projects/{id}/members", Api),
+    c("PATCH", "/projects/{id}/members/{user_id}", Api),
+    c("DELETE", "/projects/{id}/members/{user_id}", Api),
+    c("GET", "/projects/{project_id}/environments", Api),
+    c("POST", "/projects/{project_id}/environments", Api),
+    c(
+        "DELETE",
+        "/projects/{project_id}/environments/{env_id}",
+        Api,
+    ),
+    c(
+        "POST",
+        "/projects/{project_id}/environments/{env_id}/default",
+        Api,
+    ),
+    c(
+        "POST",
+        "/projects/{project_id}/environments/{env_id}/require-approval",
+        Api,
+    ),
+    c("GET", "/projects/{project_id}/keys", Api),
+    c("POST", "/projects/{project_id}/keys", Api),
+    c("DELETE", "/projects/{project_id}/keys/{id}", Api),
+    // Flags.
+    c("GET", "/environments/{env_id}/flags", Api),
+    c("POST", "/environments/{env_id}/flags", Api),
+    c("GET", "/environments/{env_id}/flags/{key}", Api),
+    c("PATCH", "/environments/{env_id}/flags/{key}", Api),
+    c("DELETE", "/environments/{env_id}/flags/{key}", Api),
+    c("POST", "/environments/{env_id}/flags/{key}/promote", Api),
+    c("POST", "/environments/{env_id}/flags/{key}/archive", Api),
+    c("POST", "/environments/{env_id}/flags/{key}/unarchive", Api),
+    c("POST", "/environments/{env_id}/flags/{key}/evaluate", Api),
+    c(
+        "GET",
+        "/environments/{env_id}/flags/{key}/scheduled-changes",
+        Api,
+    ),
+    c(
+        "POST",
+        "/environments/{env_id}/flags/{key}/scheduled-changes",
+        Api,
+    ),
+    c("GET", "/environments/{env_id}/scheduled-changes", Api),
+    c(
+        "DELETE",
+        "/environments/{env_id}/scheduled-changes/{id}",
+        Api,
+    ),
+    c("GET", "/environments/{env_id}/audit", Api),
+    // Change requests: a request of another editor, and the caller's own.
+    c("GET", "/environments/{env_id}/change-requests", Api),
+    v(
+        "POST",
+        "/environments/{env_id}/change-requests/{id}/approve",
+        "others",
+    ),
+    v(
+        "POST",
+        "/environments/{env_id}/change-requests/{id}/approve",
+        "own",
+    ),
+    v(
+        "POST",
+        "/environments/{env_id}/change-requests/{id}/reject",
+        "others",
+    ),
+    v(
+        "DELETE",
+        "/environments/{env_id}/change-requests/{id}",
+        "others",
+    ),
+    v(
+        "DELETE",
+        "/environments/{env_id}/change-requests/{id}",
+        "own",
+    ),
+    // Segments.
+    c("GET", "/environments/{env_id}/segments", Api),
+    c("POST", "/environments/{env_id}/segments", Api),
+    c("GET", "/environments/{env_id}/segments/{key}", Api),
+    c("PATCH", "/environments/{env_id}/segments/{key}", Api),
+    c("DELETE", "/environments/{env_id}/segments/{key}", Api),
+    // Experiments.
+    c("GET", "/environments/{env_id}/experiments", Api),
+    c("POST", "/environments/{env_id}/experiments", Api),
+    c("GET", "/environments/{env_id}/experiments/{key}", Api),
+    c("PATCH", "/environments/{env_id}/experiments/{key}", Api),
+    c("DELETE", "/environments/{env_id}/experiments/{key}", Api),
+    c(
+        "GET",
+        "/environments/{env_id}/experiments/{key}/results",
+        Api,
+    ),
+    // Analytics.
+    c("GET", "/environments/{env_id}/impressions", Api),
+    c("POST", "/environments/{env_id}/impressions", Api),
+    c("GET", "/environments/{env_id}/impressions/stats", Api),
+    c("GET", "/environments/{env_id}/impressions/exposure", Api),
+    c("POST", "/environments/{env_id}/events", Api),
+    c("GET", "/environments/{env_id}/events/keys", Api),
+    // Webhooks and chat integrations.
+    c("GET", "/environments/{env_id}/webhooks", Api),
+    c("POST", "/environments/{env_id}/webhooks", Api),
+    c("PATCH", "/environments/{env_id}/webhooks/{id}", Api),
+    c("DELETE", "/environments/{env_id}/webhooks/{id}", Api),
+    c(
+        "GET",
+        "/environments/{env_id}/webhooks/{id}/deliveries",
+        Api,
+    ),
+    c("GET", "/environments/{env_id}/integrations", Api),
+    c("POST", "/environments/{env_id}/integrations", Api),
+    c("PATCH", "/environments/{env_id}/integrations/{id}", Api),
+    c("DELETE", "/environments/{env_id}/integrations/{id}", Api),
+    c(
+        "GET",
+        "/environments/{env_id}/integrations/{id}/deliveries",
+        Api,
+    ),
+    c("POST", "/environments/{env_id}/integrations/{id}/test", Api),
+    // Last: see above.
+    c("POST", "/logout", ApiAuth),
+];
+
+/// `.route(` calls in unit-test modules, which build throwaway routers:
+/// `(file under server/src, METHOD, path)`.
+const TEST_ONLY_ROUTES: &[(&str, &str, &str)] = &[
+    ("rate_limit.rs", "GET", "/health"),
+    ("rate_limit.rs", "POST", "/api/auth/login"),
+    ("rate_limit.rs", "GET", "/api/projects"),
+    ("rate_limit.rs", "GET", "/stream"),
+    ("rate_limit.rs", "GET", "/whoami"),
+];
+
+// ---------------------------------------------------------------------------
+// Route coverage (no database needed)
+// ---------------------------------------------------------------------------
+
+/// `(METHOD, path, file)` for every `.route("…", method(…)…)` call under
+/// `server/src`, test modules included (see [`TEST_ONLY_ROUTES`]). Whole files
+/// are scanned, so a route cannot hide after a `#[cfg(test)]` module.
+fn scan_routes() -> BTreeSet<(String, String, String)> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut routes = BTreeSet::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.strip_prefix(&src).unwrap().display().to_string();
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(found) = text[from..].find(".route(") {
+            let start = from + found;
+            from = start + ".route(".len();
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if text[line_start..start].trim_start().starts_with("//") {
+                continue;
+            }
+            let mut i = from;
+            while bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            assert_eq!(
+                bytes[i], b'"',
+                "{name}: `.route(` whose path is not a string literal; the matrix cannot see it"
+            );
+            let end = i + 1 + text[i + 1..].find('"').unwrap();
+            let path = &text[i + 1..end];
+            // The method-router argument: up to the `)` closing `.route(`.
+            let mut depth = 1;
+            let mut j = end + 1;
+            while depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let arg = &text[end + 1..j - 1];
+            let mut methods = 0;
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let needle = format!("{method}(");
+                let mut k = 0;
+                while let Some(pos) = arg[k..].find(&needle) {
+                    let at = k + pos;
+                    let prev = arg[..at].chars().next_back();
+                    if !prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                        routes.insert((method.to_uppercase(), path.to_string(), name.clone()));
+                        methods += 1;
+                    }
+                    k = at + needle.len();
+                }
+            }
+            assert!(
+                methods > 0,
+                "{name}: route {path} uses a method router the scanner does not know"
+            );
+            from = j;
+        }
+    }
+    routes
+}
+
+/// Ways to serve requests that [`scan_routes`] cannot attribute to a
+/// `(METHOD, path)`. Each use must be listed here, by file and count, with
+/// what it serves; anything new fails [`no_unscanned_router_forms`].
+const UNSCANNED_ROUTER_FORMS: &[(&str, &str, usize, &str)] = &[
+    // The dashboard: static files, no authentication, no API.
+    ("main.rs", ".fallback_service(", 1, "dashboard static files"),
+    // tower-http's ServeDir falling back to index.html (same dashboard).
+    ("main.rs", ".fallback(", 1, "dashboard SPA index"),
+];
+
+#[test]
+fn no_unscanned_router_forms() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src.clone()];
+    let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.strip_prefix(&src).unwrap().display().to_string();
+            let code: String = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for form in [
+                ".route_service(",
+                ".nest_service(",
+                ".fallback_service(",
+                ".fallback(",
+                ".route_layer(",
+                "MethodFilter",
+                ".on(",
+                "on_service(",
+                "::route(",
+            ] {
+                let n = code.matches(form).count();
+                if n > 0 {
+                    *found.entry((name.clone(), form)).or_default() += n;
+                }
+            }
+            // Method routers other than the five the scanner reads, used
+            // through `routing::` (`any`, `on`, `get_service`, …).
+            for (i, _) in code.match_indices("routing::") {
+                let rest = &code[i + "routing::".len()..];
+                let names: Vec<&str> = match rest.strip_prefix('{') {
+                    Some(list) => list[..list.find('}').unwrap()].split(',').collect(),
+                    None => vec![
+                        rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap(),
+                    ],
+                };
+                for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                    if !["get", "post", "put", "patch", "delete"].contains(&n) {
+                        found.insert((name.clone(), "routing::<other method router>"), 1);
+                    }
+                }
+            }
+            // `.route` followed by whitespace before its `(`.
+            let spaced = code
+                .match_indices(".route")
+                .filter(|(i, _)| {
+                    code[i + ".route".len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace)
+                })
+                .count();
+            if spaced > 0 {
+                found.insert((name, ".route ("), spaced);
+            }
+        }
+    }
+    let allowed: BTreeMap<(String, &str), usize> = UNSCANNED_ROUTER_FORMS
+        .iter()
+        .map(|(f, form, n, _)| (((*f).to_string(), *form), *n))
+        .collect();
+    assert_eq!(
+        found, allowed,
+        "a router form the route scanner cannot see: give the route a `.route(\"/literal\", method(..))` \
+         call, or list it in UNSCANNED_ROUTER_FORMS with what it serves"
+    );
+}
+
+#[test]
+fn every_route_has_a_matrix_case() {
+    let scanned: BTreeSet<(String, String)> = scan_routes()
+        .into_iter()
+        .filter(|(m, p, f)| {
+            !TEST_ONLY_ROUTES
+                .iter()
+                .any(|(tf, tm, tp)| f == tf && m == tm && p == tp)
+        })
+        .map(|(m, p, _)| (m, p))
+        .collect();
+    let covered: BTreeSet<(String, String)> = CASES
+        .iter()
+        .map(|c| (c.method.to_string(), c.route.to_string()))
+        .collect();
+    let missing: Vec<_> = scanned.difference(&covered).collect();
+    let stale: Vec<_> = covered.difference(&scanned).collect();
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "authorization matrix out of date.\n  routes without a case (add one to CASES): {missing:?}\n  \
+         cases without a route (remove them): {stale:?}"
+    );
+    let rows: BTreeSet<String> = CASES.iter().map(Case::row).collect();
+    assert_eq!(rows.len(), CASES.len(), "duplicate matrix rows");
+    // The scanner itself: it must see routes in every shape used today.
+    assert!(scanned.contains(&("PATCH".into(), "/environments/{env_id}/flags/{key}".into())));
+    assert!(scanned.contains(&("DELETE".into(), "/environments/{env_id}/flags/{key}".into())));
+    assert!(scanned.contains(&("GET".into(), "/metrics".into())));
+    assert!(
+        scanned.len() >= 80,
+        "scanner found only {} routes",
+        scanned.len()
+    );
+}
+
+/// The test-only exclusions must stay accurate: each still exists, in a test
+/// module of its file.
+#[test]
+fn test_only_route_exclusions_are_current() {
+    let all = scan_routes();
+    for (file, method, path) in TEST_ONLY_ROUTES {
+        assert!(
+            all.contains(&(method.to_string(), path.to_string(), file.to_string())),
+            "{file} no longer has {method} {path}: drop it from TEST_ONLY_ROUTES"
+        );
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+                .unwrap();
+        let test_mod = text.find("#[cfg(test)]").expect("test module");
+        assert!(
+            text[test_mod..].contains(&format!("\"{path}\"")),
+            "{file}: {path} is not in the test module"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+const PASSWORD: &str = "matrix-password-1";
+const LEGACY_SDK_KEY: &str = "sk_legacy_matrix_0123456789abcdef";
+
+struct Fx {
+    server: Server,
+    /// Workspace admin with a cookie jar, used only to prepare targets.
+    admin: reqwest::Client,
+    project: String,
+    /// The environment under test (project Web, approval not required).
+    env: String,
+    /// Another environment of the same project (the setup SDK key's).
+    prod: String,
+    /// A pending-request creator per account: a `propose` token.
+    proposers: BTreeMap<&'static str, reqwest::Client>,
+    /// The project editor's own session, to mint tokens the matrix revokes.
+    editor_self: reqwest::Client,
+    webhook: String,
+    integration: String,
+    principals: BTreeMap<P, reqwest::Client>,
+}
+
+/// A session principal: the cookie is sent as a fixed header, so a response
+/// that clears it (logout) does not change later cells.
+async fn session_principal(server: &Server, email: &str) -> reqwest::Client {
+    let resp = reqwest::Client::new()
+        .post(server.url("/api/auth/login"))
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "email": email, "password": PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "login {email}");
+    let cookie = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("lg_session="))
+        .expect("session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("Cookie", cookie.parse().unwrap());
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+async fn create_user(fx_admin: &reqwest::Client, server: &Server, email: &str, role: &str) -> i64 {
+    request(
+        fx_admin,
+        "POST",
+        &server.url("/api/users"),
+        Some(json!({ "name": email, "email": email, "role": role, "password": PASSWORD })),
+        200,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap()
+}
+
+async fn add_member(
+    admin: &reqwest::Client,
+    server: &Server,
+    project: &str,
+    user: i64,
+    role: &str,
+) {
+    request(
+        admin,
+        "POST",
+        &server.url(&format!("/api/projects/{project}/members")),
+        Some(json!({ "user_id": user, "role": role })),
+        200,
+    )
+    .await;
+}
+
+async fn mint(client: &reqwest::Client, server: &Server, scope: &str) -> String {
+    request(
+        client,
+        "POST",
+        &server.url("/api/tokens"),
+        Some(json!({ "name": format!("matrix-{scope}"), "scope": scope })),
+        200,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn id_of(v: &Value) -> String {
+    match &v["id"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => panic!("no id in {other}"),
+    }
+}
+
+async fn fixture(name: &str) -> Option<Fx> {
+    let env = test_env()?;
+    let db = env.fresh_database(name).await;
+    let server = Server::spawn(
+        &db,
+        &env.redis_url,
+        &[
+            // Hundreds of requests from one address in a minute.
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_SDK_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_SSE_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_INGEST_PER_MINUTE", Some("0")),
+            ("METRICS_ADDR", Some("127.0.0.1:0")),
+            // The legacy single SDK key, bound to no environment.
+            ("SDK_KEY", Some(LEGACY_SDK_KEY)),
+        ],
+    )
+    .await;
+    let (admin, setup_key, prod) = complete_setup(&server).await;
+    let project = request(&admin, "GET", &server.url("/api/projects"), None, 200).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let env_id = request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{project}/environments")),
+        Some(json!({ "name": "Staging", "slug": "staging-matrix" })),
+        200,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let env_key = request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{project}/keys")),
+        Some(json!({ "name": "matrix", "environment_id": env_id })),
+        200,
+    )
+    .await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_project = request(
+        &admin,
+        "POST",
+        &server.url("/api/projects"),
+        Some(json!({ "name": "Other" })),
+        200,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let foreign_env = request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{other_project}/environments")),
+        Some(json!({ "name": "Elsewhere", "slug": "elsewhere-matrix" })),
+        200,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let foreign_key = request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{other_project}/keys")),
+        Some(json!({ "name": "foreign", "environment_id": foreign_env })),
+        200,
+    )
+    .await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The admin's password differs from PASSWORD; give the matrix its own
+    // admin session through a second workspace admin.
+    let admin2 = create_user(&admin, &server, "admin2@acme.test", "admin").await;
+    let viewer = create_user(&admin, &server, "viewer@acme.test", "viewer").await;
+    let outsider = create_user(&admin, &server, "outsider@acme.test", "viewer").await;
+    create_user(&admin, &server, "wseditor@acme.test", "editor").await;
+    let editor = create_user(&admin, &server, "editor@acme.test", "viewer").await;
+    let padmin = create_user(&admin, &server, "padmin@acme.test", "viewer").await;
+    let requester = create_user(&admin, &server, "requester@acme.test", "viewer").await;
+    let _ = admin2;
+    add_member(&admin, &server, &project, viewer, "viewer").await;
+    add_member(&admin, &server, &other_project, outsider, "editor").await;
+    add_member(&admin, &server, &project, editor, "editor").await;
+    add_member(&admin, &server, &project, padmin, "admin").await;
+    add_member(&admin, &server, &project, requester, "editor").await;
+
+    let editor_self = login(&server, "editor@acme.test", PASSWORD).await;
+    let padmin_self = login(&server, "padmin@acme.test", PASSWORD).await;
+    let admin_self = login(&server, "admin2@acme.test", PASSWORD).await;
+    let requester_self = login(&server, "requester@acme.test", PASSWORD).await;
+    let viewer_self = login(&server, "viewer@acme.test", PASSWORD).await;
+    let outsider_self = login(&server, "outsider@acme.test", PASSWORD).await;
+
+    let mut proposers = BTreeMap::new();
+    for (who, client) in [
+        ("requester", &requester_self),
+        ("editor", &editor_self),
+        ("padmin", &padmin_self),
+        ("admin", &admin_self),
+    ] {
+        proposers.insert(who, bearer_client(&mint(client, &server, "propose").await));
+    }
+
+    let mut principals = BTreeMap::new();
+    principals.insert(P::Anon, reqwest::Client::new());
+    principals.insert(P::SdkEnv, bearer_client(&env_key));
+    principals.insert(P::SdkOtherEnv, bearer_client(&setup_key));
+    principals.insert(P::SdkForeign, bearer_client(&foreign_key));
+    principals.insert(P::SdkLegacy, bearer_client(LEGACY_SDK_KEY));
+    for (p, email) in [
+        (P::Viewer, "viewer@acme.test"),
+        (P::Outsider, "outsider@acme.test"),
+        (P::WsEditor, "wseditor@acme.test"),
+        (P::Editor, "editor@acme.test"),
+        (P::ProjectAdmin, "padmin@acme.test"),
+        (P::Admin, "admin2@acme.test"),
+    ] {
+        principals.insert(p, session_principal(&server, email).await);
+    }
+    for (p, owner, scope) in [
+        (P::EditorRo, &editor_self, "read_only"),
+        (P::EditorPropose, &editor_self, "propose"),
+        (P::EditorRw, &editor_self, "read_write"),
+        (P::AdminRo, &admin_self, "read_only"),
+        (P::AdminPropose, &admin_self, "propose"),
+        (P::AdminRw, &admin_self, "read_write"),
+        (P::ViewerRw, &viewer_self, "read_write"),
+        (P::OutsiderRw, &outsider_self, "read_write"),
+        (P::ProjectAdminRw, &padmin_self, "read_write"),
+    ] {
+        principals.insert(p, bearer_client(&mint(owner, &server, scope).await));
+    }
+
+    // Shared read targets.
+    let flags = format!("/api/environments/{env_id}/flags");
+    request(
+        &admin,
+        "POST",
+        &server.url(&flags),
+        Some(
+            json!({ "key": "shared", "is_enabled": true, "rollout_percentage": 100, "rules": [] }),
+        ),
+        200,
+    )
+    .await;
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/segments")),
+        Some(json!({ "name": "Shared", "key": "shared-seg", "rules": [] })),
+        200,
+    )
+    .await;
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/environments/{env_id}/experiments")),
+        Some(
+            json!({ "name": "Shared", "key": "shared-exp", "flag_key": "shared",
+                     "goal_event_key": "signup" }),
+        ),
+        200,
+    )
+    .await;
+    let webhook = id_of(
+        &request(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/environments/{env_id}/webhooks")),
+            Some(json!({ "name": "shared", "url": "http://127.0.0.1:9/hook" })),
+            200,
+        )
+        .await,
+    );
+    let integration = id_of(
+        &request(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/environments/{env_id}/integrations")),
+            Some(json!({ "kind": "slack", "name": "shared",
+                         "webhook_url": "http://127.0.0.1:9/hook" })),
+            200,
+        )
+        .await,
+    );
+
+    Some(Fx {
+        server,
+        admin,
+        project,
+        env: env_id,
+        prod,
+        proposers,
+        editor_self,
+        webhook,
+        integration,
+        principals,
+    })
+}
+
+impl Fx {
+    async fn post(&self, path: &str, body: Value) -> Value {
+        request(&self.admin, "POST", &self.server.url(path), Some(body), 200).await
+    }
+
+    async fn fresh_flag(&self, n: u32) -> String {
+        let key = format!("f{n}");
+        self.post(
+            &format!("/api/environments/{}/flags", self.env),
+            json!({ "key": key, "is_enabled": false, "rollout_percentage": 0, "rules": [] }),
+        )
+        .await;
+        key
+    }
+
+    async fn fresh_user(&self, n: u32) -> String {
+        self.post(
+            "/api/users",
+            json!({ "name": "t", "email": format!("target{n}@acme.test"),
+                    "role": "viewer", "password": PASSWORD }),
+        )
+        .await["id"]
+            .as_i64()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn fresh_env(&self, n: u32) -> String {
+        self.post(
+            &format!("/api/projects/{}/environments", self.project),
+            json!({ "name": format!("Env {n}"), "slug": format!("env-{n}") }),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A pending change request of `who` on a fresh flag.
+    async fn pending_request(&self, who: &str, n: u32) -> String {
+        let key = self.fresh_flag(n).await;
+        let resp = self.proposers[who]
+            .patch(
+                self.server
+                    .url(&format!("/api/environments/{}/flags/{key}", self.env)),
+            )
+            .json(&json!({ "description": "proposed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 202, "queue a request as {who}");
+        id_of(&resp.json::<Value>().await.unwrap())
+    }
+
+    /// Fills the route's parameters (creating a fresh target where the route
+    /// changes something) and returns the path and body for one cell, or
+    /// `None` where the row does not apply to the principal.
+    async fn prepare(&self, case: &Case, p: P, n: u32) -> Option<(String, Option<Value>)> {
+        let mut params: Vec<(&str, String)> = vec![
+            ("{env_id}", self.env.clone()),
+            ("{project_id}", self.project.clone()),
+        ];
+        let owner_name = |o: Owner| match o {
+            Owner::Editor => "editor",
+            Owner::ProjectAdmin => "padmin",
+            Owner::Admin => "admin",
+        };
+        let body: Option<Value> = match (case.method, case.route, case.variant) {
+            ("POST", "/login", _) => {
+                Some(json!({ "email": "viewer@acme.test", "password": PASSWORD }))
+            }
+            ("POST", "/setup/complete", _) => Some(setup_body("late@acme.test", PASSWORD)),
+            ("POST", "/users", _) => {
+                Some(json!({ "name": "n", "email": format!("new{n}@acme.test"),
+                                                  "role": "viewer", "password": PASSWORD }))
+            }
+            ("DELETE", "/users/{id}", _) => {
+                params.push(("{id}", self.fresh_user(n).await));
+                None
+            }
+            ("POST", "/tokens", _) => {
+                Some(json!({ "name": format!("t{n}"), "scope": "read_only" }))
+            }
+            ("DELETE", "/tokens/{id}", _) => {
+                let token = request(
+                    &self.editor_self,
+                    "POST",
+                    &self.server.url("/api/tokens"),
+                    Some(json!({ "name": format!("victim{n}"), "scope": "read_only" })),
+                    200,
+                )
+                .await;
+                params.push(("{id}", id_of(&token)));
+                None
+            }
+            ("POST", "/projects", _) => Some(json!({ "name": format!("Project {n}") })),
+            ("GET", "/projects/{id}" | "/projects/{id}/members", _) => {
+                params.push(("{id}", self.project.clone()));
+                None
+            }
+            ("PATCH" | "DELETE", "/projects/{id}", _) => {
+                let id = self
+                    .post("/api/projects", json!({ "name": format!("Target {n}") }))
+                    .await["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                params.push(("{id}", id));
+                (case.method == "PATCH").then(|| json!({ "name": format!("Renamed {n}") }))
+            }
+            ("POST", "/projects/{id}/members", _) => {
+                params.push(("{id}", self.project.clone()));
+                let user: i64 = self.fresh_user(n).await.parse().unwrap();
+                Some(json!({ "user_id": user, "role": "viewer" }))
+            }
+            ("PATCH" | "DELETE", "/projects/{id}/members/{user_id}", _) => {
+                let user = self.fresh_user(n).await;
+                add_member(
+                    &self.admin,
+                    &self.server,
+                    &self.project,
+                    user.parse().unwrap(),
+                    "viewer",
+                )
+                .await;
+                params.push(("{id}", self.project.clone()));
+                params.push(("{user_id}", user));
+                (case.method == "PATCH").then(|| json!({ "role": "editor" }))
+            }
+            ("POST", "/projects/{project_id}/environments", _) => {
+                Some(json!({ "name": format!("New {n}"), "slug": format!("new-{n}") }))
+            }
+            (
+                _,
+                "/projects/{project_id}/environments/{env_id}"
+                | "/projects/{project_id}/environments/{env_id}/default"
+                | "/projects/{project_id}/environments/{env_id}/require-approval",
+                _,
+            ) => {
+                let env = self.fresh_env(n).await;
+                params.retain(|(k, _)| *k != "{env_id}");
+                params.push(("{env_id}", env));
+                case.route
+                    .ends_with("require-approval")
+                    .then(|| json!({ "require_approval": true }))
+            }
+            ("POST", "/projects/{project_id}/keys", _) => {
+                Some(json!({ "name": format!("k{n}"), "environment_id": self.env }))
+            }
+            ("DELETE", "/projects/{project_id}/keys/{id}", _) => {
+                let key = self
+                    .post(
+                        &format!("/api/projects/{}/keys", self.project),
+                        json!({ "name": format!("victim{n}"), "environment_id": self.env }),
+                    )
+                    .await;
+                params.push(("{id}", id_of(&key)));
+                None
+            }
+            ("POST", "/environments/{env_id}/flags", _) => Some(
+                json!({ "key": format!("new{n}"), "is_enabled": false, "rollout_percentage": 0,
+                        "rules": [] }),
+            ),
+            ("GET" | "POST", "/environments/{env_id}/flags/{key}/scheduled-changes", _)
+            | ("GET", "/environments/{env_id}/flags/{key}", _)
+            | ("POST", "/environments/{env_id}/flags/{key}/evaluate", _) => {
+                params.push(("{key}", "shared".into()));
+                match (case.method, case.route.ends_with("evaluate")) {
+                    ("POST", true) => Some(json!({ "targeting_key": "u1" })),
+                    ("POST", false) => Some(json!({
+                        "scheduled_at": "2099-01-01T00:00:00Z",
+                        "patch": { "description": "later" } })),
+                    _ => None,
+                }
+            }
+            (
+                _,
+                "/environments/{env_id}/flags/{key}"
+                | "/environments/{env_id}/flags/{key}/promote"
+                | "/environments/{env_id}/flags/{key}/archive"
+                | "/environments/{env_id}/flags/{key}/unarchive",
+                _,
+            ) => {
+                params.push(("{key}", self.fresh_flag(n).await));
+                match case.route.rsplit('/').next().unwrap() {
+                    "promote" => Some(json!({ "target_env_id": self.prod })),
+                    "{key}" if case.method == "PATCH" => Some(json!({ "description": "patched" })),
+                    _ => None,
+                }
+            }
+            ("DELETE", "/environments/{env_id}/scheduled-changes/{id}", _) => {
+                let change = self
+                    .post(
+                        &format!(
+                            "/api/environments/{}/flags/shared/scheduled-changes",
+                            self.env
+                        ),
+                        json!({ "scheduled_at": "2099-01-01T00:00:00Z",
+                                "patch": { "description": "victim" } }),
+                    )
+                    .await;
+                params.push(("{id}", id_of(&change)));
+                None
+            }
+            (
+                _,
+                "/environments/{env_id}/change-requests/{id}"
+                | "/environments/{env_id}/change-requests/{id}/approve"
+                | "/environments/{env_id}/change-requests/{id}/reject",
+                variant,
+            ) => {
+                let who = match variant {
+                    "others" => "requester",
+                    "own" => owner_name(p.owner()?),
+                    other => panic!("unknown variant {other}"),
+                };
+                params.push(("{id}", self.pending_request(who, n).await));
+                case.route
+                    .ends_with("reject")
+                    .then(|| json!({ "reason": "matrix" }))
+            }
+            ("POST", "/environments/{env_id}/segments", _) => {
+                Some(json!({ "name": "S", "key": format!("seg{n}"), "rules": [] }))
+            }
+            ("GET", "/environments/{env_id}/segments/{key}", _) => {
+                params.push(("{key}", "shared-seg".into()));
+                None
+            }
+            ("PATCH" | "DELETE", "/environments/{env_id}/segments/{key}", _) => {
+                let key = format!("seg-victim{n}");
+                self.post(
+                    &format!("/api/environments/{}/segments", self.env),
+                    json!({ "name": "S", "key": key, "rules": [] }),
+                )
+                .await;
+                params.push(("{key}", key));
+                (case.method == "PATCH").then(|| json!({ "name": "Renamed" }))
+            }
+            ("POST", "/environments/{env_id}/experiments", _) => Some(json!({
+                "name": "E", "key": format!("exp{n}"), "flag_key": "shared",
+                "goal_event_key": "signup" })),
+            (
+                "GET",
+                "/environments/{env_id}/experiments/{key}"
+                | "/environments/{env_id}/experiments/{key}/results",
+                _,
+            ) => {
+                params.push(("{key}", "shared-exp".into()));
+                None
+            }
+            ("PATCH" | "DELETE", "/environments/{env_id}/experiments/{key}", _) => {
+                let key = format!("exp-victim{n}");
+                self.post(
+                    &format!("/api/environments/{}/experiments", self.env),
+                    json!({ "name": "E", "key": key, "flag_key": "shared",
+                            "goal_event_key": "signup" }),
+                )
+                .await;
+                params.push(("{key}", key));
+                (case.method == "PATCH").then(|| json!({ "name": "Renamed" }))
+            }
+            ("POST", "/environments/{env_id}/impressions", _) => {
+                Some(json!([{ "flag_key": "shared", "user_id": "u1", "value": "true" }]))
+            }
+            ("POST", "/environments/{env_id}/events", _) => {
+                Some(json!([{ "event_key": "signup", "user_id": "u1" }]))
+            }
+            ("POST", "/environments/{env_id}/webhooks", _) => {
+                Some(json!({ "name": format!("w{n}"), "url": "http://127.0.0.1:9/hook" }))
+            }
+            ("GET", "/environments/{env_id}/webhooks/{id}/deliveries", _) => {
+                params.push(("{id}", self.webhook.clone()));
+                None
+            }
+            ("PATCH" | "DELETE", "/environments/{env_id}/webhooks/{id}", _) => {
+                let hook = self
+                    .post(
+                        &format!("/api/environments/{}/webhooks", self.env),
+                        json!({ "name": format!("victim{n}"), "url": "http://127.0.0.1:9/hook" }),
+                    )
+                    .await;
+                params.push(("{id}", id_of(&hook)));
+                (case.method == "PATCH").then(|| json!({ "name": "Renamed" }))
+            }
+            ("POST", "/environments/{env_id}/integrations", _) => Some(json!({
+                "kind": "slack", "name": format!("i{n}"),
+                "webhook_url": "http://127.0.0.1:9/hook" })),
+            (
+                _,
+                "/environments/{env_id}/integrations/{id}/deliveries"
+                | "/environments/{env_id}/integrations/{id}/test",
+                _,
+            ) => {
+                params.push(("{id}", self.integration.clone()));
+                None
+            }
+            ("PATCH" | "DELETE", "/environments/{env_id}/integrations/{id}", _) => {
+                let integration = self
+                    .post(
+                        &format!("/api/environments/{}/integrations", self.env),
+                        json!({ "kind": "slack", "name": format!("victim{n}"),
+                                "webhook_url": "http://127.0.0.1:9/hook" }),
+                    )
+                    .await;
+                params.push(("{id}", id_of(&integration)));
+                (case.method == "PATCH").then(|| json!({ "name": "Renamed" }))
+            }
+            ("GET", _, "") => None,
+            ("POST", "/logout", _) => None,
+            _ => panic!("no preparation for {}", case.row()),
+        };
+        let mut path = format!("{}{}", case.mount.prefix(), case.route);
+        for (placeholder, value) in &params {
+            path = path.replace(placeholder, value);
+        }
+        if case.route == "/environments/{env_id}/impressions/exposure" {
+            path.push_str("?flag_key=shared");
+        }
+        assert!(!path.contains('{'), "unfilled parameter in {path}");
+        Some((path, body))
+    }
+}
+
+/// `GET` rows whose `200` body is a list: the cell also records how many
+/// items the principal sees (`200#3`), so a change in data scope (a member
+/// seeing another project's rows) shows up even when the status does not.
+/// Lists whose length depends on timing (live connections, buffered
+/// analytics) are left out.
+const COUNTED: &[&str] = &[
+    "/users",
+    "/tokens",
+    "/projects",
+    "/projects/{id}/members",
+    "/projects/{project_id}/environments",
+    "/projects/{project_id}/keys",
+    "/health/environments",
+    "/environments/{env_id}/flags",
+    "/environments/{env_id}/flags/{key}/scheduled-changes",
+    "/environments/{env_id}/scheduled-changes",
+    "/environments/{env_id}/audit",
+    "/environments/{env_id}/change-requests",
+    "/environments/{env_id}/segments",
+    "/environments/{env_id}/experiments",
+    "/environments/{env_id}/webhooks",
+    "/environments/{env_id}/integrations",
+];
+
+/// One cell: the status code as text, plus the item count for [`COUNTED`]
+/// lists.
+async fn call(
+    fx: &Fx,
+    client: &reqwest::Client,
+    case: &Case,
+    path: &str,
+    body: Option<Value>,
+) -> String {
+    let base = if case.mount == Mount::Metrics {
+        format!("http://{}", fx.server.metrics_addr())
+    } else {
+        fx.server.base.clone()
+    };
+    let mut req = client
+        .request(case.method.parse().unwrap(), format!("{base}{path}"))
+        .header("X-Checkgate-Request", "true")
+        .timeout(Duration::from_secs(20));
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{} {path}: {e}", case.method));
+    let status = resp.status().as_u16();
+    // A stream never ends; everything else is read so the connection is reused.
+    if case.route == "/stream" {
+        return status.to_string();
+    }
+    let body = resp.bytes().await.unwrap_or_default();
+    if status == 200 && case.method == "GET" && COUNTED.contains(&case.route) {
+        let items = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or_else(|| panic!("{path}: expected a JSON list"));
+        return format!("{status}#{items}");
+    }
+    status.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Table
+// ---------------------------------------------------------------------------
+
+type Table = BTreeMap<String, Vec<String>>;
+
+fn render(table: &Table, header: &str) -> String {
+    let width = table.keys().map(String::len).max().unwrap_or(0);
+    let mut out = String::new();
+    out.push_str(header);
+    out.push_str(&format!(
+        "# {:width$}  {}\n",
+        "row",
+        PRINCIPALS.map(P::name).join(" ")
+    ));
+    for case in CASES {
+        let row = case.row();
+        let cells = &table[&row];
+        let line: Vec<String> = cells
+            .iter()
+            .zip(PRINCIPALS)
+            .map(|(cell, p)| format!("{cell:>w$}", w = p.name().len()))
+            .collect();
+        out.push_str(&format!("{row:width$}  {}\n", line.join(" ")));
+    }
+    out
+}
+
+fn parse(text: &str) -> Table {
+    let mut table = Table::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        // Cells are the last 15 whitespace-separated fields.
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let split = fields.len() - PRINCIPALS.len();
+        let row = line[..line.find("  ").unwrap()].trim_end().to_string();
+        assert!(
+            fields.len() > PRINCIPALS.len(),
+            "malformed baseline line: {line}"
+        );
+        table.insert(
+            row,
+            fields[split..].iter().map(ToString::to_string).collect(),
+        );
+    }
+    table
+}
+
+#[tokio::test]
+async fn authorization_matches_v0_2_1() {
+    let Some(fx) = fixture("cg_authz_matrix").await else {
+        return;
+    };
+    let mut observed = Table::new();
+    let mut n = 0_u32;
+    for case in CASES {
+        let mut cells = Vec::with_capacity(PRINCIPALS.len());
+        for p in PRINCIPALS {
+            n += 1;
+            let cell = match fx.prepare(case, p, n).await {
+                Some((path, body)) => call(&fx, &fx.principals[&p], case, &path, body).await,
+                None => "-".to_string(),
+            };
+            cells.push(cell);
+        }
+        observed.insert(case.row(), cells);
+    }
+
+    if let Ok(path) = std::env::var("CHECKGATE_AUTHZ_MATRIX_RECORD") {
+        let label = std::env::var("CHECKGATE_AUTHZ_MATRIX_LABEL").unwrap_or_default();
+        let header = format!(
+            "# Authorization equivalence matrix: HTTP status per route (row) and principal (column).\n\
+             # Recorded by server/tests/authz_matrix.rs against {label}.\n\
+             # \"-\" = the row does not apply to the principal. Do not edit by hand: re-record, or\n\
+             # list a deliberate change in INTENDED_CHANGES with its reason.\n"
+        );
+        std::fs::write(&path, render(&observed, &header)).unwrap();
+        eprintln!("recorded {} rows to {path}", observed.len());
+        return;
+    }
+
+    let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_FILE);
+    let mut expected = parse(&std::fs::read_to_string(&baseline_path).unwrap());
+    for (row, principal, from, to, reason) in INTENDED_CHANGES {
+        let column = PRINCIPALS
+            .iter()
+            .position(|p| p.name() == *principal)
+            .unwrap();
+        let cell = &mut expected.get_mut(*row).unwrap()[column];
+        assert_eq!(
+            cell, from,
+            "INTENDED_CHANGES is stale for {row} / {principal}"
+        );
+        eprintln!("intended change: {row} / {principal}: {from} -> {to} ({reason})");
+        *cell = (*to).to_string();
+    }
+
+    let mut differences = Vec::new();
+    for case in CASES {
+        let row = case.row();
+        let Some(want) = expected.get(&row) else {
+            differences.push(format!(
+                "{row}: no v0.2.1 baseline (a new route: record it and review)"
+            ));
+            continue;
+        };
+        for (i, p) in PRINCIPALS.iter().enumerate() {
+            if want[i] != observed[&row][i] {
+                differences.push(format!(
+                    "{row} / {}: v0.2.1 {} -> now {}",
+                    p.name(),
+                    want[i],
+                    observed[&row][i]
+                ));
+            }
+        }
+    }
+    let total = CASES.len() * PRINCIPALS.len();
+    eprintln!(
+        "authorization matrix: {} rows x {} principals = {total} cells, {} differences",
+        CASES.len(),
+        PRINCIPALS.len(),
+        differences.len()
+    );
+    assert!(
+        differences.is_empty(),
+        "authorization differs from v0.2.1 (fix it, or document it in INTENDED_CHANGES):\n{}",
+        differences.join("\n")
+    );
+}
