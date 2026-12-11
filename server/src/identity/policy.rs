@@ -1,0 +1,1134 @@
+//! Workspace single sign-on policy (v0.3.0 M2): enforcement, emergency
+//! (break-glass) access, link invites and re-authentication.
+//!
+//! - `GET  /api/sso/policy`                         policy and readiness (admin)
+//! - `PUT  /api/sso/policy`                         change it (admin, recent sign-in)
+//! - `PUT  /api/users/{id}/emergency-access`        grant or remove (admin, recent sign-in)
+//! - `POST /api/users/{id}/sso-invites`             single-use link invite (admin, recent sign-in)
+//! - `POST /api/auth/sso-invite/start`              redeem one: `{code, provider}` (public)
+//! - `POST /api/account/reauthenticate`             `{password}` (session)
+//! - `POST /api/account/reauthenticate/sso`         `{provider}` (session)
+//! - `POST /api/identity-providers/{id}/test-sign-in` (admin session)
+//! - `GET  /api/identity-providers/test-result`     the claim preview (admin session)
+//!
+//! **Enforcement.** With `mode = required`, password sign-in is refused for
+//! every account except emergency administrators (and, while the operator
+//! sets `CHECKGATE_SSO_RECOVERY=admin-password`, administrators). Turning it
+//! on needs a provider verified by a test sign-in since its last change, a
+//! usable emergency administrator, and a way for the acting administrator to
+//! sign in afterwards; it revokes every non-SSO session of the other
+//! accounts. Personal access tokens get the D-10 limits while it is on (see
+//! `auth::resolve_pat`). The policy row is locked first by every change that
+//! could break these rules, so concurrent changes on any instance serialize.
+//!
+//! **Sensitive changes** (the policy, emergency access, invites, provider
+//! settings) need a dashboard session, not a token, with a password sign-in
+//! or a re-authentication in the last 15 minutes.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum_extra::extract::cookie::{Cookie, PrivateCookieJar};
+use base64::Engine as _;
+use rand::RngExt as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use sqlx::Row;
+use time::OffsetDateTime;
+use tracing::{error, info, warn};
+
+use super::flow::{self, Begin, Intent};
+use super::providers;
+use crate::api::account::{session_of, signal_recheck, user_actor};
+use crate::audit_events::{self as audit, Action, Outcome};
+use crate::auth::{AuthContext, SessionClaims};
+use crate::client_ip::ClientIp;
+use crate::sessions::{ClientInfo, RevokeReason};
+use crate::state::AppState;
+
+/// A password sign-in or re-authentication at most this old allows a
+/// sensitive single sign-on change.
+pub(crate) const RECENT_ADMIN_SECS: i64 = 15 * 60;
+/// How long a link invite stays valid.
+const INVITE_LIFETIME_HOURS: i64 = 24;
+const MAX_DAYS: i32 = 90;
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn fail(status: StatusCode, msg: &str) -> ApiError {
+    (status, Json(serde_json::json!({ "error": msg })))
+}
+
+fn fail_code(status: StatusCode, msg: &str, code: &str) -> ApiError {
+    (
+        status,
+        Json(serde_json::json!({ "error": msg, "code": code })),
+    )
+}
+
+fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
+    move |e| {
+        error!(error = %e, "{what}");
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error.")
+    }
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+// ── The policy row ──────────────────────────────────────────────────────────
+
+/// `sso_policy`.
+#[derive(Debug, Clone)]
+pub(crate) struct Policy {
+    pub mode: String,
+    pub enforced_since: Option<OffsetDateTime>,
+    pub pat_max_days: i32,
+    pub pat_idle_days: i32,
+}
+
+impl Policy {
+    pub(crate) fn required(&self) -> bool {
+        self.mode == "required"
+    }
+}
+
+const POLICY_COLUMNS: &str = "mode, enforced_since, pat_max_days, pat_idle_days";
+
+fn policy_of(row: Option<sqlx::postgres::PgRow>) -> Policy {
+    // Migration 035 inserts the row; without it, the default applies.
+    row.map_or(
+        Policy {
+            mode: "optional".to_string(),
+            enforced_since: None,
+            pat_max_days: MAX_DAYS,
+            pat_idle_days: 30,
+        },
+        |r| Policy {
+            mode: r.get("mode"),
+            enforced_since: r.get("enforced_since"),
+            pat_max_days: r.get("pat_max_days"),
+            pat_idle_days: r.get("pat_idle_days"),
+        },
+    )
+}
+
+/// The policy, read without a lock.
+pub(crate) async fn current(db: &sqlx::PgPool) -> Result<Policy, sqlx::Error> {
+    let row = sqlx::query(&format!("SELECT {POLICY_COLUMNS} FROM sso_policy"))
+        .fetch_optional(db)
+        .await?;
+    Ok(policy_of(row))
+}
+
+/// The policy under a share lock: a concurrent change waits for this
+/// transaction (password sign-in, unlink).
+pub(crate) async fn lock_shared(conn: &mut sqlx::PgConnection) -> Result<Policy, sqlx::Error> {
+    let row = sqlx::query(&format!(
+        "SELECT {POLICY_COLUMNS} FROM sso_policy FOR SHARE"
+    ))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(policy_of(row))
+}
+
+/// The policy under an exclusive lock (changes of the policy, of emergency
+/// access, and of accounts that may be the last emergency administrator).
+pub(crate) async fn lock_update(conn: &mut sqlx::PgConnection) -> Result<Policy, sqlx::Error> {
+    let row = sqlx::query(&format!(
+        "SELECT {POLICY_COLUMNS} FROM sso_policy FOR UPDATE"
+    ))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(policy_of(row))
+}
+
+/// Whether a password sign-in that passed the password check may get a
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasswordRule {
+    Allowed,
+    /// Allowed only by the operator's recovery override (audited).
+    Recovery,
+    SsoRequired,
+}
+
+/// Decides [`PasswordRule`] for `user_id` under a share lock on the policy.
+pub(crate) async fn password_sign_in(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    user_id: i64,
+) -> Result<PasswordRule, sqlx::Error> {
+    let policy = lock_shared(conn).await?;
+    if !policy.required() {
+        return Ok(PasswordRule::Allowed);
+    }
+    let account: Option<(bool, String)> =
+        sqlx::query_as("SELECT emergency_access, role FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(match account {
+        // Deleted meanwhile: start_session refuses it.
+        None => PasswordRule::Allowed,
+        Some((true, role)) if role == "admin" => PasswordRule::Allowed,
+        Some((_, role)) if role == "admin" && state.identity.cfg.sso_recovery => {
+            PasswordRule::Recovery
+        }
+        Some(_) => PasswordRule::SsoRequired,
+    })
+}
+
+/// SQL: an emergency administrator who can actually sign in with a password.
+const USABLE_EMERGENCY: &str = "u.role = 'admin' AND u.emergency_access AND u.disabled_at IS NULL \
+     AND u.password_hash IS NOT NULL AND u.password_hash NOT LIKE 'cg-disabled:%'";
+
+/// Usable emergency administrators other than `excluding`.
+async fn usable_emergency(
+    conn: &mut sqlx::PgConnection,
+    excluding: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM users u WHERE {USABLE_EMERGENCY} \
+           AND ($1::bigint IS NULL OR u.id <> $1)"
+    ))
+    .bind(excluding)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Called (in the caller's transaction) before disabling, deleting or
+/// demoting `target`: refuses when single sign-on is required and `target`
+/// is the last usable emergency administrator. Locks the policy row, so two
+/// such changes on different instances cannot both pass.
+pub(crate) async fn protect_last_emergency(
+    conn: &mut sqlx::PgConnection,
+    target: i64,
+) -> Result<(), ApiError> {
+    let policy = lock_update(conn)
+        .await
+        .map_err(internal("Failed to lock the sign-in policy"))?;
+    if !policy.required() {
+        return Ok(());
+    }
+    let target_usable: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND {USABLE_EMERGENCY})"
+    ))
+    .bind(target)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal("Failed to read emergency access"))?;
+    if target_usable
+        && usable_emergency(conn, Some(target))
+            .await
+            .map_err(internal("Failed to count emergency administrators"))?
+            == 0
+    {
+        return Err(fail_code(
+            StatusCode::CONFLICT,
+            "This is the last emergency administrator while single sign-on is required. Give another administrator emergency access first, or turn enforcement off.",
+            "last_emergency_admin",
+        ));
+    }
+    Ok(())
+}
+
+/// A dashboard session (not a token) of an administrator, with a password
+/// sign-in or a re-authentication in the last [`RECENT_ADMIN_SECS`].
+pub(crate) async fn require_recent_admin(
+    state: &AppState,
+    ctx: &AuthContext,
+) -> Result<(SessionClaims, i64), ApiError> {
+    let (claims, session_id) = session_of(ctx).map_err(|_| {
+        fail_code(
+            StatusCode::FORBIDDEN,
+            "Single sign-on settings can only be changed from the dashboard, not with a token.",
+            "session_required",
+        )
+    })?;
+    if claims.role != "admin" {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Only workspace administrators can change single sign-on settings.",
+        ));
+    }
+    let recent: bool = sqlx::query_scalar(
+        "SELECT (created_at > NOW() - $2 * interval '1 second' \
+                 AND auth_method IN ('password', 'setup', 'break_glass')) \
+             OR COALESCE(reauthenticated_at > NOW() - $2 * interval '1 second', false) \
+         FROM user_sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(RECENT_ADMIN_SECS)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal("Failed to read session age"))?
+    .unwrap_or(false);
+    if !recent {
+        return Err(fail_code(
+            StatusCode::FORBIDDEN,
+            "Confirm it is you before changing single sign-on settings.",
+            "reauthentication_required",
+        ));
+    }
+    Ok((claims, session_id))
+}
+
+// ── GET/PUT /api/sso/policy ─────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct EmergencyAdmin {
+    id: i64,
+    email: String,
+    name: String,
+    usable: bool,
+}
+
+#[derive(Serialize)]
+struct VerifiedProvider {
+    id: i64,
+    slug: String,
+    display_name: String,
+}
+
+#[derive(Serialize)]
+pub struct PolicyView {
+    mode: String,
+    enforced_since: Option<String>,
+    pat_max_days: i32,
+    pat_idle_days: i32,
+    /// `CHECKGATE_SSO_RECOVERY` is set on the instance that answered.
+    recovery_override_active: bool,
+    verified_providers: Vec<VerifiedProvider>,
+    emergency_admins: Vec<EmergencyAdmin>,
+    /// Enabled accounts that could not sign in if enforcement were on: no
+    /// identity at an enabled provider and no emergency access.
+    accounts_without_sso: i64,
+    /// Why enforcement cannot be turned on now (empty: it can).
+    blockers: Vec<String>,
+}
+
+async fn verified_providers(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+) -> Result<Vec<VerifiedProvider>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {} FROM identity_providers WHERE enabled ORDER BY display_name, id",
+        providers::SELECT_COLUMNS
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(providers::Provider::from_row)
+        .filter(|p| p.verified() && p.client_secret(&state.identity.cfg).is_ok())
+        .map(|p| VerifiedProvider {
+            id: p.id,
+            slug: p.slug,
+            display_name: p.display_name,
+        })
+        .collect())
+}
+
+/// Everything enabling enforcement checks, read in `conn`'s transaction.
+async fn readiness(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    actor: i64,
+) -> Result<(Vec<VerifiedProvider>, Vec<EmergencyAdmin>, i64, Vec<String>), sqlx::Error> {
+    let verified = verified_providers(conn, state).await?;
+    let admins: Vec<EmergencyAdmin> = sqlx::query(&format!(
+        "SELECT u.id, u.email, u.name, ({USABLE_EMERGENCY}) AS usable FROM users u \
+          WHERE u.emergency_access ORDER BY u.email"
+    ))
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(|r| EmergencyAdmin {
+        id: r.get("id"),
+        email: r.get("email"),
+        name: r.get("name"),
+        usable: r.get("usable"),
+    })
+    .collect();
+    let verified_ids: Vec<i64> = verified.iter().map(|p| p.id).collect();
+    let without: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users u WHERE u.disabled_at IS NULL AND NOT u.emergency_access \
+           AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id \
+                            AND i.provider_id = ANY($1))",
+    )
+    .bind(&verified_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    let actor_ok: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND {USABLE_EMERGENCY}) \
+             OR EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = $1 \
+                         AND i.provider_id = ANY($2))"
+    ))
+    .bind(actor)
+    .bind(&verified_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut blockers = Vec::new();
+    if verified.is_empty() {
+        blockers.push(
+            "No enabled provider is verified. Run a test sign-in on a provider (after its last change)."
+                .to_string(),
+        );
+    }
+    if !admins.iter().any(|a| a.usable) {
+        blockers.push(
+            "No usable emergency administrator. Give at least one administrator with a password emergency access."
+                .to_string(),
+        );
+    }
+    if !actor_ok {
+        blockers.push(
+            "You could not sign in afterwards. Link your account to a verified provider, or use an emergency administrator account."
+                .to_string(),
+        );
+    }
+    Ok((verified, admins, without, blockers))
+}
+
+async fn view(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    policy: &Policy,
+    actor: i64,
+) -> Result<PolicyView, sqlx::Error> {
+    let (verified, admins, without, blockers) = readiness(conn, state, actor).await?;
+    Ok(PolicyView {
+        mode: policy.mode.clone(),
+        enforced_since: policy.enforced_since.map(rfc3339),
+        pat_max_days: policy.pat_max_days,
+        pat_idle_days: policy.pat_idle_days,
+        recovery_override_active: state.identity.cfg.sso_recovery,
+        verified_providers: verified,
+        emergency_admins: admins,
+        accounts_without_sso: without,
+        blockers,
+    })
+}
+
+/// `GET /api/sso/policy`.
+pub async fn get_policy(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+) -> Result<Json<PolicyView>, ApiError> {
+    let claims = crate::auth::get_session_claims(&ctx)
+        .filter(|c| c.role == "admin")
+        .ok_or_else(|| {
+            fail(
+                StatusCode::FORBIDDEN,
+                "Only workspace administrators can view single sign-on settings.",
+            )
+        })?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(internal("Failed to acquire a connection"))?;
+    let policy = current(&state.db)
+        .await
+        .map_err(internal("Failed to read the sign-in policy"))?;
+    Ok(Json(
+        view(&mut conn, &state, &policy, claims.user_id)
+            .await
+            .map_err(internal("Failed to read the sign-in policy"))?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyInput {
+    mode: Option<String>,
+    pat_max_days: Option<i32>,
+    pat_idle_days: Option<i32>,
+}
+
+/// `PUT /api/sso/policy`.
+pub async fn put_policy(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<PolicyInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (claims, session_id) = require_recent_admin(&state, &ctx).await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    let before = lock_update(&mut tx)
+        .await
+        .map_err(internal("Failed to lock the sign-in policy"))?;
+    let mode = match input.mode.as_deref() {
+        None => before.mode.clone(),
+        Some(m @ ("optional" | "required")) => m.to_string(),
+        Some(_) => {
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "mode must be optional or required.",
+            ));
+        }
+    };
+    let max_days = input.pat_max_days.unwrap_or(before.pat_max_days);
+    let idle_days = input.pat_idle_days.unwrap_or(before.pat_idle_days);
+    if !(1..=MAX_DAYS).contains(&max_days) || !(1..=MAX_DAYS).contains(&idle_days) {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Token lifetimes must be 1 to 90 days.",
+        ));
+    }
+    let enabling = mode == "required" && !before.required();
+    if enabling {
+        let (_, _, _, blockers) = readiness(&mut tx, &state, claims.user_id)
+            .await
+            .map_err(internal("Failed to check readiness"))?;
+        if !blockers.is_empty() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Single sign-on cannot be required yet.",
+                    "code": "not_ready",
+                    "blockers": blockers,
+                })),
+            ));
+        }
+    }
+    sqlx::query(
+        "UPDATE sso_policy SET mode = $1, pat_max_days = $2, pat_idle_days = $3, \
+             enforced_since = CASE WHEN $1 = 'required' AND mode <> 'required' THEN NOW() \
+                                   WHEN $1 = 'required' THEN enforced_since ELSE NULL END, \
+             updated_at = NOW(), updated_by = $4",
+    )
+    .bind(&mode)
+    .bind(max_days)
+    .bind(idle_days)
+    .bind(claims.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal("Failed to update the sign-in policy"))?;
+    // Turning enforcement on ends every password, setup and converted
+    // legacy session of accounts without emergency access, on every
+    // instance at its next request. SSO sessions continue.
+    let ended: Vec<i64> = if enabling {
+        sqlx::query_scalar(
+            "WITH ended AS ( \
+                 UPDATE user_sessions s SET revoked_at = NOW(), revoked_reason = $1 \
+                   FROM users u \
+                  WHERE u.id = s.user_id AND s.revoked_at IS NULL AND s.auth_method <> 'oidc' \
+                    AND NOT u.emergency_access \
+                 RETURNING s.user_id) \
+             SELECT DISTINCT user_id FROM ended",
+        )
+        .bind(RevokeReason::SsoEnforced.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal("Failed to end password sessions"))?
+    } else {
+        Vec::new()
+    };
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::SsoPolicyUpdate,
+            outcome: Outcome::Success,
+            actor: &user_actor(&claims, session_id),
+            client: &client,
+            target_type: Some("workspace"),
+            target_id: None,
+            details: Some(serde_json::json!({
+                "mode": mode, "previous_mode": before.mode,
+                "pat_max_days": max_days, "pat_idle_days": idle_days,
+                "accounts_signed_out": ended.len(),
+            })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit the policy change"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit the policy change"))?;
+    for user_id in &ended {
+        signal_recheck(&state, *user_id).await;
+    }
+    info!(by = claims.user_id, mode = %mode, accounts_signed_out = ended.len(), "Single sign-on policy updated");
+    Ok(Json(serde_json::json!({
+        "mode": mode,
+        "pat_max_days": max_days,
+        "pat_idle_days": idle_days,
+        "accounts_signed_out": ended.len(),
+        "you_were_signed_out": ended.contains(&claims.user_id),
+    })))
+}
+
+// ── Emergency access ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyInput {
+    enabled: bool,
+}
+
+/// `PUT /api/users/{id}/emergency-access`.
+pub async fn set_emergency(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<EmergencyInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (claims, session_id) = require_recent_admin(&state, &ctx).await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    let policy = lock_update(&mut tx)
+        .await
+        .map_err(internal("Failed to lock the sign-in policy"))?;
+    let target: Option<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT role, disabled_at IS NULL, \
+                password_hash IS NOT NULL AND password_hash NOT LIKE 'cg-disabled:%', \
+                emergency_access \
+           FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal("Failed to load the account"))?;
+    let Some((role, enabled, has_password, current)) = target else {
+        return Err(fail(StatusCode::NOT_FOUND, "Not found."));
+    };
+    if input.enabled == current {
+        return Ok(Json(serde_json::json!({ "emergency_access": current })));
+    }
+    if input.enabled && (role != "admin" || !enabled || !has_password) {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Emergency access is for enabled workspace administrators with a password.",
+        ));
+    }
+    if !input.enabled
+        && policy.required()
+        && usable_emergency(&mut tx, Some(id))
+            .await
+            .map_err(internal("Failed to count emergency administrators"))?
+            == 0
+    {
+        return Err(fail_code(
+            StatusCode::CONFLICT,
+            "This is the last emergency administrator while single sign-on is required. Give another administrator emergency access first.",
+            "last_emergency_admin",
+        ));
+    }
+    sqlx::query("UPDATE users SET emergency_access = $2 WHERE id = $1")
+        .bind(id)
+        .bind(input.enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to update emergency access"))?;
+    // Losing emergency access under enforcement ends its password sessions.
+    let ended: u64 = if !input.enabled && policy.required() {
+        sqlx::query(
+            "UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = $2 \
+             WHERE user_id = $1 AND revoked_at IS NULL AND auth_method <> 'oidc'",
+        )
+        .bind(id)
+        .bind(RevokeReason::SsoEnforced.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to end password sessions"))?
+        .rows_affected()
+    } else {
+        0
+    };
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::EmergencyAccess,
+            outcome: Outcome::Success,
+            actor: &user_actor(&claims, session_id),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(
+                serde_json::json!({ "enabled": input.enabled, "sessions_revoked": ended }),
+            ),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit emergency access"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit emergency access"))?;
+    if ended > 0 {
+        signal_recheck(&state, id).await;
+    }
+    info!(
+        by = claims.user_id,
+        user_id = id,
+        enabled = input.enabled,
+        "Emergency access changed"
+    );
+    Ok(Json(
+        serde_json::json!({ "emergency_access": input.enabled }),
+    ))
+}
+
+// ── Link invites ────────────────────────────────────────────────────────────
+
+fn invite_hash(code: &str) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"checkgate sso invite\0");
+    h.update(code.as_bytes());
+    h.finalize().to_vec()
+}
+
+/// `POST /api/users/{id}/sso-invites`: a single-use link, valid 24 hours,
+/// shown once. Replaces the account's unused invites.
+pub async fn create_invite(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let (claims, session_id) = require_recent_admin(&state, &ctx).await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let public = state.identity.cfg.public_url.as_ref().ok_or_else(|| {
+        fail(
+            StatusCode::CONFLICT,
+            "Set CHECKGATE_PUBLIC_URL before creating sign-in invites.",
+        )
+    })?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NULL FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal("Failed to load the account"))?;
+    match enabled {
+        None => return Err(fail(StatusCode::NOT_FOUND, "Not found.")),
+        Some(false) => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "This account is disabled. Reactivate it first.",
+            ));
+        }
+        Some(true) => {}
+    }
+    sqlx::query("DELETE FROM sso_link_invites WHERE user_id = $1 AND used_at IS NULL")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to replace invites"))?;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let expires_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO sso_link_invites (token_hash, user_id, created_by, expires_at) \
+         VALUES ($1, $2, $3, NOW() + $4 * interval '1 hour') RETURNING expires_at",
+    )
+    .bind(invite_hash(&code))
+    .bind(id)
+    .bind(claims.user_id)
+    .bind(INVITE_LIFETIME_HOURS)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal("Failed to create the invite"))?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::SsoInviteCreate,
+            outcome: Outcome::Success,
+            actor: &user_actor(&claims, session_id),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(serde_json::json!({ "expires_at": rfc3339(expires_at) })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit the invite"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit the invite"))?;
+    // The code travels in the fragment: browsers never send it to a server.
+    let url = format!(
+        "{}/sso-invite#{code}",
+        public.as_str().trim_end_matches('/')
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "url": url, "expires_at": rfc3339(expires_at) })),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteStart {
+    code: String,
+    provider: String,
+}
+
+/// `POST /api/auth/sso-invite/start`: checks the invite (not used yet) and
+/// starts a link at the provider; the callback links the identity, uses up
+/// the invite and signs in.
+pub async fn start_invite(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Json(input): Json<InviteStart>,
+) -> Result<(PrivateCookieJar, Json<serde_json::Value>), ApiError> {
+    let invalid = || {
+        fail_code(
+            StatusCode::NOT_FOUND,
+            "This invite is not valid or has expired. Ask a workspace administrator for a new one.",
+            "invite_invalid",
+        )
+    };
+    if input.code.is_empty() || input.code.len() > 128 || !flow::valid_slug(&input.provider) {
+        return Err(invalid());
+    }
+    let hash = invite_hash(&input.code);
+    let user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT i.user_id FROM sso_link_invites i JOIN users u ON u.id = i.user_id \
+          WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.expires_at > NOW() \
+            AND u.disabled_at IS NULL",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal("Failed to read the invite"))?;
+    let user_id = user_id.ok_or_else(invalid)?;
+    let provider = providers::by_slug(&state.db, &input.provider)
+        .await
+        .map_err(internal("Provider lookup failed"))?
+        .filter(|p| p.enabled && p.has_client_secret())
+        .ok_or_else(|| {
+            fail(
+                StatusCode::NOT_FOUND,
+                "That sign-in method is not available.",
+            )
+        })?;
+    let meta = state.identity.metadata(&provider).await.map_err(|e| {
+        warn!(provider = %provider.slug, reason = e.code(), "Invite start: provider unavailable");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The identity provider cannot be reached right now. Try again later.",
+        )
+    })?;
+    // The browser's previous session ends with the invite sign-in (L-5).
+    let replaces = crate::sessions::presented_hash(&state.sessions, &jar);
+    let b = Begin {
+        intent: Intent::Invite,
+        return_to: "/".to_string(),
+        user_id: Some(user_id),
+        session_id: None,
+        replaces,
+        invite: Some(hash),
+    };
+    let (jar, url) = flow::begin(&state, jar, &provider, &meta, b).map_err(|f| {
+        warn!(reason = f.reason, "Invite start failed");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is not available right now.",
+        )
+    })?;
+    Ok((jar, Json(serde_json::json!({ "authorize_url": url }))))
+}
+
+// ── Re-authentication ───────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct PasswordReauth {
+    password: String,
+}
+
+/// `POST /api/account/reauthenticate`: the password, under the sign-in
+/// lockout limits. While single sign-on is required only emergency
+/// administrators may use it; everyone else re-authenticates at the provider.
+pub async fn reauthenticate_password(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<PasswordReauth>,
+) -> Result<StatusCode, ApiError> {
+    let (claims, session_id) =
+        session_of(&ctx).map_err(|s| fail(s, "Sign in to the dashboard first."))?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let policy = current(&state.db)
+        .await
+        .map_err(internal("Failed to read the sign-in policy"))?;
+    if policy.required() {
+        let emergency: bool =
+            sqlx::query_scalar("SELECT emergency_access FROM users WHERE id = $1")
+                .bind(claims.user_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(internal("Failed to read the account"))?
+                .unwrap_or(false);
+        if !emergency {
+            return Err(fail_code(
+                StatusCode::FORBIDDEN,
+                "This workspace requires single sign-on. Confirm it is you with your sign-in provider.",
+                "use_sso",
+            ));
+        }
+    }
+    super::account::verify_current_password(
+        &state,
+        &claims,
+        session_id,
+        &client,
+        ip,
+        &input.password,
+        Action::Reauthenticate,
+    )
+    .await?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    sqlx::query(
+        "UPDATE user_sessions SET reauthenticated_at = NOW() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(claims.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal("Failed to record re-authentication"))?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::Reauthenticate,
+            outcome: Outcome::Success,
+            actor: &user_actor(&claims, session_id),
+            client: &client,
+            target_type: Some("session"),
+            target_id: Some(session_id.to_string()),
+            details: Some(serde_json::json!({ "method": "password" })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit re-authentication"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit re-authentication"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct SsoReauth {
+    provider: String,
+    return_to: Option<String>,
+}
+
+/// `POST /api/account/reauthenticate/sso`: `{ authorize_url }` at a provider
+/// the account is linked to (`prompt=login`, `max_age=0`).
+pub async fn reauthenticate_sso(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    jar: PrivateCookieJar,
+    Json(input): Json<SsoReauth>,
+) -> Result<(PrivateCookieJar, Json<serde_json::Value>), ApiError> {
+    let (claims, session_id) =
+        session_of(&ctx).map_err(|s| fail(s, "Sign in to the dashboard first."))?;
+    let provider = providers::by_slug(&state.db, &input.provider)
+        .await
+        .map_err(internal("Provider lookup failed"))?
+        .filter(|p| p.enabled && p.has_client_secret())
+        .ok_or_else(|| {
+            fail(
+                StatusCode::NOT_FOUND,
+                "That sign-in method is not available.",
+            )
+        })?;
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1 AND provider_id = $2)",
+    )
+    .bind(claims.user_id)
+    .bind(provider.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(internal("Failed to check linked identities"))?;
+    if !linked {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Your account is not linked to this sign-in method.",
+        ));
+    }
+    let meta = state.identity.metadata(&provider).await.map_err(|e| {
+        warn!(provider = %provider.slug, reason = e.code(), "Re-authentication: provider unavailable");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The identity provider cannot be reached right now. Try again later.",
+        )
+    })?;
+    let return_to = flow::safe_return_to(Some(input.return_to.as_deref().unwrap_or("/account")));
+    let (jar, url) = flow::begin(
+        &state,
+        jar,
+        &provider,
+        &meta,
+        Begin::for_session(Intent::Reauth, &return_to, claims.user_id, session_id),
+    )
+    .map_err(|f| {
+        warn!(reason = f.reason, "Re-authentication start failed");
+        fail(StatusCode::SERVICE_UNAVAILABLE, "Not available right now.")
+    })?;
+    Ok((jar, Json(serde_json::json!({ "authorize_url": url }))))
+}
+
+// ── Test sign-in ────────────────────────────────────────────────────────────
+
+/// `POST /api/identity-providers/{id}/test-sign-in`: an administrator signs
+/// in at the provider (fresh authentication). Nothing is linked or signed
+/// in; the callback shows the mapped claims and marks the provider verified.
+/// Works before the provider is enabled.
+pub async fn start_test(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    jar: PrivateCookieJar,
+    Path(id): Path<i64>,
+) -> Result<(PrivateCookieJar, Json<serde_json::Value>), ApiError> {
+    let (claims, session_id) = session_of(&ctx).map_err(|_| {
+        fail(
+            StatusCode::FORBIDDEN,
+            "A test sign-in runs from the dashboard, not with a token.",
+        )
+    })?;
+    if claims.role != "admin" {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Only workspace administrators can test sign-in providers.",
+        ));
+    }
+    let provider = providers::by_id(&state.db, id)
+        .await
+        .map_err(internal("Provider lookup failed"))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Not found."))?;
+    if state.identity.cfg.public_url.is_none() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Set CHECKGATE_PUBLIC_URL on every server first.",
+        ));
+    }
+    if let Err(why) = provider.client_secret(&state.identity.cfg) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            &format!("The client secret is not available: {why}."),
+        ));
+    }
+    let meta = state.identity.metadata(&provider).await.map_err(|e| {
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!(
+                "The provider cannot be reached ({}). Run the connection test for details.",
+                e.code()
+            ),
+        )
+    })?;
+    let (jar, url) = flow::begin(
+        &state,
+        jar,
+        &provider,
+        &meta,
+        Begin::for_session(Intent::Test, "/settings/sso", claims.user_id, session_id),
+    )
+    .map_err(|f| {
+        warn!(reason = f.reason, "Test sign-in start failed");
+        fail(StatusCode::SERVICE_UNAVAILABLE, "Not available right now.")
+    })?;
+    Ok((jar, Json(serde_json::json!({ "authorize_url": url }))))
+}
+
+/// `GET /api/identity-providers/test-result`: the claim preview of the last
+/// test sign-in in this browser, once.
+pub async fn test_result(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    jar: PrivateCookieJar,
+) -> Result<(PrivateCookieJar, Json<flow::Preview>), ApiError> {
+    let (claims, _) = session_of(&ctx).map_err(|s| fail(s, "Sign in to the dashboard first."))?;
+    if claims.role != "admin" {
+        return Err(fail(StatusCode::FORBIDDEN, "Administrators only."));
+    }
+    let preview: Option<flow::Preview> = jar
+        .get(flow::TEST_RESULT_COOKIE)
+        .and_then(|c| serde_json::from_str(c.value()).ok());
+    let jar = jar.remove(
+        Cookie::build((flow::TEST_RESULT_COOKIE, ""))
+            .path(flow::TEST_RESULT_PATH)
+            .secure(state.sessions.cookie_secure)
+            .http_only(true),
+    );
+    match preview {
+        Some(p) => Ok((jar, Json(p))),
+        None => Err(fail(StatusCode::NOT_FOUND, "No test sign-in result.")),
+    }
+}
+
+/// Startup: an instance with the recovery override records it.
+pub(crate) async fn record_recovery_override(db: &sqlx::PgPool) {
+    let actor = audit::Actor {
+        user_id: None,
+        display: Some("operator".to_string()),
+        auth_method: None,
+        credential_id: None,
+    };
+    let client = ClientInfo {
+        ip: None,
+        user_agent: None,
+    };
+    audit::record_attempt(
+        db,
+        audit::Event {
+            action: Action::SsoRecoveryOverride,
+            outcome: Outcome::Success,
+            actor: &actor,
+            client: &client,
+            target_type: Some("workspace"),
+            target_id: None,
+            details: Some(serde_json::json!({
+                "variable": "CHECKGATE_SSO_RECOVERY", "value": "admin-password",
+                "host": std::env::var("HOSTNAME").ok(),
+            })),
+        },
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_hash_is_domain_separated() {
+        assert_ne!(invite_hash("abc"), Sha256::digest(b"abc").to_vec());
+        assert_eq!(invite_hash("abc"), invite_hash("abc"));
+        assert_ne!(invite_hash("abc"), invite_hash("abd"));
+    }
+
+    #[test]
+    fn missing_policy_row_means_optional() {
+        let p = policy_of(None);
+        assert!(!p.required());
+        assert_eq!(p.pat_max_days, 90);
+    }
+}

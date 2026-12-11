@@ -183,9 +183,28 @@ pub async fn create_token(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let expires_at = match req.expires_in_days {
+    // While single sign-on is required (D-10), every new token expires within
+    // the policy's maximum (90 days by default); one without an expiry gets
+    // the maximum.
+    let policy = crate::identity::policy::current(&state.db)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to read the sign-in policy");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let max_days = if policy.required() {
+        i64::from(policy.pat_max_days)
+    } else {
+        365
+    };
+    let defaulted = req.expires_in_days.is_none() && policy.required();
+    let requested = match req.expires_in_days {
+        None if policy.required() => Some(max_days),
+        other => other,
+    };
+    let mut expires_at = match requested {
         None => None,
-        Some(days) if (1..=365).contains(&days) => {
+        Some(days) if (1..=max_days).contains(&days) => {
             Some(time::OffsetDateTime::now_utc() + time::Duration::days(days))
         }
         Some(_) => return Err(StatusCode::UNPROCESSABLE_ENTITY),
@@ -196,6 +215,36 @@ pub async fn create_token(
         && expires_at.is_none_or(|requested| requested > caller_expiry)
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    // While single sign-on is required, the caller token's *effective*
+    // expiry counts (D-10: an older token is capped at enforcement start +
+    // the maximum), so a token minted by it cannot extend it (review F2).
+    if policy.required()
+        && let Some(caller) = crate::auth::pat_id(&ctx)
+    {
+        let effective: Option<time::OffsetDateTime> = sqlx::query_scalar(
+            "SELECT LEAST(COALESCE(expires_at, 'infinity'::timestamptz), \
+                          GREATEST(created_at, COALESCE($2, created_at)) \
+                              + make_interval(days => $3)) \
+               FROM personal_access_tokens WHERE id = $1",
+        )
+        .bind(caller)
+        .bind(policy.enforced_since)
+        .bind(policy.pat_max_days)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to read the calling token");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        match effective {
+            Some(cap) if expires_at.is_some_and(|requested| requested <= cap) => {}
+            // No expiry asked for: the token gets what the caller has left.
+            Some(cap) if defaulted && cap > time::OffsetDateTime::now_utc() => {
+                expires_at = Some(cap);
+            }
+            _ => return Err(StatusCode::FORBIDDEN),
+        }
     }
 
     let token = generate_token();

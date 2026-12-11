@@ -6,12 +6,21 @@
 //! - `PATCH  /api/identity-providers/{id}`       update (admin, write)
 //! - `DELETE /api/identity-providers/{id}`       delete (admin, write)
 //! - `POST   /api/identity-providers/{id}/test`  connection test (admin, write)
+//! - `GET    /api/identity-providers/presets`    preset catalogue (admin)
 //! - `GET    /api/auth/providers`                enabled providers: slug and name (public)
 //!
 //! The client secret is write-only: no response ever contains it, only
 //! `has_client_secret`. The connection test reports one plain result per
 //! check (never a response body), at most one test every few seconds per
 //! provider, and every change and test is audited.
+//!
+//! M2: creating, changing and deleting a provider needs a dashboard session
+//! with a recent sign-in ([`super::policy::require_recent_admin`]), not a
+//! token. A preset ([`super::presets`]) checks the issuer's shape, limits
+//! the algorithms, and fills defaults. What decides whose identity a token
+//! proves (issuer, preset, identity key, and the client id unless the key is
+//! Entra's tenant-wide `tid:oid`) cannot change while accounts are linked:
+//! an identity is never silently rebound.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -23,6 +32,7 @@ use tracing::{error, info, warn};
 use super::discovery::{self, DiscoveryError};
 use super::http::HttpError;
 use super::jose;
+use super::presets::{self, Preset, SubjectStrategy};
 use super::providers::{self, Provider, SecretSource, TokenAuth};
 use super::secrets;
 use crate::api::account::signal_recheck;
@@ -73,7 +83,19 @@ pub struct ProviderView {
     id: i64,
     slug: String,
     display_name: String,
-    preset: String,
+    preset: &'static str,
+    preset_label: &'static str,
+    /// `verified` (real provider in CI), `unverified` (simulated only) or
+    /// `standard` (generic OpenID Connect).
+    compatibility: &'static str,
+    subject_strategy: &'static str,
+    tenant_id: Option<String>,
+    allowed_domains: Vec<String>,
+    groups_claim: Option<String>,
+    roles_claim: Option<String>,
+    /// A test sign-in succeeded since the last change.
+    verified: bool,
+    verified_at: Option<String>,
     issuer: String,
     client_id: String,
     secret_source: &'static str,
@@ -100,7 +122,19 @@ fn view(state: &AppState, p: &Provider, linked: i64) -> ProviderView {
         id: p.id,
         slug: p.slug.clone(),
         display_name: p.display_name.clone(),
-        preset: p.preset.clone(),
+        preset: p.preset.as_str(),
+        preset_label: p.preset.label(),
+        compatibility: p.preset.verification().as_str(),
+        subject_strategy: p.subject_strategy.as_str(),
+        tenant_id: p.tenant_id.clone(),
+        allowed_domains: p.allowed_domains.clone(),
+        groups_claim: p.groups_claim.clone(),
+        roles_claim: p.roles_claim.clone(),
+        verified: p.verified(),
+        verified_at: p.verified_at.and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        }),
         issuer: p.issuer.clone(),
         client_id: p.client_id.clone(),
         secret_source: p.secret_source.as_str(),
@@ -174,6 +208,15 @@ pub async fn list(
 pub struct ProviderInput {
     slug: Option<String>,
     display_name: Option<String>,
+    /// `generic` (default), `kanidm`, `keycloak`, `entra`, `okta`, `google`.
+    preset: Option<String>,
+    /// `sub`, or `tid_oid` (Entra ID only, its default).
+    subject_strategy: Option<String>,
+    /// Google: the Workspace domains (`hd`) allowed to sign in.
+    allowed_domains: Option<Vec<String>>,
+    /// Dotted claim paths; `""` clears. Extracted for the preview and M4.
+    groups_claim: Option<String>,
+    roles_claim: Option<String>,
     issuer: Option<String>,
     client_id: Option<String>,
     /// Write-only. `""` removes a stored secret.
@@ -236,7 +279,11 @@ fn check_issuer(state: &AppState, issuer: &str) -> Result<String, ApiError> {
             "The issuer must be a plain URL without credentials, a query or a fragment.",
         ));
     }
-    if let Err(e) = state.identity.http.check_url(&url) {
+    if let Err(e) = state
+        .identity
+        .http
+        .check_url(&url, super::http::Reach::Configured)
+    {
         return Err(invalid(match e {
             HttpError::Refused => {
                 "Checkgate does not connect to that address (link-local, cloud metadata, or a private network while OIDC_ALLOW_PRIVATE_ISSUERS=false)."
@@ -311,6 +358,190 @@ fn check_secret(s: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn parse_preset(s: Option<&str>, current: Preset) -> Result<Preset, ApiError> {
+    match s {
+        None => Ok(current),
+        Some(p) => Preset::parse(p).ok_or_else(|| {
+            invalid("preset must be one of generic, kanidm, keycloak, entra, okta, google.")
+        }),
+    }
+}
+
+/// The issuer's shape for the preset; the Entra tenant from it.
+fn check_preset_issuer(
+    state: &AppState,
+    preset: Preset,
+    issuer: &str,
+    client_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let url = reqwest::Url::parse(issuer).map_err(|_| invalid("The issuer must be a URL."))?;
+    // Only local development and tests (insecure HTTP allowed) may stand a
+    // simulated provider in for a SaaS host.
+    preset
+        .check_issuer(&url, client_id, !state.identity.cfg.allow_insecure_http)
+        .map_err(invalid)
+}
+
+fn check_preset_algs(preset: Preset, algs: &[String]) -> Result<(), ApiError> {
+    if let Some(bad) = algs
+        .iter()
+        .find(|a| !preset.allowed_algs().contains(&a.as_str()))
+    {
+        return Err(invalid(format!(
+            "{} signs ID tokens with {}; {bad} is not allowed for it.",
+            preset.label(),
+            preset.allowed_algs().join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn check_strategy(
+    preset: Preset,
+    s: Option<&str>,
+    current: SubjectStrategy,
+) -> Result<SubjectStrategy, ApiError> {
+    let strategy = match s {
+        None => current,
+        Some(v) => SubjectStrategy::parse(v)
+            .ok_or_else(|| invalid("subject_strategy must be sub or tid_oid."))?,
+    };
+    if !preset.allows_strategy(strategy) {
+        return Err(invalid(
+            "The tenant-and-object-ID identity (tid_oid) is only for Microsoft Entra ID.",
+        ));
+    }
+    Ok(strategy)
+}
+
+fn check_domains(preset: Preset, domains: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for d in domains {
+        let n = presets::normalize_domain(d)
+            .ok_or_else(|| invalid(format!("{d:?} is not a domain name.")))?;
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    if out.len() > presets::MAX_ALLOWED_DOMAINS {
+        return Err(invalid("At most 20 domains."));
+    }
+    match preset {
+        Preset::Google if out.is_empty() => Err(invalid(
+            "Enter at least one Google Workspace domain: without one, any Google account could be linked.",
+        )),
+        Preset::Google => Ok(out),
+        _ if out.is_empty() => Ok(out),
+        _ => Err(invalid("Allowed domains apply to Google Workspace only.")),
+    }
+}
+
+fn check_claim(input: Option<&str>, current: Option<String>) -> Result<Option<String>, ApiError> {
+    match input.map(str::trim) {
+        None => Ok(current),
+        Some("") => Ok(None),
+        Some(path) if presets::valid_claim_path(path) => Ok(Some(path.to_string())),
+        Some(_) => Err(invalid(
+            "A claim path is a claim name or a dotted path such as realm_access.roles (letters, digits, _ - : /).",
+        )),
+    }
+}
+
+/// `settings` JSON for a provider.
+fn settings_json(
+    userinfo: bool,
+    tenant: Option<&str>,
+    domains: &[String],
+    groups: Option<&str>,
+    roles: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "userinfo": userinfo,
+        "tenant_id": tenant,
+        "allowed_domains": domains,
+        "groups_claim": groups,
+        "roles_claim": roles,
+    })
+}
+
+/// While single sign-on is required, the last enabled verified provider
+/// cannot be disabled or deleted (people other than emergency
+/// administrators would be locked out). Takes the policy lock.
+async fn protect_last_provider(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    provider_id: i64,
+) -> Result<(), ApiError> {
+    let policy = super::policy::lock_update(conn)
+        .await
+        .map_err(internal("Failed to lock the sign-in policy"))?;
+    check_last_provider(conn, state, provider_id, &policy).await
+}
+
+/// [`protect_last_provider`] with the policy already locked by the caller.
+async fn check_last_provider(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    provider_id: i64,
+    policy: &super::policy::Policy,
+) -> Result<(), ApiError> {
+    if !policy.required() {
+        return Ok(());
+    }
+    let rows = sqlx::query(&format!(
+        "SELECT {} FROM identity_providers WHERE enabled AND id <> $1",
+        providers::SELECT_COLUMNS
+    ))
+    .bind(provider_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal("Failed to list providers"))?;
+    let others = rows
+        .iter()
+        .filter_map(Provider::from_row)
+        .any(|p| p.verified() && p.client_secret(&state.identity.cfg).is_ok());
+    if others {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "This is the last verified sign-in provider while single sign-on is required. Turn enforcement off first, or verify another provider.",
+                "code": "last_sso_provider",
+            })),
+        ))
+    }
+}
+
+/// `GET /api/identity-providers/presets`: what the dashboard's provider
+/// cards show.
+pub async fn presets_list(ctx: AuthContext) -> Result<Json<serde_json::Value>, ApiError> {
+    admin_of(&ctx)?;
+    Ok(Json(serde_json::Value::Array(
+        Preset::ALL
+            .iter()
+            .map(|p| {
+                let d = p.defaults();
+                serde_json::json!({
+                    "preset": p.as_str(),
+                    "label": p.label(),
+                    "compatibility": p.verification().as_str(),
+                    "scopes": d.scopes,
+                    "signing_algs": d.algs,
+                    "allowed_algs": p.allowed_algs(),
+                    "token_auth_method": d.token_auth.as_str(),
+                    "subject_strategy": d.subject.as_str(),
+                    "userinfo": d.userinfo,
+                    "groups_claim": d.groups_claim,
+                    "roles_claim": d.roles_claim,
+                    "tenant_label": p.tenant_label(),
+                    "public_only": p.public_only(),
+                })
+            })
+            .collect(),
+    )))
+}
+
 /// Conditions for an enabled provider. Returns a plain reason if unmet.
 fn enable_blocker(state: &AppState, p: &Provider) -> Option<String> {
     if state.identity.cfg.public_url.is_none() {
@@ -372,8 +603,10 @@ pub async fn create(
     headers: HeaderMap,
     Json(input): Json<ProviderInput>,
 ) -> Result<(StatusCode, Json<ProviderView>), ApiError> {
-    let claims = admin_of(&ctx)?;
+    let (claims, _) = super::policy::require_recent_admin(&state, &ctx).await?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
+    let preset = parse_preset(input.preset.as_deref(), Preset::Generic)?;
+    let defaults = preset.defaults();
     let slug = input
         .slug
         .as_deref()
@@ -391,21 +624,34 @@ pub async fn create(
         }
     };
     let auth = match input.token_auth_method.as_deref() {
-        None => TokenAuth::Basic,
+        None => defaults.token_auth,
         Some(s) => TokenAuth::parse(s).ok_or_else(|| {
             invalid("token_auth_method must be client_secret_basic or client_secret_post.")
         })?,
     };
-    let scopes = check_scopes(input.scopes.as_deref().unwrap_or(&[
-        "openid".to_string(),
-        "profile".to_string(),
-        "email".to_string(),
-    ]))?;
-    let algs = check_algs(input.signing_algs.as_deref().unwrap_or(&[
-        "RS256".to_string(),
-        "ES256".to_string(),
-        "EdDSA".to_string(),
-    ]))?;
+    let default_scopes: Vec<String> = defaults.scopes.iter().map(|s| (*s).to_string()).collect();
+    let scopes = check_scopes(input.scopes.as_deref().unwrap_or(&default_scopes))?;
+    let default_algs: Vec<String> = defaults.algs.iter().map(|s| (*s).to_string()).collect();
+    let algs = check_algs(input.signing_algs.as_deref().unwrap_or(&default_algs))?;
+    check_preset_algs(preset, &algs)?;
+    let tenant = check_preset_issuer(&state, preset, &issuer, &client_id)?;
+    let strategy = check_strategy(preset, input.subject_strategy.as_deref(), defaults.subject)?;
+    let domains = check_domains(preset, input.allowed_domains.as_deref().unwrap_or(&[]))?;
+    let groups_claim = check_claim(
+        input.groups_claim.as_deref(),
+        defaults.groups_claim.map(str::to_string),
+    )?;
+    let roles_claim = check_claim(
+        input.roles_claim.as_deref(),
+        defaults.roles_claim.map(str::to_string),
+    )?;
+    let settings = settings_json(
+        input.userinfo.unwrap_or(defaults.userinfo),
+        tenant.as_deref(),
+        &domains,
+        groups_claim.as_deref(),
+        roles_claim.as_deref(),
+    );
     let secret = input.client_secret.as_deref().filter(|s| !s.is_empty());
     if let Some(s) = secret {
         check_secret(s)?;
@@ -443,8 +689,8 @@ pub async fn create(
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO identity_providers (slug, display_name, issuer, client_id, secret_source, \
-             token_auth_method, scopes, signing_algs, settings, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false) RETURNING id",
+             token_auth_method, scopes, signing_algs, settings, enabled, preset, subject_strategy) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11) RETURNING id",
     )
     .bind(&slug)
     .bind(&display_name)
@@ -454,7 +700,9 @@ pub async fn create(
     .bind(auth.as_str())
     .bind(&scopes)
     .bind(&algs)
-    .bind(serde_json::json!({ "userinfo": input.userinfo.unwrap_or(false) }))
+    .bind(&settings)
+    .bind(preset.as_str())
+    .bind(strategy.as_str())
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -502,7 +750,8 @@ pub async fn create(
             target_type: Some("identity_provider"),
             target_id: Some(id.to_string()),
             details: Some(serde_json::json!({
-                "slug": slug, "issuer": issuer, "enabled": input.enabled == Some(true),
+                "slug": slug, "issuer": issuer, "preset": preset.as_str(),
+                "enabled": input.enabled == Some(true),
                 "client_secret_stored": secret.is_some(),
             })),
         },
@@ -528,13 +777,19 @@ pub async fn update(
     Path(id): Path<i64>,
     Json(input): Json<ProviderInput>,
 ) -> Result<Json<ProviderView>, ApiError> {
-    let claims = admin_of(&ctx)?;
+    let (claims, _) = super::policy::require_recent_admin(&state, &ctx).await?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    // Lock order: the policy row before provider rows (as in delete). Every
+    // change takes it: one may unverify the provider enforcement relies on
+    // (review F5).
+    let policy = super::policy::lock_update(&mut tx)
+        .await
+        .map_err(internal("Failed to lock the sign-in policy"))?;
     let current = load_locked(&mut tx, id)
         .await
         .map_err(internal("Failed to load provider"))?
@@ -577,6 +832,16 @@ pub async fn update(
         }
         None => current.issuer.clone(),
     };
+    let preset = parse_preset(input.preset.as_deref(), current.preset)?;
+    let strategy = check_strategy(
+        preset,
+        input.subject_strategy.as_deref(),
+        if preset == current.preset {
+            current.subject_strategy
+        } else {
+            preset.defaults().subject
+        },
+    )?;
     let client_id = match input.client_id.as_deref() {
         Some(c) => {
             changed.push("client_id");
@@ -584,6 +849,33 @@ pub async fn update(
         }
         None => current.client_id.clone(),
     };
+    // Identities stay bound to what proved them (M2): no silent rebinding.
+    if linked > 0 {
+        let rebinding = if preset != current.preset {
+            Some("preset")
+        } else if strategy != current.subject_strategy {
+            Some("identity key")
+        } else if client_id != current.client_id && strategy == SubjectStrategy::Sub {
+            // `sub` may be pairwise per client (Entra ID); `tid:oid` is not.
+            Some("client ID")
+        } else {
+            None
+        };
+        if let Some(what) = rebinding {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                format!(
+                    "The {what} cannot change while accounts are linked to this provider: their identities were proved under the current one. Create a new provider instead."
+                ),
+            ));
+        }
+    }
+    if preset != current.preset {
+        changed.push("preset");
+    }
+    if strategy != current.subject_strategy {
+        changed.push("subject_strategy");
+    }
     let source = match input.secret_source.as_deref() {
         Some(s) => {
             changed.push("secret_source");
@@ -612,12 +904,48 @@ pub async fn update(
             changed.push("signing_algs");
             check_algs(a)?
         }
+        None if preset != current.preset => {
+            changed.push("signing_algs");
+            preset
+                .defaults()
+                .algs
+                .iter()
+                .map(|a| (*a).to_string())
+                .collect()
+        }
         None => current
             .signing_algs
             .iter()
             .map(|a| jose::alg_name(*a).to_string())
             .collect(),
     };
+    check_preset_algs(preset, &algs)?;
+    let tenant = check_preset_issuer(&state, preset, &issuer, &client_id)?;
+    let domains = match input.allowed_domains.as_deref() {
+        Some(d) => {
+            changed.push("allowed_domains");
+            check_domains(preset, d)?
+        }
+        None if preset != current.preset => check_domains(preset, &[])?,
+        None => check_domains(preset, &current.allowed_domains)?,
+    };
+    let (groups_default, roles_default) = if preset == current.preset {
+        (current.groups_claim.clone(), current.roles_claim.clone())
+    } else {
+        let d = preset.defaults();
+        (
+            d.groups_claim.map(str::to_string),
+            d.roles_claim.map(str::to_string),
+        )
+    };
+    if input.groups_claim.is_some() {
+        changed.push("groups_claim");
+    }
+    if input.roles_claim.is_some() {
+        changed.push("roles_claim");
+    }
+    let groups_claim = check_claim(input.groups_claim.as_deref(), groups_default)?;
+    let roles_claim = check_claim(input.roles_claim.as_deref(), roles_default)?;
     let userinfo = input.userinfo.unwrap_or(current.userinfo);
     if input.userinfo.is_some() {
         changed.push("userinfo");
@@ -662,11 +990,50 @@ pub async fn update(
     if input.enabled.is_some_and(|e| e != current.enabled) {
         changed.push("enabled");
     }
+    if current.enabled && !enabled {
+        check_last_provider(&mut tx, &state, id, &policy).await?;
+    }
+    // A cosmetic change keeps the provider verified; a change to what
+    // decides identity needs a new test sign-in, and is refused for the
+    // last verified provider while single sign-on is required.
+    let binding_changed = {
+        let mut next = current.clone();
+        next.issuer.clone_from(&issuer);
+        next.client_id.clone_from(&client_id);
+        next.preset = preset;
+        next.subject_strategy = strategy;
+        next.tenant_id.clone_from(&tenant);
+        next.allowed_domains.clone_from(&domains);
+        next.signing_algs = algs.iter().filter_map(|a| jose::parse_alg(a)).collect();
+        next.binding() != current.binding()
+    };
+    if binding_changed && current.enabled && current.verified() && enabled {
+        check_last_provider(&mut tx, &state, id, &policy).await?;
+    }
+    // Credentials, scopes and the client authentication method decide
+    // nothing about identity, but a wrong one breaks every sign-in: the
+    // provider is verified again by a test sign-in (review F5).
+    let credentials_changed = input.client_secret.is_some()
+        || source != current.secret_source
+        || auth != current.token_auth
+        || scopes != current.scopes
+        || userinfo != current.userinfo
+        || target_changed;
+    let keep_verified = current.verified() && !binding_changed && !credentials_changed;
+    let settings = settings_json(
+        userinfo,
+        tenant.as_deref(),
+        &domains,
+        groups_claim.as_deref(),
+        roles_claim.as_deref(),
+    );
 
     let row = sqlx::query(&format!(
         "UPDATE identity_providers SET display_name = $2, issuer = $3, client_id = $4, \
              client_secret_enc = $5, secret_source = $6, token_auth_method = $7, scopes = $8, \
-             signing_algs = $9, settings = settings || $10, enabled = $11, updated_at = NOW() \
+             signing_algs = $9, settings = $10, enabled = $11, preset = $12, \
+             subject_strategy = $13, updated_at = NOW(), \
+             verified_at = CASE WHEN $14 THEN NOW() ELSE verified_at END \
          WHERE id = $1 RETURNING {}",
         providers::SELECT_COLUMNS
     ))
@@ -679,8 +1046,11 @@ pub async fn update(
     .bind(auth.as_str())
     .bind(&scopes)
     .bind(&algs)
-    .bind(serde_json::json!({ "userinfo": userinfo }))
+    .bind(&settings)
     .bind(enabled)
+    .bind(preset.as_str())
+    .bind(strategy.as_str())
+    .bind(keep_verified)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -749,13 +1119,15 @@ pub async fn delete(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let claims = admin_of(&ctx)?;
+    let (claims, _) = super::policy::require_recent_admin(&state, &ctx).await?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    // Policy lock first (order: policy, then provider rows).
+    protect_last_provider(&mut tx, &state, id).await?;
     let current = load_locked(&mut tx, id)
         .await
         .map_err(internal("Failed to load provider"))?
@@ -883,21 +1255,28 @@ pub async fn test(
         &identity.http,
         &provider.issuer,
         identity.cfg.allow_insecure_http,
+        provider.preset.public_only(),
     )
     .await;
     let mut codes: Vec<&'static str> = Vec::new();
     match &meta {
         Ok(m) => {
+            let reach = match m.reach {
+                super::http::Reach::PublicOnly => {
+                    " Its token, key and user-info endpoints must be on public addresses."
+                }
+                super::http::Reach::Configured => "",
+            };
             checks.push(Check {
                 name: "discovery",
                 ok: true,
                 detail: if m.iss_parameter_required {
-                    "Found; the issuer matches. The provider sends the RFC 9207 iss parameter, which Checkgate will require.".into()
+                    format!("Found; the issuer matches. The provider sends the RFC 9207 iss parameter, which Checkgate will require.{reach}")
                 } else {
-                    "Found; the issuer matches.".into()
+                    format!("Found; the issuer matches.{reach}")
                 },
             });
-            match discovery::fetch_keys(&identity.http, &m.jwks_uri).await {
+            match discovery::fetch_keys(&identity.http, &m.jwks_uri, m.reach).await {
                 Ok((keys, _)) => {
                     let usable: Vec<&'static str> = provider
                         .signing_algs

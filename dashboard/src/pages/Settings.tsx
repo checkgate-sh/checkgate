@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
 import { tokensApi, type TokenInfo, type NewTokenResponse, type TokenScope } from '../api'
 import { SingleSignOnSection } from './SingleSignOn'
+import { SsoEnforcementSection } from './SsoAdmin'
 
 export function SectionCard({ icon: Icon, title, description, children }: {
   icon: React.ElementType
@@ -324,7 +325,12 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
           </SectionCard>
 
           {/* Single sign-on providers (workspace administrators) */}
-          {session?.user.role === 'admin' && <SingleSignOnSection />}
+          {session?.user.role === 'admin' && (
+            <div id="sso" className="space-y-6 scroll-mt-6">
+              <SingleSignOnSection />
+              <SsoEnforcementSection />
+            </div>
+          )}
 
           {/* Personal access tokens */}
           <PersonalAccessTokensSection />

@@ -262,6 +262,10 @@ jobs:
           # (protocol checks, linking, replay, revocation, egress, secrets,
           # admin API, and rollback with the v0.2.1 binary).
           cargo test -p server --test oidc -- --nocapture
+          # v0.3.0 M2: presets (simulated Entra ID, Google, Okta), SSO
+          # enforcement, emergency access, token limits, invites, races on
+          # two instances, the callback deadline, legacy cookies.
+          cargo test -p server --test oidc_m2 -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.
@@ -509,6 +513,59 @@ jobs:
       - name: Keycloak log on failure
         if: failure()
         run: docker logs cg-keycloak 2>&1 | tail -200
+
+  idp-kanidm:
+    name: Identity providers (Kanidm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: checkgate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7@sha256:4fa24486b8bcca8eec45ee0eb166edc674795e53a2b53d1a9ef263eecebaac85
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CHECKGATE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/checkgate_test
+      CHECKGATE_TEST_REDIS_URL: redis://localhost:6379
+      CHECKGATE_REQUIRE_INTEGRATION: "1"
+      CHECKGATE_REQUIRE_KANIDM: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Kanidm 1.12.3 (pinned by digest) with docker compose: TLS with a
+      # private CA, per-client issuer, ES256, PKCE, consent, password + TOTP.
+      - name: Start Kanidm
+        run: test/idp/kanidm/start.sh "$RUNNER_TEMP/kanidm" | sed 's/^export //' >> "$GITHUB_ENV"
+
+      - name: OpenID Connect against Kanidm
+        run: cargo test -p server --test oidc_kanidm -- --nocapture
+
+      - name: Kanidm log on failure
+        if: failure()
+        run: docker logs cg-kanidm 2>&1 | tail -200
 
   docker-smoke:
     name: Docker image smoke tests

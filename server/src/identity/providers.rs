@@ -4,9 +4,12 @@ use jsonwebtoken::Algorithm;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
+use sha2::{Digest as _, Sha256};
+
 use super::config::{IdentityConfig, read_limited};
 use super::discovery::CacheKey;
 use super::jose;
+use super::presets::{ClaimRules, Preset, SubjectStrategy};
 use super::secrets::{self, SecretString};
 
 /// Where a provider's client secret comes from.
@@ -64,7 +67,18 @@ pub(crate) struct Provider {
     pub id: i64,
     pub slug: String,
     pub display_name: String,
-    pub preset: String,
+    pub preset: Preset,
+    pub subject_strategy: SubjectStrategy,
+    /// Entra ID: the tenant every token must come from (`settings.tenant_id`).
+    pub tenant_id: Option<String>,
+    /// Google: accepted `hd` values (`settings.allowed_domains`).
+    pub allowed_domains: Vec<String>,
+    /// Where groups and roles are read from (`settings.groups_claim`,
+    /// `settings.roles_claim`); extracted for the preview and M4 only.
+    pub groups_claim: Option<String>,
+    pub roles_claim: Option<String>,
+    /// Last successful test sign-in.
+    pub verified_at: Option<OffsetDateTime>,
     pub issuer: String,
     pub client_id: String,
     pub client_secret_enc: Option<Vec<u8>>,
@@ -91,7 +105,15 @@ impl std::fmt::Debug for Provider {
 
 pub(crate) const SELECT_COLUMNS: &str = "id, slug, display_name, preset, issuer, client_id, \
      client_secret_enc, secret_source, token_auth_method, scopes, signing_algs, settings, \
-     enabled, updated_at";
+     enabled, updated_at, subject_strategy, verified_at";
+
+fn setting_str(settings: &serde_json::Value, key: &str) -> Option<String> {
+    settings
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
 impl Provider {
     pub(crate) fn from_row(row: &sqlx::postgres::PgRow) -> Option<Self> {
@@ -101,7 +123,24 @@ impl Provider {
             id: row.try_get("id").ok()?,
             slug: row.try_get("slug").ok()?,
             display_name: row.try_get("display_name").ok()?,
-            preset: row.try_get("preset").ok()?,
+            preset: Preset::parse(row.try_get::<&str, _>("preset").ok()?)?,
+            subject_strategy: SubjectStrategy::parse(
+                row.try_get::<&str, _>("subject_strategy").ok()?,
+            )?,
+            tenant_id: setting_str(&settings, "tenant_id"),
+            allowed_domains: settings
+                .get("allowed_domains")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            groups_claim: setting_str(&settings, "groups_claim"),
+            roles_claim: setting_str(&settings, "roles_claim"),
+            verified_at: row.try_get("verified_at").ok()?,
             issuer: row.try_get("issuer").ok()?,
             client_id: row.try_get("client_id").ok()?,
             client_secret_enc: row.try_get("client_secret_enc").ok()?,
@@ -124,7 +163,59 @@ impl Provider {
             provider_id: self.id,
             issuer: self.issuer.clone(),
             version: self.updated_at.unix_timestamp_nanos() / 1000,
+            public_only: self.preset.public_only(),
         }
+    }
+
+    /// The `iss` values an ID token from this provider may carry.
+    pub(crate) fn issuer_aliases(&self) -> Vec<String> {
+        self.preset.issuer_aliases(&self.issuer)
+    }
+
+    pub(crate) fn claim_rules(&self) -> ClaimRules {
+        ClaimRules {
+            preset: self.preset,
+            subject: self.subject_strategy,
+            tenant_id: self.tenant_id.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+            groups_claim: self.groups_claim.clone(),
+            roles_claim: self.roles_claim.clone(),
+        }
+    }
+
+    /// Whether a test sign-in succeeded since the last configuration change.
+    pub(crate) fn verified(&self) -> bool {
+        self.verified_at.is_some_and(|v| v >= self.updated_at)
+    }
+
+    /// A hash of everything that decides whose identity a token proves:
+    /// a sign-in started under one configuration never completes under
+    /// another (the transaction carries it).
+    pub(crate) fn binding(&self) -> String {
+        let mut h = Sha256::new();
+        for part in [
+            self.issuer.as_str(),
+            self.client_id.as_str(),
+            self.preset.as_str(),
+            self.subject_strategy.as_str(),
+            self.tenant_id.as_deref().unwrap_or_default(),
+        ] {
+            h.update(part.as_bytes());
+            h.update([0]);
+        }
+        for d in &self.allowed_domains {
+            h.update(d.as_bytes());
+            h.update([1]);
+        }
+        for a in &self.signing_algs {
+            h.update(jose::alg_name(*a).as_bytes());
+            h.update([2]);
+        }
+        h.finalize()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     /// `CHECKGATE_OIDC_<SLUG>_CLIENT_SECRET` for this provider.

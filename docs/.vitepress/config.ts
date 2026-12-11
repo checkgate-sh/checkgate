@@ -107,6 +107,19 @@ const operationsSidebar: DefaultTheme.SidebarItem[] = [
     ],
   },
   {
+    text: "Single sign-on",
+    items: [
+      { text: "Overview", link: "/sso/" },
+      { text: "Kanidm", link: "/sso/kanidm" },
+      { text: "Keycloak", link: "/sso/keycloak" },
+      { text: "Microsoft Entra ID", link: "/sso/entra-id" },
+      { text: "Okta", link: "/sso/okta" },
+      { text: "Google Workspace", link: "/sso/google-workspace" },
+      { text: "Other OpenID Connect providers", link: "/sso/generic" },
+      { text: "Requiring single sign-on", link: "/sso/enforcement" },
+    ],
+  },
+  {
     text: "Upgrading",
     items: [
       { text: "Upgrading to 0.2.1", link: "/operations/upgrading-to-0-2-1" },
@@ -265,6 +278,7 @@ export default defineConfig({
       "/self-hosting": operationsSidebar,
       "/enterprise-setup": operationsSidebar,
       "/operations/": operationsSidebar,
+      "/sso/": operationsSidebar,
       "/api-reference": referenceSidebar,
       "/performance/": performanceSidebar,
     },

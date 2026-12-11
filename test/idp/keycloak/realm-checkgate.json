@@ -2,6 +2,19 @@
   "realm": "checkgate",
   "enabled": true,
   "sslRequired": "external",
+  "groups": [
+    {
+      "name": "checkgate-admins"
+    }
+  ],
+  "roles": {
+    "realm": [
+      {
+        "name": "release-manager",
+        "description": "Checkgate CI: a role claim for the preview"
+      }
+    ]
+  },
   "clients": [
     {
       "clientId": "checkgate",
@@ -16,11 +29,42 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "consentRequired": false,
-      "redirectUris": ["https://checkgate.test/api/auth/oidc/keycloak/callback"],
+      "redirectUris": [
+        "https://checkgate.test/api/auth/oidc/keycloak/callback"
+      ],
       "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256"
-      }
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "realm roles in the ID token",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "realm_access.roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
     }
   ],
   "users": [
@@ -31,7 +75,19 @@
       "emailVerified": true,
       "firstName": "Alice",
       "lastName": "Example",
-      "credentials": [{ "type": "password", "value": "alice-ci-password", "temporary": false }]
+      "credentials": [
+        {
+          "type": "password",
+          "value": "alice-ci-password",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/checkgate-admins"
+      ],
+      "realmRoles": [
+        "release-manager"
+      ]
     },
     {
       "username": "bob",
@@ -40,7 +96,13 @@
       "emailVerified": true,
       "firstName": "Bob",
       "lastName": "Example",
-      "credentials": [{ "type": "password", "value": "bob-ci-password", "temporary": false }]
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob-ci-password",
+          "temporary": false
+        }
+      ]
     }
   ]
 }

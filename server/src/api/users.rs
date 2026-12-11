@@ -40,6 +40,10 @@ pub struct UserInfo {
     pub disabled_at: Option<String>,
     /// Live dashboard sessions.
     pub active_sessions: i64,
+    /// May sign in with a password while single sign-on is required (M2).
+    pub emergency_access: bool,
+    /// Identities linked at enabled providers (single sign-on).
+    pub sso_identities: i64,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +73,9 @@ pub async fn list_users(
                   WHERE s.user_id = u.id AND s.revoked_at IS NULL AND s.expires_at > NOW() \
                     AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
                     AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after) \
-                ) AS active_sessions \
+                ) AS active_sessions, u.emergency_access, \
+                (SELECT count(*) FROM user_identities i JOIN identity_providers p \
+                   ON p.id = i.provider_id WHERE i.user_id = u.id AND p.enabled) AS sso_identities \
          FROM users u ORDER BY u.created_at ASC",
     )
     .fetch_all(&state.db)
@@ -100,6 +106,8 @@ pub async fn list_users(
                 } else {
                     row.get("active_sessions")
                 },
+                emergency_access: row.get("emergency_access"),
+                sso_identities: row.get("sso_identities"),
             }
         })
         .collect();
@@ -205,6 +213,8 @@ pub async fn create_user(
         created_at: format_rfc3339(created_at),
         disabled_at: None,
         active_sessions: 0,
+        emergency_access: false,
+        sso_identities: 0,
     })
     .into_response())
 }
@@ -231,6 +241,11 @@ pub async fn delete_user(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    // Single sign-on (M2): the last usable emergency administrator stays
+    // while enforcement is on. Locks the policy row first (lock order).
+    crate::identity::policy::protect_last_emergency(&mut tx, id)
+        .await
+        .map_err(|(status, _)| status)?;
     let user_row = sqlx::query(
         "SELECT role, disabled_at IS NOT NULL AS disabled FROM users WHERE id = $1 FOR UPDATE",
     )
@@ -346,6 +361,11 @@ pub async fn disable_user(
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    // Single sign-on (M2): the last usable emergency administrator stays
+    // while enforcement is on. Locks the policy row first (lock order).
+    crate::identity::policy::protect_last_emergency(&mut tx, id)
+        .await
+        .map_err(|(status, _)| status)?;
     let row = sqlx::query(
         "SELECT role, disabled_at IS NOT NULL AS disabled FROM users WHERE id = $1 FOR UPDATE",
     )

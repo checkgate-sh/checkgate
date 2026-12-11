@@ -284,6 +284,18 @@ const CASES: &[Case] = &[
     c("GET", "/account/identities", Api),
     c("POST", "/account/identities/link", Api),
     c("DELETE", "/account/identities/{id}", Api),
+    // v0.3.0 M2: presets, enforcement, emergency access, invites,
+    // re-authentication (expected codes in ADDITIONS_FILE).
+    c("GET", "/identity-providers/presets", Api),
+    c("GET", "/identity-providers/test-result", Api),
+    c("POST", "/identity-providers/{id}/test-sign-in", Api),
+    c("GET", "/sso/policy", Api),
+    c("PUT", "/sso/policy", Api),
+    c("PUT", "/users/{id}/emergency-access", Api),
+    c("POST", "/users/{id}/sso-invites", Api),
+    c("POST", "/account/reauthenticate", Api),
+    c("POST", "/account/reauthenticate/sso", Api),
+    c("POST", "/sso-invite/start", ApiAuth),
     c("GET", "/tokens", Api),
     c("POST", "/tokens", Api),
     v("DELETE", "/tokens/{id}", "editor's token"),
@@ -1107,15 +1119,54 @@ impl Fx {
                 params.push(("{slug}", "nope".to_string()));
                 None
             }
-            ("POST", "/identity-providers", _) => Some(json!({
-                "slug": format!("m{n}"), "display_name": "Matrix",
-                "issuer": format!("https://127.0.0.1:9/m{n}"), "client_id": "c",
-            })),
+            // M2: provider writes need a recent sign-in, so a session
+            // principal gets a fresh session (the result must not depend on
+            // how long the matrix has been running).
+            ("POST", "/identity-providers", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                Some(json!({
+                    "slug": format!("m{n}"), "display_name": "Matrix",
+                    "issuer": format!("https://127.0.0.1:9/m{n}"), "client_id": "c",
+                }))
+            }
             ("PATCH" | "DELETE", "/identity-providers/{id}", _)
-            | ("POST", "/identity-providers/{id}/test", _) => {
+            | (
+                "POST",
+                "/identity-providers/{id}/test" | "/identity-providers/{id}/test-sign-in",
+                _,
+            ) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
                 params.push(("{id}", self.fresh_provider(n).await));
                 (case.method == "PATCH").then(|| json!({ "display_name": "Renamed" }))
             }
+            // A no-op change (the default), from a fresh session.
+            ("PUT", "/sso/policy", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                Some(json!({ "pat_idle_days": 30 }))
+            }
+            ("PUT", "/users/{id}/emergency-access", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                params.push(("{id}", "999999".to_string()));
+                Some(json!({ "enabled": false }))
+            }
+            ("POST", "/users/{id}/sso-invites", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                params.push(("{id}", "999999".to_string()));
+                None
+            }
+            ("POST", "/account/reauthenticate", _) => Some(json!({ "password": PASSWORD })),
+            ("POST", "/account/reauthenticate/sso", _) => Some(json!({ "provider": "nope" })),
+            ("POST", "/sso-invite/start", _) => Some(json!({ "code": "nope", "provider": "nope" })),
             // A password, so the result does not depend on the session's age
             // (linking needs a recent sign-in or the password).
             ("POST", "/account/identities/link", _) => {
@@ -1382,6 +1433,15 @@ impl Fx {
     /// A new session of `email`'s account (password `PASSWORD`), as a client
     /// with a fixed cookie, and its session id.
     async fn fresh_provider(&self, n: u32) -> String {
+        // Provider writes need a recent sign-in (M2): confirm it first.
+        request(
+            &self.admin,
+            "POST",
+            &self.server.url("/api/account/reauthenticate"),
+            Some(json!({ "password": common::ADMIN_PASSWORD })),
+            204,
+        )
+        .await;
         // Stay under the cap of 20 providers: earlier cases leave some.
         let existing = request(
             &self.admin,

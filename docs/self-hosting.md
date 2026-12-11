@@ -211,6 +211,8 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SESSION_MAX_AGE_HOURS` | `168` | Absolute lifetime of a dashboard session (1–720 hours) |
 | `SESSION_IDLE_TIMEOUT_MINUTES` | _(unset: off)_ | End a dashboard session after this long without a request (5–43200 minutes); `0` or unset turns it off |
 | `SSO_SESSION_MAX_AGE_MINUTES` | `480` | Absolute lifetime of a session started with single sign-on (15–10080 minutes). See [Single sign-on](#single-sign-on-openid-connect) |
+| `OIDC_PRIVATE_ENDPOINT_ISSUERS` | _(unset)_ | Issuers (comma-separated, exact) whose token, key and user-info endpoints may be on private networks although the issuer is public. See [Single sign-on](/sso/#network-behaviour) |
+| `CHECKGATE_SSO_RECOVERY` | _(unset)_ | `admin-password`: on this server, administrators may sign in with their password (one-hour sessions, audited) even when single sign-on is required. For recovery only; remove it afterwards. See [Requiring single sign-on](/sso/enforcement#provider-outages-and-recovery) |
 | `CHECKGATE_PUBLIC_URL` | _(unset)_ | The address people use to open Checkgate, e.g. `https://flags.example.com`. Required to turn on single sign-on: callback URLs are built from it, never from the request |
 | `CHECKGATE_SECRET_KEY` / `CHECKGATE_SECRET_KEY_FILE` | _(unset)_ | 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts identity-provider client secrets stored in the database. Same value on every server; must differ from `SESSION_SECRET` |
 | `OIDC_ALLOW_PRIVATE_ISSUERS` | `true` | Whether identity providers may be on loopback or private networks. Link-local and cloud-metadata addresses are always refused |
@@ -330,9 +332,12 @@ anything else an application-level check cannot know about.
 
 ## Single sign-on (OpenID Connect)
 
-People can sign in with an OpenID Connect provider (Kanidm, Keycloak, and any
-provider that follows the standard; presets for Microsoft Entra ID, Okta and
-Google Workspace are planned). Password sign-in keeps working.
+People can sign in with an OpenID Connect provider. Presets cover Kanidm and
+Keycloak (tested in CI against the real providers), Microsoft Entra ID, Okta
+and Google Workspace (not yet tested with real tenants), and any provider that
+follows the standard. Password sign-in keeps working unless you
+[require single sign-on](/sso/enforcement). See the
+[single sign-on guides](/sso/) for each provider.
 
 **Set up** (Settings → Single sign-on, workspace administrators):
 

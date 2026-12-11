@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
-import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil, Ban, RotateCcw, MonitorSmartphone } from 'lucide-react'
+import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil, Ban, RotateCcw, MonitorSmartphone, LifeBuoy, Link2 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
-import { userApi, type ApiUser, type SessionInfo } from '../api'
+import { ssoApi, userApi, type ApiUser, type SessionInfo } from '../api'
+import { CopyButton, useConfirmed } from './SsoAdmin'
 import type { UserRole } from '../types'
 import { describeDevice, timeAgo } from './Account'
 
@@ -311,8 +312,39 @@ export default function Users() {
   const [error, setError] = useState('')
   const [showModal, setShowModal] = useState(false)
   const [sessionsOf, setSessionsOf] = useState<ApiUser | null>(null)
+  const [invite, setInvite] = useState<{ user: ApiUser; url: string; expires_at: string } | null>(null)
+  const { run, prompt } = useConfirmed()
 
   const isAdmin = session?.user.role === 'admin'
+
+  async function toggleEmergency(user: ApiUser) {
+    const enable = !user.emergency_access
+    const text = enable
+      ? `Give ${user.name} emergency access? They can sign in with their password even when single sign-on is required.`
+      : `Remove emergency access from ${user.name}? If single sign-on is required, their password sessions end now.`
+    if (!confirm(text)) return
+    setError('')
+    try {
+      await run(async () => {
+        await ssoApi.setEmergencyAccess(user.id, enable)
+        await load()
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change emergency access.')
+    }
+  }
+
+  async function createInvite(user: ApiUser) {
+    setError('')
+    try {
+      await run(async () => {
+        const r = await ssoApi.createInvite(user.id)
+        setInvite({ user, ...r })
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create an invite.')
+    }
+  }
 
   const load = useCallback(async () => {
     setError('')
@@ -355,7 +387,7 @@ export default function Users() {
       await userApi.disable(user.id)
       await load()
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Could not disable this account. The workspace needs at least one active administrator.')
+      alert(err instanceof Error && !/^\d|Conflict|Unprocessable/.test(err.message) ? err.message : 'Could not disable this account. The workspace needs at least one active administrator, and while single sign-on is required, at least one emergency administrator.')
     }
   }
 
@@ -395,6 +427,23 @@ export default function Users() {
           onClose={() => setSessionsOf(null)}
           onChanged={() => void load()}
         />
+      )}
+
+      {prompt}
+      {invite && (
+        <div role="status" className="p-4 rounded-xl border border-brand-100 bg-brand-50/40">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-sm font-semibold text-gray-900">Single sign-on invite for {invite.user.name}</p>
+            <button onClick={() => setInvite(null)} className="text-xs font-semibold text-gray-500 hover:text-gray-800">Close</button>
+          </div>
+          <p className="text-xs text-gray-600 mt-1">
+            Send this link to {invite.user.email} through a channel you trust. It works once, until {new Date(invite.expires_at).toLocaleString()}, and is not shown again. Whoever opens it links their provider identity to this account.
+          </p>
+          <p className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="text-xs text-gray-800 break-all">{invite.url}</code>
+            <CopyButton text={invite.url} label="Copy the invite link" />
+          </p>
+        </div>
       )}
 
       {/* Toolbar */}
@@ -438,6 +487,20 @@ export default function Users() {
                         )}
                       </p>
                       <p className="text-gray-500 text-xs">{user.email}</p>
+                      {(user.emergency_access || (user.sso_identities ?? 0) > 0) && (
+                        <p className="flex flex-wrap gap-1 mt-1">
+                          {user.emergency_access && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 ring-1 ring-amber-200" title="May sign in with a password when single sign-on is required">
+                              <LifeBuoy className="w-3 h-3" aria-hidden="true" /> Emergency access
+                            </span>
+                          )}
+                          {(user.sso_identities ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-gray-50 text-gray-600 ring-1 ring-gray-200">
+                              <Link2 className="w-3 h-3" aria-hidden="true" /> Single sign-on linked
+                            </span>
+                          )}
+                        </p>
+                      )}
                     </div>
                   </div>
                 </td>
@@ -466,6 +529,27 @@ export default function Users() {
                       >
                         <MonitorSmartphone className="w-3.5 h-3.5" />
                       </button>
+                      {!user.disabled_at && (
+                        <button
+                          onClick={() => void createInvite(user)}
+                          className="p-1.5 rounded-md text-gray-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"
+                          aria-label={`Single sign-on invite for ${user.name}`}
+                          title="Single sign-on invite"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {user.role === 'admin' && (
+                        <button
+                          onClick={() => void toggleEmergency(user)}
+                          className={`p-1.5 rounded-md transition-colors ${user.emergency_access ? 'text-amber-600 hover:bg-amber-50' : 'text-gray-400 hover:text-amber-600 hover:bg-amber-50'}`}
+                          aria-label={`${user.emergency_access ? 'Remove' : 'Give'} emergency access for ${user.name}`}
+                          aria-pressed={Boolean(user.emergency_access)}
+                          title="Emergency access"
+                        >
+                          <LifeBuoy className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {user.disabled_at ? (
                         <button
                           onClick={() => void handleEnable(user)}

@@ -80,6 +80,19 @@ impl HttpError {
     }
 }
 
+/// Which destinations a request may reach (M1b L-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The operator's policy (`OIDC_ALLOW_PRIVATE_ISSUERS`): private
+    /// networks allowed by default. For a private issuer's own endpoints.
+    Configured,
+    /// Public addresses only. For SaaS presets, and for the endpoints a
+    /// public issuer's discovery document names: a public provider cannot
+    /// point Checkgate at the private network unless the operator lists the
+    /// issuer in `OIDC_PRIVATE_ENDPOINT_ISSUERS`.
+    PublicOnly,
+}
+
 /// A response: status, a capped body, and `Cache-Control: max-age` if any.
 pub(crate) struct Fetched {
     pub status: u16,
@@ -103,38 +116,109 @@ impl reqwest::dns::Resolve for Resolver {
 pub(crate) struct IdpHttp {
     cfg: Arc<IdentityConfig>,
     client: OnceCell<reqwest::Client>,
+    /// Built only once a request needs [`Reach::PublicOnly`] while the
+    /// configured policy allows private networks.
+    public_client: OnceCell<reqwest::Client>,
     permits: Semaphore,
 }
+
+/// How long the issuer's address class may take to resolve.
+const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl IdpHttp {
     pub(crate) fn new(cfg: Arc<IdentityConfig>) -> Self {
         Self {
             cfg,
             client: OnceCell::new(),
+            public_client: OnceCell::new(),
             permits: Semaphore::new(MAX_CONCURRENT),
         }
     }
 
-    fn policy(&self) -> EgressPolicy {
+    fn policy(&self, reach: Reach) -> EgressPolicy {
         EgressPolicy {
-            allow_private: self.cfg.allow_private,
+            allow_private: self.cfg.allow_private && reach == Reach::Configured,
         }
     }
 
     /// Whether the client has been built (no provider used yet: false).
     #[cfg(test)]
     pub(crate) fn is_built(&self) -> bool {
-        self.client.initialized()
+        self.client.initialized() || self.public_client.initialized()
     }
 
-    fn build(&self) -> Result<reqwest::Client, reqwest::Error> {
+    /// Where the endpoints in `issuer`'s discovery document may be.
+    ///
+    /// [`Reach::Configured`] when the operator lists the issuer in
+    /// `OIDC_PRIVATE_ENDPOINT_ISSUERS`, or (not for SaaS presets) when the
+    /// issuer is private: every address it resolves to is loopback or
+    /// private. A public issuer, a name that does not resolve here (for
+    /// example behind `OIDC_HTTPS_PROXY`), a mixed answer and every SaaS
+    /// preset otherwise get [`Reach::PublicOnly`] (fail closed).
+    pub(crate) async fn endpoint_reach(&self, issuer: &str, public_only_preset: bool) -> Reach {
+        if !self.cfg.allow_private {
+            return Reach::PublicOnly;
+        }
+        // The operator's explicit exception wins, for SaaS presets too (a
+        // reviewed internal mirror, or a test provider).
+        if self.issuer_excepted(issuer) {
+            return Reach::Configured;
+        }
+        if public_only_preset {
+            return Reach::PublicOnly;
+        }
+        let Ok(url) = reqwest::Url::parse(issuer) else {
+            return Reach::PublicOnly;
+        };
+        let Some(host) = url.host_str() else {
+            return Reach::PublicOnly;
+        };
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return if webhook_fire::private_ip(ip) {
+                Reach::Configured
+            } else {
+                Reach::PublicOnly
+            };
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        match tokio::time::timeout(
+            CLASSIFY_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
+                let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).take(32).collect();
+                if !ips.is_empty() && ips.iter().all(|ip| webhook_fire::private_ip(*ip)) {
+                    Reach::Configured
+                } else {
+                    Reach::PublicOnly
+                }
+            }
+            _ => Reach::PublicOnly,
+        }
+    }
+
+    /// Whether the operator listed `issuer` in `OIDC_PRIVATE_ENDPOINT_ISSUERS`.
+    pub(crate) fn issuer_excepted(&self, issuer: &str) -> bool {
+        self.cfg
+            .private_endpoint_issuers
+            .iter()
+            .any(|i| i == issuer)
+    }
+
+    fn build(&self, reach: Reach) -> Result<reqwest::Client, reqwest::Error> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("Checkgate-OIDC/", env!("CARGO_PKG_VERSION")))
             .dns_resolver(Arc::new(Resolver {
-                policy: self.policy(),
+                policy: self.policy(reach),
             }))
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -151,9 +235,26 @@ impl IdpHttp {
         builder.build()
     }
 
-    async fn client(&self) -> Result<&reqwest::Client, HttpError> {
-        self.client
-            .get_or_try_init(|| async { self.build() })
+    async fn client(&self, reach: Reach) -> Result<&reqwest::Client, HttpError> {
+        // With private networks refused anyway, one client serves both.
+        // Behind OIDC_HTTPS_PROXY the proxy resolves the target names, so the
+        // resolver only ever sees the proxy's own host, which the operator
+        // chose: it is resolved under the operator's policy (review F11).
+        // IP literals are still checked under `reach` by `check_url`.
+        let cell = if reach == Reach::PublicOnly
+            && self.cfg.allow_private
+            && self.cfg.https_proxy.is_none()
+        {
+            &self.public_client
+        } else {
+            &self.client
+        };
+        let reach = if self.cfg.https_proxy.is_some() {
+            Reach::Configured
+        } else {
+            reach
+        };
+        cell.get_or_try_init(|| async { self.build(reach) })
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Cannot build the identity provider HTTP client");
@@ -162,7 +263,7 @@ impl IdpHttp {
     }
 
     /// The checks every outbound URL passes before a request.
-    pub(crate) fn check_url(&self, url: &reqwest::Url) -> Result<(), HttpError> {
+    pub(crate) fn check_url(&self, url: &reqwest::Url, reach: Reach) -> Result<(), HttpError> {
         let scheme_ok = match url.scheme() {
             "https" => true,
             "http" => self.cfg.allow_insecure_http,
@@ -175,7 +276,7 @@ impl IdpHttp {
         {
             return Err(HttpError::InvalidUrl);
         }
-        if webhook_fire::refused_destination_under(url.as_str(), self.policy()) {
+        if webhook_fire::refused_destination_under(url.as_str(), self.policy(reach)) {
             return Err(HttpError::Refused);
         }
         Ok(())
@@ -187,9 +288,10 @@ impl IdpHttp {
         url: &reqwest::Url,
         bearer: Option<&str>,
         max_body: usize,
+        reach: Reach,
     ) -> Result<Fetched, HttpError> {
-        self.check_url(url)?;
-        let client = self.client().await?;
+        self.check_url(url, reach)?;
+        let client = self.client(reach).await?;
         let mut req = client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json");
@@ -207,9 +309,10 @@ impl IdpHttp {
         form: &[(&str, &str)],
         basic: Option<(&str, &SecretString)>,
         max_body: usize,
+        reach: Reach,
     ) -> Result<Fetched, HttpError> {
-        self.check_url(url)?;
-        let client = self.client().await?;
+        self.check_url(url, reach)?;
+        let client = self.client(reach).await?;
         let mut req = client
             .post(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
@@ -322,16 +425,10 @@ mod tests {
     use super::*;
 
     fn http(allow_private: bool, allow_http: bool) -> IdpHttp {
-        let cfg = IdentityConfig {
-            public_url: None,
-            secret_key: None,
+        IdpHttp::new(Arc::new(IdentityConfig::for_tests(
             allow_private,
-            allow_insecure_http: allow_http,
-            extra_ca_pem: None,
-            https_proxy: None,
-            clock_skew: Duration::ZERO,
-        };
-        IdpHttp::new(Arc::new(cfg))
+            allow_http,
+        )))
     }
 
     fn url(s: &str) -> reqwest::Url {
@@ -341,8 +438,14 @@ mod tests {
     #[test]
     fn urls_are_checked_before_any_request() {
         let h = http(true, false);
-        assert!(h.check_url(&url("https://idm.example.com/x")).is_ok());
-        assert!(h.check_url(&url("https://10.0.0.5/x")).is_ok());
+        assert!(
+            h.check_url(&url("https://idm.example.com/x"), Reach::Configured)
+                .is_ok()
+        );
+        assert!(
+            h.check_url(&url("https://10.0.0.5/x"), Reach::Configured)
+                .is_ok()
+        );
         for (bad, why) in [
             ("http://idm.example.com/", HttpError::InvalidUrl),
             ("ftp://idm.example.com/", HttpError::InvalidUrl),
@@ -352,7 +455,11 @@ mod tests {
             ("https://[64:ff9b::a9fe:a9fe]/", HttpError::Refused),
             ("https://0.0.0.0/", HttpError::Refused),
         ] {
-            assert_eq!(h.check_url(&url(bad)).unwrap_err(), why, "{bad}");
+            assert_eq!(
+                h.check_url(&url(bad), Reach::Configured).unwrap_err(),
+                why,
+                "{bad}"
+            );
         }
         let strict = http(false, false);
         for bad in [
@@ -360,12 +467,84 @@ mod tests {
             "https://localhost/",
             "https://127.0.0.1/",
         ] {
-            assert_eq!(strict.check_url(&url(bad)).unwrap_err(), HttpError::Refused);
+            assert_eq!(
+                strict.check_url(&url(bad), Reach::Configured).unwrap_err(),
+                HttpError::Refused
+            );
         }
         assert!(
             http(true, true)
-                .check_url(&url("http://127.0.0.1:8080/"))
+                .check_url(&url("http://127.0.0.1:8080/"), Reach::Configured)
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_issuers_keep_their_endpoints_public() {
+        let h = http(true, false);
+        // Under Reach::PublicOnly a private literal is refused even though the
+        // operator allows private issuers.
+        assert_eq!(
+            h.check_url(&url("https://10.0.0.5/keys"), Reach::PublicOnly)
+                .unwrap_err(),
+            HttpError::Refused
+        );
+        assert!(
+            h.check_url(&url("https://10.0.0.5/keys"), Reach::Configured)
+                .is_ok()
+        );
+        assert!(
+            h.check_url(&url("https://idm.example.com/keys"), Reach::PublicOnly)
+                .is_ok()
+        );
+        // Classification of the issuer.
+        assert_eq!(
+            h.endpoint_reach("https://10.1.2.3/realms/a", false).await,
+            Reach::Configured
+        );
+        assert_eq!(
+            h.endpoint_reach("https://127.0.0.1:8443/x", false).await,
+            Reach::Configured
+        );
+        assert_eq!(
+            h.endpoint_reach("https://localhost:8443/x", false).await,
+            Reach::Configured
+        );
+        assert_eq!(
+            h.endpoint_reach("https://8.8.8.8/x", false).await,
+            Reach::PublicOnly
+        );
+        assert_eq!(
+            h.endpoint_reach("https://10.1.2.3/realms/a", true).await,
+            Reach::PublicOnly
+        );
+        assert_eq!(
+            h.endpoint_reach("https://does-not-resolve.invalid/x", false)
+                .await,
+            Reach::PublicOnly
+        );
+        // The operator's exception.
+        let mut cfg = IdentityConfig::for_tests(true, false);
+        cfg.private_endpoint_issuers = vec!["https://8.8.8.8/x".into()];
+        let ex = IdpHttp::new(Arc::new(cfg));
+        assert_eq!(
+            ex.endpoint_reach("https://8.8.8.8/x", false).await,
+            Reach::Configured
+        );
+        assert_eq!(
+            ex.endpoint_reach("https://8.8.8.8/x", true).await,
+            Reach::Configured
+        );
+        assert_eq!(
+            ex.endpoint_reach("https://8.8.4.4/x", true).await,
+            Reach::PublicOnly
+        );
+        // With private networks refused globally, everything is public-only.
+        assert_eq!(
+            http(false, false)
+                .endpoint_reach("https://10.1.2.3/", false)
+                .await,
+            Reach::PublicOnly
         );
     }
 
@@ -381,7 +560,9 @@ mod tests {
     async fn no_client_is_built_until_a_request() {
         let h = http(true, true);
         assert!(!h.is_built());
-        let _ = h.get(&url("http://127.0.0.1:9/"), None, 10).await;
+        let _ = h
+            .get(&url("http://127.0.0.1:9/"), None, 10, Reach::Configured)
+            .await;
         assert!(h.is_built());
     }
 
@@ -413,10 +594,17 @@ mod tests {
         )
         .await;
         assert_eq!(
-            h.get(&url(&big), None, 99).await.err(),
+            h.get(&url(&big), None, 99, Reach::Configured).await.err(),
             Some(HttpError::TooLarge)
         );
-        assert_eq!(h.get(&url(&big), None, 100).await.unwrap().body.len(), 100);
+        assert_eq!(
+            h.get(&url(&big), None, 100, Reach::Configured)
+                .await
+                .unwrap()
+                .body
+                .len(),
+            100
+        );
         // Without Content-Length the cap applies while streaming.
         let chunked = serve(
             format!(
@@ -427,7 +615,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            h.get(&url(&chunked), None, 50).await.err(),
+            h.get(&url(&chunked), None, 50, Reach::Configured)
+                .await
+                .err(),
             Some(HttpError::TooLarge)
         );
         let redirect = serve(
@@ -436,7 +626,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            h.get(&url(&redirect), None, 100).await.err(),
+            h.get(&url(&redirect), None, 100, Reach::Configured)
+                .await
+                .err(),
             Some(HttpError::Redirect)
         );
     }
@@ -446,7 +638,9 @@ mod tests {
         // With private networks refused, `localhost` resolves to nothing usable.
         let h = http(false, true);
         assert_eq!(
-            h.get(&url("http://localhost.:9/"), None, 10).await.err(),
+            h.get(&url("http://localhost.:9/"), None, 10, Reach::Configured)
+                .await
+                .err(),
             Some(HttpError::Refused)
         );
     }

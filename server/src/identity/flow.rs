@@ -1,30 +1,46 @@
-//! The Authorization Code flow with PKCE (S256), for signing in and for
-//! linking an identity to the signed-in account.
+//! The Authorization Code flow with PKCE (S256): sign-in, linking an
+//! identity, and (M2) re-authentication, an administrator's test sign-in and
+//! link invites.
 //!
 //! ```text
-//! GET  /api/auth/oidc/{slug}/start?return_to=/flags      → 303 to the provider
-//! POST /api/account/identities/link {provider, password?} → { authorize_url }
-//! GET  /api/auth/oidc/{slug}/callback?code&state[&iss]    → 303 back into the dashboard
+//! GET  /api/auth/oidc/{slug}/start?return_to=/flags         → 303 to the provider
+//! POST /api/account/identities/link {provider, password?}    → { authorize_url }
+//! POST /api/account/reauthenticate/sso {provider}            → { authorize_url }
+//! POST /api/identity-providers/{id}/test-sign-in             → { authorize_url }
+//! POST /api/auth/sso-invite/start {code, provider}           → { authorize_url }
+//! GET  /api/auth/oidc/{slug}/callback?code&state[&iss]       → 303 back into the dashboard
 //! ```
 //!
 //! **The transaction** (state, nonce, PKCE verifier, return path, start time,
-//! intent, and for linking the initiating account and session) lives in an
-//! encrypted, `HttpOnly`, `SameSite=Lax` cookie that expires after ten
-//! minutes. It binds the callback to the browser that started it, works on
-//! every replica without a table, and is deleted by the callback whatever the
-//! outcome. `state` is compared in constant time before anything is sent to
-//! the provider. A completed transaction is recorded by hash in
+//! intent, the provider's issuer, client id and a hash of its identity rules,
+//! and for the account-bound intents the initiating account and session)
+//! lives in an encrypted, `HttpOnly`, `SameSite=Lax` cookie that expires
+//! after ten minutes. It binds the callback to the browser that started it,
+//! works on every replica without a table, and is deleted by the callback
+//! whatever the outcome. `state` is compared in constant time before anything
+//! is sent to the provider. A completed transaction is recorded by hash in
 //! `oidc_consumed_transactions`, so it completes at most once cluster-wide,
 //! even if a provider accepted an authorization code twice.
+//!
+//! **Configuration consistency (M2):** the callback completes only if the
+//! provider still has the issuer, client id, preset, subject strategy,
+//! tenant or domain rules and algorithms the transaction started with; any
+//! change in between ends it ("provider changed").
 //!
 //! **Mix-up defence:** each provider has its own callback path, the cookie
 //! names the provider and issuer it was started for, and when the provider
 //! advertises RFC 9207 the `iss` response parameter is required and must
 //! equal the issuer (it is checked whenever present).
 //!
-//! **Identity:** the validated `(issuer, sub)` is the key, never an email
-//! address. Sign-in finds the account linked to it, or refuses ("not
-//! linked"). Nothing is linked or created automatically.
+//! **Identity:** the validated `(issuer, identity key)` is the key, never an
+//! email address. The identity key is `sub`, or `<tid>:<oid>` for Entra ID
+//! (D-04); the preset's tenant and domain rules apply to every intent.
+//! Sign-in finds the account linked to it, or refuses ("not linked").
+//! Nothing is linked or created automatically.
+//!
+//! **Deadline (G9):** the whole callback, provider requests and database work
+//! together, ends within [`CALLBACK_DEADLINE`]. Its database phase takes a
+//! sign-in admission slot, so a burst of sign-ins cannot take the whole pool.
 //!
 //! **Logging:** codes, tokens, state, nonce, verifier and secrets are never
 //! logged or audited. A subject appears only as an 8-hex-digit hash prefix.
@@ -39,25 +55,36 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
+use super::CALLBACK_DEADLINE;
 use super::discovery::{DiscoveryError, Metadata};
 use super::http::HttpError;
 use super::jose::{self, IdClaims, TokenError};
+use super::presets::{self, ClaimList, Derived, Preset};
 use super::providers::{self, Provider, TokenAuth};
 use crate::api::session::{StartError, start_session};
 use crate::audit_events::{self as audit, Action, Outcome};
 use crate::client_ip::ClientIp;
-use crate::sessions::{AuthMethod, ClientInfo};
+use crate::sessions::{self, AuthMethod, ClientInfo};
 use crate::state::AppState;
 
 /// How long a sign-in or link may take at the provider.
 pub(crate) const TRANSACTION_LIFETIME_SECS: i64 = 600;
+/// Transaction cookie format. Version 1 (M1b) cookies are refused: a
+/// sign-in in progress during the upgrade starts again.
+const TXN_VERSION: u8 = 2;
 const SECURE_COOKIE: &str = "__Host-cg_oidc";
 const PLAIN_COOKIE: &str = "cg_oidc";
+/// The claim preview of an administrator's test sign-in (M2).
+pub(crate) const TEST_RESULT_COOKIE: &str = "cg_sso_test";
+pub(crate) const TEST_RESULT_PATH: &str = "/api/identity-providers";
 const MAX_RETURN_TO: usize = 512;
 const MAX_CODE_LEN: usize = 4096;
 const MAX_STATE_LEN: usize = 256;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 const MAX_USERINFO: usize = 32 * 1024;
+/// Values shown per list in the claim preview, and their longest length.
+const PREVIEW_VALUES: usize = 10;
+const PREVIEW_VALUE_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Intent {
@@ -65,27 +92,67 @@ pub(crate) enum Intent {
     Login,
     #[serde(rename = "link")]
     Link,
+    /// Prove identity again in the current session (M2).
+    #[serde(rename = "reauth")]
+    Reauth,
+    /// An administrator's test sign-in: claim preview, nothing changes
+    /// except the provider's "verified" mark (M2).
+    #[serde(rename = "test")]
+    Test,
+    /// Redeem a single-use link invite: link, then sign in (M2).
+    #[serde(rename = "invite")]
+    Invite,
+}
+
+impl Intent {
+    /// Everything except a plain sign-in proves a person is present now:
+    /// the provider is asked to authenticate again (`prompt=login`,
+    /// `max_age=0`) and `auth_time` must be after the transaction started.
+    fn fresh_auth(self) -> bool {
+        self != Intent::Login
+    }
+
+    fn audit_action(self) -> Action {
+        match self {
+            Intent::Login => Action::SsoLogin,
+            Intent::Link => Action::SsoLink,
+            Intent::Reauth => Action::Reauthenticate,
+            Intent::Test => Action::IdpTestSignIn,
+            Intent::Invite => Action::SsoInviteRedeem,
+        }
+    }
 }
 
 /// The transaction cookie's contents (encrypted by the cookie jar).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Transaction {
-    /// Format version.
+    /// Format version ([`TXN_VERSION`]).
     v: u8,
     /// Random id; its hash marks the transaction consumed.
     id: String,
     provider_id: i64,
     slug: String,
     issuer: String,
+    client_id: String,
+    /// [`Provider::binding`] when the transaction started.
+    binding: String,
     state: String,
     nonce: String,
     verifier: String,
     return_to: String,
     started: i64,
     intent: Intent,
-    /// Linking: the account and the session that started it.
+    /// Account-bound intents: the account and the session that started it
+    /// (invites: the invited account, no session).
     user_id: Option<i64>,
     session_id: Option<i64>,
+    /// Sign-in: hex SHA-256 of the session cookie this browser presented at
+    /// the start, revoked when the new session is created (M1b L-5).
+    #[serde(default)]
+    replaces: Option<String>,
+    /// Invite: hex SHA-256 of the invite code.
+    #[serde(default)]
+    invite: Option<String>,
 }
 
 fn random_b64() -> String {
@@ -102,13 +169,28 @@ fn now_secs() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || s.len() > 128 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i.saturating_add(2))
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect()
+}
+
 /// First 8 hex digits of SHA-256(subject), for logs and audit details.
 pub(crate) fn subject_hint(subject: &str) -> String {
-    Sha256::digest(subject.as_bytes())
-        .iter()
-        .take(4)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(Sha256::digest(subject.as_bytes())
+        .get(..4)
+        .unwrap_or_default())
 }
 
 fn cookie_name(secure: bool) -> &'static str {
@@ -179,12 +261,12 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    const fn new(user_code: &'static str, reason: &'static str) -> Self {
+    pub(crate) const fn new(user_code: &'static str, reason: &'static str) -> Self {
         Self { user_code, reason }
     }
 }
 
-fn discovery_failure(e: DiscoveryError) -> Failure {
+pub(crate) fn discovery_failure(e: DiscoveryError) -> Failure {
     match e {
         DiscoveryError::Http(HttpError::Busy) => Failure::new("busy", "busy"),
         other => Failure::new("unavailable", other.code()),
@@ -192,20 +274,51 @@ fn discovery_failure(e: DiscoveryError) -> Failure {
 }
 
 fn token_failure(e: TokenError) -> Failure {
-    Failure::new("invalid_response", e.code())
+    match e {
+        TokenError::AuthTimeMissing => Failure::new("auth_time_missing", e.code()),
+        TokenError::AuthenticationNotFresh => Failure::new("not_fresh", e.code()),
+        _ => Failure::new("invalid_response", e.code()),
+    }
+}
+
+/// What a flow is started for.
+pub(crate) struct Begin {
+    pub intent: Intent,
+    pub return_to: String,
+    pub user_id: Option<i64>,
+    pub session_id: Option<i64>,
+    /// Sign-in: the hash of the session cookie the browser presented.
+    pub replaces: Option<Vec<u8>>,
+    /// Invite: the hash of the invite code.
+    pub invite: Option<Vec<u8>>,
+}
+
+impl Begin {
+    /// A flow bound to the signed-in account and session.
+    pub(crate) fn for_session(
+        intent: Intent,
+        return_to: &str,
+        user_id: i64,
+        session_id: i64,
+    ) -> Self {
+        Self {
+            intent,
+            return_to: return_to.to_string(),
+            user_id: Some(user_id),
+            session_id: Some(session_id),
+            replaces: None,
+            invite: None,
+        }
+    }
 }
 
 /// Builds the authorization URL and the transaction cookie.
-#[allow(clippy::too_many_arguments, reason = "the two entry points share it")]
 pub(crate) fn begin(
     state: &AppState,
     jar: PrivateCookieJar,
     provider: &Provider,
     meta: &Metadata,
-    intent: Intent,
-    return_to: String,
-    user_id: Option<i64>,
-    session_id: Option<i64>,
+    b: Begin,
 ) -> Result<(PrivateCookieJar, String), Failure> {
     let public = state
         .identity
@@ -214,19 +327,23 @@ pub(crate) fn begin(
         .as_ref()
         .ok_or(Failure::new("unavailable", "public_url_unset"))?;
     let txn = Transaction {
-        v: 1,
+        v: TXN_VERSION,
         id: random_b64(),
         provider_id: provider.id,
         slug: provider.slug.clone(),
         issuer: provider.issuer.clone(),
+        client_id: provider.client_id.clone(),
+        binding: provider.binding(),
         state: random_b64(),
         nonce: random_b64(),
         verifier: random_b64(),
-        return_to,
+        return_to: b.return_to,
         started: now_secs(),
-        intent,
-        user_id,
-        session_id,
+        intent: b.intent,
+        user_id: b.user_id,
+        session_id: b.session_id,
+        replaces: b.replaces.as_deref().map(hex),
+        invite: b.invite.as_deref().map(hex),
     };
     let mut url = meta.authorization_endpoint.clone();
     {
@@ -247,10 +364,26 @@ pub(crate) fn begin(
             .append_pair("nonce", &txn.nonce)
             .append_pair("code_challenge", &pkce_challenge(&txn.verifier))
             .append_pair("code_challenge_method", "S256");
-        if intent == Intent::Link {
-            // Linking must prove control of the identity now, not reuse
-            // whoever is signed in to the provider in this browser.
-            q.append_pair("prompt", "login").append_pair("max_age", "0");
+        if b.intent.fresh_auth() {
+            // Must prove control of the identity now, not reuse whoever is
+            // signed in to the provider in this browser.
+            match provider.preset.fresh_auth() {
+                presets::FreshAuth::Required => {
+                    q.append_pair("prompt", "login").append_pair("max_age", "0");
+                }
+                presets::FreshAuth::AccountChooser => {
+                    q.append_pair("prompt", "select_account")
+                        .append_pair("max_age", "0")
+                        .append_pair("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
+                }
+            }
+        }
+        // Google's account chooser hint; never a security control (the `hd`
+        // claim is checked on every token).
+        if provider.preset == Preset::Google
+            && let [domain] = provider.allowed_domains.as_slice()
+        {
+            q.append_pair("hd", domain);
         }
     }
     let value = serde_json::to_string(&txn).map_err(|_| Failure::new("unavailable", "encode"))?;
@@ -282,7 +415,7 @@ fn link_result(param: &str, code: &str) -> Response {
     Redirect::to(&format!("/account?{param}={code}")).into_response()
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 32
         && slug
@@ -322,17 +455,18 @@ pub async fn start(
         Ok(m) => m,
         Err(e) => return login_error(discovery_failure(e).user_code),
     };
-    let return_to = safe_return_to(q.return_to.as_deref());
-    match begin(
-        &state,
-        jar,
-        &provider,
-        &meta,
-        Intent::Login,
-        return_to,
-        None,
-        None,
-    ) {
+    // The navigation from the sign-in page is same-site, so the browser's
+    // session cookie (if any) is visible here, unlike on the callback.
+    let replaces = sessions::presented_hash(&state.sessions, &jar);
+    let b = Begin {
+        intent: Intent::Login,
+        return_to: safe_return_to(q.return_to.as_deref()),
+        user_id: None,
+        session_id: None,
+        replaces,
+        invite: None,
+    };
+    match begin(&state, jar, &provider, &meta, b) {
         Ok((jar, url)) => (jar, Redirect::to(&url)).into_response(),
         Err(f) => {
             warn!(provider = %provider.slug, reason = f.reason, "SSO start failed");
@@ -347,6 +481,17 @@ pub struct CallbackQuery {
     state: Option<String>,
     iss: Option<String>,
     error: Option<String>,
+}
+
+/// Where a failed flow sends the browser.
+fn failure_target(intent: Intent, code: &str) -> Response {
+    match intent {
+        Intent::Login | Intent::Invite => login_error(code),
+        Intent::Link | Intent::Reauth => link_result("sso_error", code),
+        Intent::Test => {
+            Redirect::to(&format!("/settings/sso?sso_test_error={code}")).into_response()
+        }
+    }
 }
 
 /// `GET /api/auth/oidc/{slug}/callback`.
@@ -380,13 +525,7 @@ pub async fn callback(
             && constant_time_eq::constant_time_eq(s.as_bytes(), txn.state.as_bytes())
     });
     let intent = txn.intent;
-    let bounce = |f: &Failure| -> Response {
-        match intent {
-            Intent::Login => login_error(f.user_code),
-            Intent::Link => link_result("sso_error", f.user_code),
-        }
-    };
-    if txn.v != 1
+    if txn.v != TXN_VERSION
         || txn.slug != slug
         || !(0..=TRANSACTION_LIFETIME_SECS).contains(&age)
         || !state_ok
@@ -395,10 +534,14 @@ pub async fn callback(
         // browser and provider, so it is not audited (it costs an attacker
         // nothing to send); it is logged.
         info!(provider = %slug, "SSO callback refused: expired, mismatched or forged state");
-        return (jar, bounce(&Failure::new("expired", "state"))).into_response();
+        return (jar, failure_target(intent, "expired")).into_response();
     }
 
-    let result = complete(&state, &txn, &q, &client).await;
+    // G9: one end-to-end deadline. Dropping the future on expiry rolls back
+    // any open database transaction.
+    let result = tokio::time::timeout(CALLBACK_DEADLINE, complete(&state, &txn, &q, &client))
+        .await
+        .unwrap_or(Err(Failure::new("unavailable", "deadline")));
     let provider_slug = txn.slug.as_str();
     match result {
         Ok(Done::SignedIn { token, method }) => {
@@ -408,13 +551,47 @@ pub async fn callback(
                 .add(state.sessions.cookie_for(method, token));
             (jar, Redirect::to(&txn.return_to)).into_response()
         }
-        Ok(Done::Linked) => (jar, link_result("sso_linked", provider_slug)).into_response(),
-        Err(f) => {
-            let (action, actor_id) = match intent {
-                Intent::Login => (Action::SsoLogin, None),
-                Intent::Link => (Action::SsoLink, txn.user_id),
+        Ok(Done::Linked { rotated }) => {
+            // The session that linked is replaced by a new id (privilege
+            // change), keeping its kind and expiry.
+            let jar = match rotated {
+                Some((token, expires_at)) => {
+                    jar.add(state.sessions.cookie_until(token, expires_at))
+                }
+                None => jar,
             };
-            let outcome = if matches!(f.user_code, "account_disabled" | "not_linked") {
+            (jar, link_result("sso_linked", provider_slug)).into_response()
+        }
+        Ok(Done::Reauthenticated) => (jar, Redirect::to(&txn.return_to)).into_response(),
+        Ok(Done::Tested(mut preview)) => {
+            let jar = match fit_preview(&mut preview) {
+                Ok(value) => jar.add(
+                    Cookie::build((TEST_RESULT_COOKIE, value))
+                        .http_only(true)
+                        .secure(secure)
+                        .same_site(SameSite::Lax)
+                        .path(TEST_RESULT_PATH)
+                        .max_age(time::Duration::seconds(TRANSACTION_LIFETIME_SECS))
+                        .build(),
+                ),
+                Err(_) => jar,
+            };
+            (
+                jar,
+                Redirect::to(&format!("/settings/sso?sso_test={provider_slug}")),
+            )
+                .into_response()
+        }
+        Err(f) => {
+            let actor_id = if intent == Intent::Login {
+                None
+            } else {
+                txn.user_id
+            };
+            let outcome = if matches!(
+                f.user_code,
+                "account_disabled" | "not_linked" | "organization_not_allowed" | "not_admin"
+            ) {
                 Outcome::Denied
             } else {
                 Outcome::Failure
@@ -428,7 +605,7 @@ pub async fn callback(
             audit::record_attempt(
                 &state.db,
                 audit::Event {
-                    action,
+                    action: intent.audit_action(),
                     outcome,
                     actor: &actor,
                     client: &client,
@@ -442,14 +619,90 @@ pub async fn callback(
             )
             .await;
             warn!(provider = %provider_slug, reason = f.reason, intent = ?intent, "SSO callback failed");
-            (jar, bounce(&f)).into_response()
+            (jar, failure_target(intent, f.user_code)).into_response()
+        }
+    }
+}
+
+/// One list claim in the test preview: its state, count and a few values.
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct ListPreview {
+    pub state: String,
+    pub count: usize,
+    pub sample: Vec<String>,
+}
+
+impl From<&ClaimList> for ListPreview {
+    fn from(l: &ClaimList) -> Self {
+        Self {
+            state: l.state.as_str().to_string(),
+            count: l.values.len(),
+            sample: l
+                .values
+                .iter()
+                .take(PREVIEW_VALUES)
+                .map(|v| sessions::truncate(v, PREVIEW_VALUE_LEN))
+                .collect(),
+        }
+    }
+}
+
+/// What an administrator's test sign-in found: only the mapped fields,
+/// never the token or the full claim set.
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct Preview {
+    pub provider: String,
+    pub preset: String,
+    pub issuer: String,
+    /// The identity key Checkgate would link (the administrator's own).
+    pub identity_key: String,
+    pub tenant: Option<String>,
+    pub hosted_domain: Option<String>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub groups: ListPreview,
+    pub roles: ListPreview,
+    /// `yours`, `another_account` or `none`.
+    pub linked: String,
+    /// The provider is now verified for enforcement.
+    pub verified: bool,
+}
+
+/// Largest serialized preview kept in the cookie; encryption and base64
+/// add about a third, and browsers drop cookies over 4 KiB (review F12).
+const MAX_PREVIEW_JSON: usize = 2400;
+
+/// The preview as JSON, with list samples trimmed until it fits.
+fn fit_preview(preview: &mut Preview) -> Result<String, serde_json::Error> {
+    loop {
+        let json = serde_json::to_string(preview)?;
+        if json.len() <= MAX_PREVIEW_JSON {
+            return Ok(json);
+        }
+        let longest = if preview.groups.sample.len() >= preview.roles.sample.len() {
+            &mut preview.groups.sample
+        } else {
+            &mut preview.roles.sample
+        };
+        if longest.pop().is_none() {
+            // Only the bounded scalar fields are left.
+            preview.email = None;
+            preview.name = None;
+            return serde_json::to_string(preview);
         }
     }
 }
 
 enum Done {
-    SignedIn { token: String, method: AuthMethod },
-    Linked,
+    SignedIn {
+        token: String,
+        method: AuthMethod,
+    },
+    Linked {
+        rotated: Option<(String, time::OffsetDateTime)>,
+    },
+    Reauthenticated,
+    Tested(Box<Preview>),
 }
 
 #[derive(Deserialize)]
@@ -503,10 +756,20 @@ async fn complete(
         .filter(|c| !c.is_empty() && c.len() <= MAX_CODE_LEN)
         .ok_or(Failure::new("invalid_response", "missing_code"))?;
 
+    // The provider must still be what the transaction started with: an
+    // administrator's change in between (issuer, client, preset, identity
+    // key, tenant or domain rules, algorithms) ends the sign-in. A test
+    // sign-in may run before the provider is enabled.
     let provider = providers::by_id(&state.db, txn.provider_id)
         .await
         .map_err(|_| Failure::new("unavailable", "db"))?
-        .filter(|p| p.enabled && p.issuer == txn.issuer && p.slug == txn.slug)
+        .filter(|p| {
+            (p.enabled || txn.intent == Intent::Test)
+                && p.issuer == txn.issuer
+                && p.slug == txn.slug
+                && p.client_id == txn.client_id
+                && p.binding() == txn.binding
+        })
         .ok_or(Failure::new("unavailable", "provider_changed"))?;
     let meta = state
         .identity
@@ -574,7 +837,13 @@ async fn complete(
     let resp = state
         .identity
         .http
-        .post_form(&meta.token_endpoint, &form, basic, MAX_TOKEN_RESPONSE)
+        .post_form(
+            &meta.token_endpoint,
+            &form,
+            basic,
+            MAX_TOKEN_RESPONSE,
+            meta.reach,
+        )
         .await
         .map_err(|e| match e {
             HttpError::Busy => Failure::new("busy", "busy"),
@@ -593,10 +862,13 @@ async fn complete(
         .ok_or(Failure::new("invalid_response", "id_token_missing"))?;
 
     let mut claims = verify_id_token(state, &provider, &meta, &id_token, txn).await?;
+    // The preset's identity key, tenant and domain rules (M2).
+    let derived = presets::derive(&provider.claim_rules(), &claims.subject, &claims.extra)
+        .map_err(|e| Failure::new(e.user_code(), e.code()))?;
     if provider.userinfo
         && let (Some(endpoint), Some(access)) = (&meta.userinfo_endpoint, &tokens.access_token)
     {
-        apply_userinfo(state, endpoint, access, &mut claims).await?;
+        apply_userinfo(state, endpoint, access, &mut claims, &meta).await?;
     }
     drop(tokens.access_token);
 
@@ -612,9 +884,47 @@ async fn complete(
         return Err(Failure::new("expired", "transaction_replayed"));
     }
 
+    // Database admission: the transaction below waits for a sign-in slot
+    // (bounded by the callback deadline), never for the whole pool.
+    let _db_slot = state
+        .identity
+        .db_permit()
+        .await
+        .ok_or(Failure::new("busy", "db_busy"))?;
+    let ctx = Ctx {
+        state,
+        provider: &provider,
+        claims: &claims,
+        derived: &derived,
+        txn,
+        client,
+    };
     match txn.intent {
-        Intent::Login => sign_in(state, &provider, &claims, client).await,
-        Intent::Link => link(state, &provider, &claims, txn, client).await,
+        Intent::Login => sign_in(&ctx).await,
+        Intent::Link => link(&ctx).await,
+        Intent::Reauth => reauthenticate(&ctx).await,
+        Intent::Test => test_result(&ctx).await,
+        Intent::Invite => redeem_invite(&ctx).await,
+    }
+}
+
+/// Everything the final step of a flow needs.
+struct Ctx<'a> {
+    state: &'a AppState,
+    provider: &'a Provider,
+    claims: &'a IdClaims,
+    derived: &'a Derived,
+    txn: &'a Transaction,
+    client: &'a ClientInfo,
+}
+
+impl Ctx<'_> {
+    fn key(&self) -> &str {
+        &self.derived.subject_key
+    }
+
+    fn strategy(&self) -> &'static str {
+        self.provider.subject_strategy.as_str()
     }
 }
 
@@ -630,7 +940,7 @@ async fn verify_id_token(
     let identity = &state.identity;
     let keys = identity
         .cache
-        .keys(&identity.http, &key, &meta.jwks_uri, false)
+        .keys(&identity.http, &key, &meta.jwks_uri, meta.reach, false)
         .await
         .map_err(discovery_failure)?;
     let jwk = match jose::select_key(&keys, alg, kid.as_deref()) {
@@ -639,7 +949,7 @@ async fn verify_id_token(
             // A rotated key: refresh once (rate-limited per provider).
             let keys = identity
                 .cache
-                .keys(&identity.http, &key, &meta.jwks_uri, true)
+                .keys(&identity.http, &key, &meta.jwks_uri, meta.reach, true)
                 .await
                 .map_err(discovery_failure)?;
             jose::select_key(&keys, alg, kid.as_deref())
@@ -649,18 +959,21 @@ async fn verify_id_token(
         Err(e) => return Err(token_failure(e)),
     };
     let skew = i64::try_from(identity.cfg.clock_skew.as_secs()).unwrap_or(0);
+    let issuers = provider.issuer_aliases();
     jose::verify(
         id_token,
         alg,
         &jwk,
         &jose::Expected {
-            issuer: &provider.issuer,
+            issuers: &issuers,
             client_id: &provider.client_id,
             nonce: &txn.nonce,
             transaction_started: txn.started,
             now: now_secs(),
             skew,
-            authenticated_after: (txn.intent == Intent::Link).then_some(txn.started),
+            authenticated_after: (txn.intent.fresh_auth()
+                && provider.preset.fresh_auth() == presets::FreshAuth::Required)
+                .then_some(txn.started),
         },
     )
     .map_err(token_failure)
@@ -681,11 +994,12 @@ async fn apply_userinfo(
     endpoint: &reqwest::Url,
     access_token: &str,
     claims: &mut IdClaims,
+    meta: &Metadata,
 ) -> Result<(), Failure> {
     let resp = state
         .identity
         .http
-        .get(endpoint, Some(access_token), MAX_USERINFO)
+        .get(endpoint, Some(access_token), MAX_USERINFO, meta.reach)
         .await
         .map_err(|e| Failure::new("unavailable", e.code()))?;
     if resp.status != 200 {
@@ -738,53 +1052,55 @@ async fn lock_provider(conn: &mut sqlx::PgConnection, provider: &Provider) -> Re
     Ok(())
 }
 
-async fn sign_in(
-    state: &AppState,
-    provider: &Provider,
-    claims: &IdClaims,
-    client: &ClientInfo,
-) -> Result<Done, Failure> {
+fn start_failure(e: StartError) -> Failure {
+    match e {
+        StartError::Disabled => Failure::new("account_disabled", "account_disabled"),
+        StartError::Changed => Failure::new("not_linked", "account_changed"),
+        StartError::Db(e) => db_failure(&e),
+    }
+}
+
+async fn sign_in(c: &Ctx<'_>) -> Result<Done, Failure> {
+    let (state, provider) = (c.state, c.provider);
     let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
     lock_provider(&mut tx, provider).await?;
     let linked: Option<(i64, i64, String)> = sqlx::query_as(
         "SELECT i.id, u.id, u.email FROM user_identities i JOIN users u ON u.id = i.user_id \
-         WHERE i.issuer = $1 AND i.subject = $2 AND i.provider_id = $3 FOR UPDATE OF i",
+         WHERE i.issuer = $1 AND i.subject = $2 AND i.provider_id = $3 \
+           AND i.subject_strategy = $4 FOR UPDATE OF i",
     )
     .bind(&provider.issuer)
-    .bind(&claims.subject)
+    .bind(c.key())
     .bind(provider.id)
+    .bind(c.strategy())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
     let Some((identity_id, user_id, email)) = linked else {
-        info!(provider = %provider.slug, subject = %subject_hint(&claims.subject),
+        info!(provider = %provider.slug, subject = %subject_hint(c.key()),
             "SSO sign-in refused: identity not linked to an account");
         return Err(Failure::new("not_linked", "not_linked"));
     };
     let method = AuthMethod::Oidc {
         provider_id: provider.id,
     };
-    // An empty jar: the presented session (if any) is not visible on this
-    // cross-site navigation (SameSite=Strict), and is not replaced.
-    let empty = PrivateCookieJar::new(state.session_key.clone());
+    // The browser's previous session (seen at the start) ends with this
+    // sign-in, as with a password sign-in (M1b L-5).
+    let replaces = c.txn.replaces.as_deref().and_then(unhex);
     let session = start_session(
         &mut tx,
         state,
-        &empty,
+        replaces.as_deref(),
         user_id,
         &email,
         method,
         Action::SsoLogin,
-        client,
+        c.client,
         None,
         Some(serde_json::json!({ "provider": provider.slug })),
     )
     .await
-    .map_err(|e| match e {
-        StartError::Disabled => Failure::new("account_disabled", "account_disabled"),
-        StartError::Changed => Failure::new("not_linked", "account_changed"),
-        StartError::Db(e) => db_failure(&e),
-    })?;
+    .map_err(start_failure)?;
     sqlx::query("UPDATE user_identities SET last_login_at = NOW() WHERE id = $1")
         .bind(identity_id)
         .execute(&mut *tx)
@@ -798,17 +1114,14 @@ async fn sign_in(
     })
 }
 
-async fn link(
-    state: &AppState,
-    provider: &Provider,
-    claims: &IdClaims,
+/// The account and session of an account-bound flow, still valid now.
+async fn live_session(
+    tx: &mut sqlx::PgConnection,
     txn: &Transaction,
-    client: &ClientInfo,
-) -> Result<Done, Failure> {
+) -> Result<(i64, i64, String), Failure> {
     let (Some(user_id), Some(session_id)) = (txn.user_id, txn.session_id) else {
-        return Err(Failure::new("expired", "link_without_session"));
+        return Err(Failure::new("expired", "flow_without_session"));
     };
-    let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
     // Serializes concurrent links (and disables) of this account.
     let account: Option<(String, bool)> =
         sqlx::query_as("SELECT email, disabled_at IS NULL FROM users WHERE id = $1 FOR UPDATE")
@@ -821,7 +1134,6 @@ async fn link(
         Some((_, false)) => return Err(Failure::new("account_disabled", "account_disabled")),
         None => return Err(Failure::new("session_ended", "account_deleted")),
     };
-    // The session that started the link must still be valid now.
     let live: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM user_sessions s JOIN users u ON u.id = s.user_id \
           WHERE s.id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL AND s.expires_at > NOW() \
@@ -836,32 +1148,41 @@ async fn link(
     if !live {
         return Err(Failure::new("session_ended", "session_ended"));
     }
+    Ok((user_id, session_id, email))
+}
+
+async fn link(c: &Ctx<'_>) -> Result<Done, Failure> {
+    let (state, provider) = (c.state, c.provider);
+    let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
+    let (user_id, session_id, email) = live_session(&mut tx, c.txn).await?;
     lock_provider(&mut tx, provider).await?;
     let owner: Option<i64> = sqlx::query_scalar(
         "SELECT user_id FROM user_identities WHERE issuer = $1 AND subject = $2",
     )
     .bind(&provider.issuer)
-    .bind(&claims.subject)
+    .bind(c.key())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
     match owner {
         Some(owner) if owner == user_id => {
             tx.commit().await.map_err(|e| db_failure(&e))?;
-            return Ok(Done::Linked);
+            return Ok(Done::Linked { rotated: None });
         }
         Some(_) => return Err(Failure::new("already_linked", "identity_linked_elsewhere")),
         None => {}
     }
     let inserted = sqlx::query(
-        "INSERT INTO user_identities (user_id, provider_id, issuer, subject, email_at_link) \
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        "INSERT INTO user_identities \
+             (user_id, provider_id, issuer, subject, email_at_link, subject_strategy) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
     .bind(provider.id)
     .bind(&provider.issuer)
-    .bind(&claims.subject)
-    .bind(claims.email.as_deref())
+    .bind(c.key())
+    .bind(c.claims.email.as_deref())
+    .bind(c.strategy())
     .execute(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
@@ -870,6 +1191,12 @@ async fn link(
         // concurrent link won).
         return Err(Failure::new("link_conflict", "link_conflict"));
     }
+    // A new sign-in method is a privilege change: the linking session gets
+    // a new id (M1b deviation 04 §3, resolved in M2).
+    let rotated = sessions::rotate(&mut tx, user_id, session_id, c.client)
+        .await
+        .map_err(|e| db_failure(&e))?
+        .ok_or(Failure::new("session_ended", "session_ended"))?;
     let actor = audit::Actor {
         user_id: Some(user_id),
         display: Some(email),
@@ -882,12 +1209,13 @@ async fn link(
             action: Action::SsoLink,
             outcome: Outcome::Success,
             actor: &actor,
-            client,
+            client: c.client,
             target_type: Some("identity_provider"),
             target_id: Some(provider.id.to_string()),
             details: Some(serde_json::json!({
                 "provider": provider.slug,
-                "subject_hint": subject_hint(&claims.subject),
+                "subject_hint": subject_hint(c.key()),
+                "session_rotated_to": rotated.0.id,
             })),
         },
     )
@@ -895,7 +1223,299 @@ async fn link(
     .map_err(|e| db_failure(&e))?;
     tx.commit().await.map_err(|e| db_failure(&e))?;
     info!(user_id, provider = %provider.slug, "Identity linked");
-    Ok(Done::Linked)
+    Ok(Done::Linked {
+        rotated: Some((rotated.0.token, rotated.1)),
+    })
+}
+
+async fn reauthenticate(c: &Ctx<'_>) -> Result<Done, Failure> {
+    let (state, provider) = (c.state, c.provider);
+    let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
+    let (user_id, session_id, email) = live_session(&mut tx, c.txn).await?;
+    lock_provider(&mut tx, provider).await?;
+    // Only the account's own linked identity proves it is the same person.
+    let owner: Option<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM user_identities \
+         WHERE issuer = $1 AND subject = $2 AND provider_id = $3 AND subject_strategy = $4",
+    )
+    .bind(&provider.issuer)
+    .bind(c.key())
+    .bind(provider.id)
+    .bind(c.strategy())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    if owner != Some(user_id) {
+        return Err(Failure::new("not_linked", "reauth_other_identity"));
+    }
+    // Google cannot be asked for a new sign-in: only an `auth_time` from
+    // this flow proves one (review F4). Without it, nothing counts as
+    // recent.
+    if provider.preset.fresh_auth() == presets::FreshAuth::AccountChooser {
+        let skew = i64::try_from(state.identity.cfg.clock_skew.as_secs()).unwrap_or(0);
+        let fresh = c
+            .claims
+            .auth_time
+            .is_some_and(|t| t >= c.txn.started.saturating_sub(skew));
+        if !fresh {
+            return Err(Failure::new("not_fresh", "reauth_not_fresh"));
+        }
+    }
+    sqlx::query(
+        "UPDATE user_sessions SET reauthenticated_at = NOW() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    let actor = audit::Actor {
+        user_id: Some(user_id),
+        display: Some(email),
+        auth_method: Some("session"),
+        credential_id: Some(session_id),
+    };
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::Reauthenticate,
+            outcome: Outcome::Success,
+            actor: &actor,
+            client: c.client,
+            target_type: Some("session"),
+            target_id: Some(session_id.to_string()),
+            details: Some(serde_json::json!({ "method": "sso", "provider": provider.slug })),
+        },
+    )
+    .await
+    .map_err(|e| db_failure(&e))?;
+    tx.commit().await.map_err(|e| db_failure(&e))?;
+    Ok(Done::Reauthenticated)
+}
+
+async fn test_result(c: &Ctx<'_>) -> Result<Done, Failure> {
+    let (state, provider) = (c.state, c.provider);
+    let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
+    let (user_id, session_id, email) = live_session(&mut tx, c.txn).await?;
+    let admin: bool = sqlx::query_scalar("SELECT role = 'admin' FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db_failure(&e))?;
+    if !admin {
+        return Err(Failure::new("not_admin", "not_admin"));
+    }
+    let owner: Option<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM user_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(&provider.issuer)
+    .bind(c.key())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    let linked = match owner {
+        Some(o) if o == user_id => "yours",
+        Some(_) => "another_account",
+        None => "none",
+    };
+    // Verified only if nothing changed since the provider was loaded.
+    let verified = sqlx::query(
+        "UPDATE identity_providers SET verified_at = GREATEST(NOW(), updated_at) \
+         WHERE id = $1 AND updated_at = $2",
+    )
+    .bind(provider.id)
+    .bind(provider.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?
+    .rows_affected()
+        > 0;
+    let preview = Preview {
+        provider: provider.slug.clone(),
+        preset: provider.preset.as_str().to_string(),
+        issuer: provider.issuer.clone(),
+        identity_key: c.derived.subject_key.clone(),
+        tenant: c.derived.tenant.clone(),
+        hosted_domain: c.derived.hosted_domain.clone(),
+        email: c.claims.email.clone(),
+        name: c.claims.name.clone(),
+        groups: ListPreview::from(&c.derived.groups),
+        roles: ListPreview::from(&c.derived.roles),
+        linked: linked.to_string(),
+        verified,
+    };
+    let actor = audit::Actor {
+        user_id: Some(user_id),
+        display: Some(email),
+        auth_method: Some("session"),
+        credential_id: Some(session_id),
+    };
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::IdpTestSignIn,
+            outcome: Outcome::Success,
+            actor: &actor,
+            client: c.client,
+            target_type: Some("identity_provider"),
+            target_id: Some(provider.id.to_string()),
+            details: Some(serde_json::json!({
+                "provider": provider.slug,
+                "verified": verified,
+                "groups": c.derived.groups.state.as_str(),
+                "roles": c.derived.roles.state.as_str(),
+            })),
+        },
+    )
+    .await
+    .map_err(|e| db_failure(&e))?;
+    tx.commit().await.map_err(|e| db_failure(&e))?;
+    info!(user_id, provider = %provider.slug, verified, "Test sign-in completed");
+    Ok(Done::Tested(Box::new(preview)))
+}
+
+async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
+    let (state, provider) = (c.state, c.provider);
+    let (Some(user_id), Some(invite)) = (c.txn.user_id, c.txn.invite.as_deref().and_then(unhex))
+    else {
+        return Err(Failure::new("invite_invalid", "invite_missing"));
+    };
+    let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
+    // Lock order: the account, then its invite (as create_invite does).
+    let account: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NULL FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| db_failure(&e))?;
+    match account {
+        Some(true) => {}
+        Some(false) => return Err(Failure::new("account_disabled", "account_disabled")),
+        None => return Err(Failure::new("invite_invalid", "account_deleted")),
+    }
+    let row: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT user_id, used_at IS NULL AND expires_at > NOW() FROM sso_link_invites \
+         WHERE token_hash = $1 FOR UPDATE",
+    )
+    .bind(&invite)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    if row != Some((user_id, true)) {
+        return Err(Failure::new("invite_invalid", "invite_used_or_expired"));
+    }
+    lock_provider(&mut tx, provider).await?;
+    let owner: Option<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM user_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(&provider.issuer)
+    .bind(c.key())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    let mut replaced = false;
+    match owner {
+        Some(o) if o != user_id => {
+            return Err(Failure::new("already_linked", "identity_linked_elsewhere"));
+        }
+        Some(_) => {}
+        None => {
+            // An administrator vouched for this person: an identity the
+            // account already has at this provider (for example one that was
+            // recreated at the provider) is replaced, its sessions end, and
+            // the audit event says so (review F3).
+            let old: Option<i64> = sqlx::query_scalar(
+                "DELETE FROM user_identities WHERE user_id = $1 AND provider_id = $2 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(provider.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| db_failure(&e))?;
+            if old.is_some() {
+                replaced = true;
+                sqlx::query(
+                    "UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = $3 \
+                     WHERE user_id = $1 AND provider_id = $2 AND revoked_at IS NULL",
+                )
+                .bind(user_id)
+                .bind(provider.id)
+                .bind(sessions::RevokeReason::IdentityUnlinked.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| db_failure(&e))?;
+            }
+            let inserted = sqlx::query(
+                "INSERT INTO user_identities \
+                     (user_id, provider_id, issuer, subject, email_at_link, subject_strategy) \
+                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+            )
+            .bind(user_id)
+            .bind(provider.id)
+            .bind(&provider.issuer)
+            .bind(c.key())
+            .bind(c.claims.email.as_deref())
+            .bind(c.strategy())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_failure(&e))?;
+            if inserted.rows_affected() == 0 {
+                return Err(Failure::new("link_conflict", "link_conflict"));
+            }
+        }
+    }
+    sqlx::query("UPDATE sso_link_invites SET used_at = NOW() WHERE token_hash = $1")
+        .bind(&invite)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db_failure(&e))?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| db_failure(&e))?;
+    let email = email.ok_or(Failure::new("invite_invalid", "account_deleted"))?;
+    let method = AuthMethod::Oidc {
+        provider_id: provider.id,
+    };
+    let replaces = c.txn.replaces.as_deref().and_then(unhex);
+    let session = start_session(
+        &mut tx,
+        state,
+        replaces.as_deref(),
+        user_id,
+        &email,
+        method,
+        Action::SsoInviteRedeem,
+        c.client,
+        None,
+        Some(serde_json::json!({
+            "provider": provider.slug,
+            "subject_hint": subject_hint(c.key()),
+            "replaced_identity": replaced,
+        })),
+    )
+    .await
+    .map_err(start_failure)?;
+    sqlx::query(
+        "UPDATE user_identities SET last_login_at = NOW() WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(&provider.issuer)
+    .bind(c.key())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    tx.commit().await.map_err(|e| db_failure(&e))?;
+    if replaced {
+        // Streams of the replaced identity's sessions close on every
+        // instance now, not at the next periodic recheck.
+        crate::api::account::signal_recheck(state, user_id).await;
+    }
+    info!(user_id, provider = %provider.slug, replaced, "Link invite redeemed");
+    Ok(Done::SignedIn {
+        token: session.token,
+        method,
+    })
 }
 
 #[cfg(test)]
@@ -969,6 +1589,50 @@ mod tests {
             assert!(!valid_slug(bad), "{bad}");
         }
         assert_eq!(subject_hint("user-1").len(), 8);
+    }
+
+    #[test]
+    fn worst_case_preview_fits_a_cookie() {
+        let list = || ListPreview {
+            state: "present".into(),
+            count: 200,
+            sample: (0..PREVIEW_VALUES)
+                .map(|i| format!("{i}{}", "\"".repeat(63)))
+                .collect(),
+        };
+        let mut p = Preview {
+            provider: "x".repeat(32),
+            preset: "generic".into(),
+            issuer: "https://".to_string() + &"i".repeat(504),
+            identity_key: "s".repeat(255),
+            tenant: Some("t".repeat(36)),
+            hosted_domain: Some("d".repeat(253)),
+            email: Some("e".repeat(320)),
+            name: Some("n".repeat(200)),
+            groups: list(),
+            roles: list(),
+            linked: "another_account".into(),
+            verified: true,
+        };
+        let json = fit_preview(&mut p).unwrap();
+        assert!(json.len() <= MAX_PREVIEW_JSON, "{}", json.len());
+    }
+
+    #[test]
+    fn hex_round_trip_and_bounds() {
+        let h = Sha256::digest(b"x");
+        assert_eq!(unhex(&hex(&h)).unwrap(), h.to_vec());
+        assert!(unhex("abc").is_none());
+        assert!(unhex("zz").is_none());
+        assert!(unhex(&"a".repeat(130)).is_none());
+    }
+
+    #[test]
+    fn only_plain_sign_in_skips_fresh_authentication() {
+        assert!(!Intent::Login.fresh_auth());
+        for i in [Intent::Link, Intent::Reauth, Intent::Test, Intent::Invite] {
+            assert!(i.fresh_auth(), "{i:?}");
+        }
     }
 
     #[test]

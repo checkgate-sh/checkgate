@@ -174,14 +174,27 @@ pub(crate) fn hash_token(token: &str) -> String {
 /// if the token doesn't match any live (non-expired) token of an enabled
 /// account — a normal "not a PAT" outcome, not an error. Returns `Err` only
 /// on genuine DB failure.
+///
+/// While single sign-on is required (M2, decision D-10), a token is also
+/// refused (fail closed) once it is older than `sso_policy.pat_max_days`
+/// (counted from when enforcement was turned on for tokens created before
+/// it, so a token that never expires gets a 90-day transition), or unused
+/// for `pat_idle_days`. The check is in the same indexed query, joined to the
+/// one-row policy table: no extra round trip.
 async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentity>, ()> {
     let hash = hash_token(token);
     let row = sqlx::query(
         "SELECT pat.id, pat.scope, pat.expires_at, pat.last_used_at, \
                 u.id AS user_id, u.email, u.name, u.role \
          FROM personal_access_tokens pat JOIN users u ON u.id = pat.user_id \
+         LEFT JOIN sso_policy p ON p.mode = 'required' \
          WHERE pat.token_hash = $1 AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) \
-           AND u.disabled_at IS NULL",
+           AND u.disabled_at IS NULL \
+           AND (p.mode IS NULL OR ( \
+                COALESCE(pat.last_used_at, pat.created_at) \
+                    > NOW() - make_interval(days => p.pat_idle_days) \
+            AND GREATEST(pat.created_at, COALESCE(p.enforced_since, pat.created_at)) \
+                    + make_interval(days => p.pat_max_days) > NOW()))",
     )
     .bind(&hash)
     .fetch_optional(db)

@@ -3,9 +3,10 @@
 //!
 //! - `GET    /api/account/identities`        the caller's linked identities
 //! - `POST   /api/account/identities/link`   start linking: `{ provider, password? }`
-//!   → `{ authorize_url }`. Needs a sign-in within the last five minutes, or
-//!   the account password (checked under the sign-in lockout limits). The
-//!   provider is asked to authenticate again (`prompt=login`).
+//!   → `{ authorize_url }`. Needs a password sign-in or a re-authentication
+//!   within the last five minutes, or the account password (checked under
+//!   the sign-in lockout limits). The provider is asked to authenticate
+//!   again (`prompt=login`).
 //! - `DELETE /api/account/identities/{id}`   unlink; ends the sessions that
 //!   identity signed in
 
@@ -27,7 +28,7 @@ use crate::sessions::{ClientInfo, RevokeReason};
 use crate::state::AppState;
 
 /// A sign-in at most this old counts as recent for linking.
-const RECENT_SIGN_IN_SECS: i64 = 300;
+pub(crate) const RECENT_SIGN_IN_SECS: i64 = 300;
 const PASSWORD_MAX: usize = 1024;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -112,13 +113,15 @@ pub async fn start_link(
         .map_err(|s| fail(s, "Sign in to the dashboard to link a sign-in method."))?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
 
-    // Recent authentication: a fresh password sign-in, or the password now.
-    // A recent SSO sign-in does not count: it may have been silent (an
-    // existing provider session) and proves nothing about who is at the
-    // keyboard (review L-4).
+    // Recent authentication: a fresh password sign-in, a re-authentication
+    // in this session (password, or the provider with prompt=login; M2), or
+    // the password now. A recent SSO sign-in does not count: it may have
+    // been silent (an existing provider session) and proves nothing about
+    // who is at the keyboard (review L-4).
     let recent: bool = sqlx::query_scalar(
-        "SELECT created_at > NOW() - $2 * interval '1 second' \
-                AND auth_method IN ('password', 'setup') \
+        "SELECT (created_at > NOW() - $2 * interval '1 second' \
+                 AND auth_method IN ('password', 'setup', 'break_glass')) \
+             OR COALESCE(reauthenticated_at > NOW() - $2 * interval '1 second', false) \
          FROM user_sessions WHERE id = $1",
     )
     .bind(session_id)
@@ -128,13 +131,45 @@ pub async fn start_link(
     .map_err(internal("Failed to read session age"))?
     .unwrap_or(false);
     if !recent {
+        // While single sign-on is required, only an emergency administrator
+        // confirms with a password; everyone else re-authenticates at their
+        // provider first (POST /api/account/reauthenticate/sso).
+        let sso_required = super::policy::current(&state.db)
+            .await
+            .map_err(internal("Failed to read the sign-in policy"))?
+            .required();
+        let emergency: bool =
+            sqlx::query_scalar("SELECT emergency_access FROM users WHERE id = $1")
+                .bind(claims.user_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(internal("Failed to read the account"))?
+                .unwrap_or(false);
+        if sso_required && !emergency {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "Confirm it is you with your sign-in provider first.",
+                    "code": "reauthentication_required",
+                })),
+            ));
+        }
         let Some(password) = req.password.as_deref().filter(|p| !p.is_empty()) else {
             return Err(fail(
                 StatusCode::UNAUTHORIZED,
                 "Enter your password to confirm it is you.",
             ));
         };
-        verify_current_password(&state, &claims, session_id, &client, ip, password).await?;
+        verify_current_password(
+            &state,
+            &claims,
+            session_id,
+            &client,
+            ip,
+            password,
+            Action::SsoLink,
+        )
+        .await?;
     }
 
     let provider = providers::by_slug(&state.db, &req.provider)
@@ -179,10 +214,7 @@ pub async fn start_link(
         jar,
         &provider,
         &meta,
-        Intent::Link,
-        "/account".to_string(),
-        Some(claims.user_id),
-        Some(session_id),
+        flow::Begin::for_session(Intent::Link, "/account", claims.user_id, session_id),
     )
     .map_err(|f| {
         warn!(reason = f.reason, "Link start failed");
@@ -195,13 +227,14 @@ pub async fn start_link(
 }
 
 /// The account password, under the same lockout counters as sign-in.
-async fn verify_current_password(
+pub(crate) async fn verify_current_password(
     state: &AppState,
     claims: &crate::auth::SessionClaims,
     session_id: i64,
     client: &ClientInfo,
     ip: std::net::IpAddr,
     password: &str,
+    action: Action,
 ) -> Result<(), ApiError> {
     use crate::api::session as s;
     let key = crate::rate_limit::rate_key(ip).to_string();
@@ -233,7 +266,7 @@ async fn verify_current_password(
         audit::record_attempt(
             &state.db,
             audit::Event {
-                action: Action::SsoLink,
+                action,
                 outcome: Outcome::Failure,
                 actor: &user_actor(claims, session_id),
                 client,
@@ -268,13 +301,23 @@ pub async fn unlink(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    // Policy first (lock order: policy row, then account), so a concurrent
+    // change of enforcement or emergency access is seen.
+    let sso_required = super::policy::lock_shared(&mut tx)
+        .await
+        .map_err(internal("Failed to read the sign-in policy"))?
+        .required();
     // Lock the account: a concurrent link or unlink waits.
-    let has_password: Option<bool> =
-        sqlx::query_scalar("SELECT password_hash IS NOT NULL FROM users WHERE id = $1 FOR UPDATE")
-            .bind(claims.user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal("Failed to lock account"))?;
+    let account: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT password_hash IS NOT NULL, emergency_access FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(claims.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal("Failed to lock account"))?;
+    // While single sign-on is required, a password is a way in only for an
+    // emergency administrator.
+    let has_password = account.map(|(pw, emergency)| pw && (!sso_required || emergency));
     // The account keeps a way to sign in: its password, or another identity
     // at an enabled provider (an identity at a disabled provider is not one;
     // unlinking it removes nothing usable).
@@ -297,7 +340,11 @@ pub async fn unlink(
     if has_password != Some(true) && enabled && other_usable == 0 {
         return Err(fail(
             StatusCode::CONFLICT,
-            "This is your only way to sign in. Set a password or link another sign-in method first.",
+            if sso_required {
+                "This is your only way to sign in: this workspace requires single sign-on. Link another sign-in method first."
+            } else {
+                "This is your only way to sign in. Set a password or link another sign-in method first."
+            },
         ));
     }
     sqlx::query("DELETE FROM user_identities WHERE id = $1 AND user_id = $2")

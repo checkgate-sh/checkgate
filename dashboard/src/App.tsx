@@ -15,6 +15,7 @@ import Segments from './pages/Segments'
 import Users from './pages/Users'
 import Account from './pages/Account'
 import Settings from './pages/Settings'
+import { InviteRedeem } from './pages/SsoAdmin'
 import Environments from './pages/Environments'
 import EnvironmentDiff from './pages/EnvironmentDiff'
 import ChangeRequests from './pages/ChangeRequests'
@@ -88,6 +89,9 @@ export default function App() {
         }
       />
 
+      {/* A single-use single sign-on invite (the code is in the fragment). */}
+      <Route path="/sso-invite" element={<InviteRedeem />} />
+
       {/* Protected app routes */}
       <Route
         path="/*"
@@ -118,6 +122,7 @@ export default function App() {
                     <Route path="/projects/:projectId" element={<ProjectSettings />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/settings" element={<Settings />} />
+                    <Route path="/settings/sso" element={<Settings />} />
                     <Route path="/account" element={<Account />} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
