@@ -34,6 +34,10 @@ export interface ApiUser {
   disabled_at?: string | null
   /** Live dashboard sessions. */
   active_sessions?: number
+  /** May sign in with a password while single sign-on is required. */
+  emergency_access?: boolean
+  /** Identities linked at enabled providers. */
+  sso_identities?: number
 }
 
 /** A live dashboard session. Never carries the secret in the cookie. */
@@ -48,6 +52,24 @@ export interface SessionInfo {
   user_agent: string | null
   /** The session of the browser making the request. */
   current: boolean
+}
+
+/** An error the server explained: its message, and a stable code when it sent one. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly blockers?: string[],
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+/** The stable code of an error from the server, if any. */
+export function errorCode(err: unknown): string | undefined {
+  return err instanceof ApiError ? err.code : undefined
 }
 
 function baseUrl(): string {
@@ -72,8 +94,8 @@ async function requestRaw<T>(path: string, init?: RequestInit): Promise<{ status
   if (!res.ok) {
     const text = await res.text().catch(() => '')
     try {
-      const json = JSON.parse(text) as { error?: string }
-      if (json.error) throw new Error(json.error)
+      const json = JSON.parse(text) as { error?: string; code?: string; blockers?: string[] }
+      if (json.error) throw new ApiError(json.error, res.status, json.code, json.blockers)
     } catch (e) {
       if (e instanceof SyntaxError === false) throw e
     }
@@ -475,12 +497,43 @@ export interface SsoButton {
   name: string
 }
 
+export type PresetName = 'kanidm' | 'keycloak' | 'entra' | 'okta' | 'google' | 'generic'
+/** `verified`: tested in CI against the real provider; `unverified`: simulated only; `standard`: generic. */
+export type Compatibility = 'verified' | 'unverified' | 'standard'
+
+/** A provider preset, as the server describes it. */
+export interface ProviderPreset {
+  preset: PresetName
+  label: string
+  compatibility: Compatibility
+  scopes: string[]
+  signing_algs: string[]
+  allowed_algs: string[]
+  token_auth_method: 'client_secret_basic' | 'client_secret_post'
+  subject_strategy: 'sub' | 'tid_oid'
+  userinfo: boolean
+  groups_claim: string | null
+  roles_claim: string | null
+  tenant_label: string | null
+  public_only: boolean
+}
+
 /** A provider as administrators see it. The client secret is never returned. */
 export interface IdentityProvider {
   id: number
   slug: string
   display_name: string
-  preset: string
+  preset: PresetName
+  preset_label: string
+  compatibility: Compatibility
+  subject_strategy: 'sub' | 'tid_oid'
+  tenant_id: string | null
+  allowed_domains: string[]
+  groups_claim: string | null
+  roles_claim: string | null
+  /** A test sign-in succeeded since the last change. */
+  verified: boolean
+  verified_at: string | null
   issuer: string
   client_id: string
   secret_source: 'db' | 'env'
@@ -504,6 +557,10 @@ export interface IdentityProvider {
 export interface IdentityProviderInput {
   slug?: string
   display_name?: string
+  preset?: PresetName
+  allowed_domains?: string[]
+  groups_claim?: string
+  roles_claim?: string
   issuer?: string
   client_id?: string
   client_secret?: string
@@ -519,6 +576,41 @@ export interface ProviderCheck {
   name: string
   ok: boolean
   detail: string
+}
+
+/** One list claim in a test sign-in preview. */
+export interface ClaimListPreview {
+  state: 'not_configured' | 'absent' | 'present' | 'incomplete' | 'invalid'
+  count: number
+  sample: string[]
+}
+
+/** What a test sign-in found (mapped fields only, never the token). */
+export interface SignInPreview {
+  provider: string
+  preset: PresetName
+  issuer: string
+  identity_key: string
+  tenant: string | null
+  hosted_domain: string | null
+  email: string | null
+  name: string | null
+  groups: ClaimListPreview
+  roles: ClaimListPreview
+  linked: 'yours' | 'another_account' | 'none'
+  verified: boolean
+}
+
+export interface SsoPolicy {
+  mode: 'optional' | 'required'
+  enforced_since: string | null
+  pat_max_days: number
+  pat_idle_days: number
+  recovery_override_active: boolean
+  verified_providers: { id: number; slug: string; display_name: string }[]
+  emergency_admins: { id: number; email: string; name: string; usable: boolean }[]
+  accounts_without_sso: number
+  blockers: string[]
 }
 
 export interface LinkedIdentity {
@@ -577,6 +669,59 @@ export const ssoApi = {
 
   unlink(id: number): Promise<void> {
     return request(`/api/account/identities/${id}`, { method: 'DELETE' })
+  },
+
+  presets(): Promise<ProviderPreset[]> {
+    return request('/api/identity-providers/presets')
+  },
+
+  /** Starts an administrator's test sign-in; the browser then goes to `authorize_url`. */
+  testSignIn(id: number): Promise<{ authorize_url: string }> {
+    return request(`/api/identity-providers/${id}/test-sign-in`, { method: 'POST' })
+  },
+
+  /** The preview of the last test sign-in in this browser (once). */
+  testResult(): Promise<SignInPreview> {
+    return request('/api/identity-providers/test-result')
+  },
+
+  policy(): Promise<SsoPolicy> {
+    return request('/api/sso/policy')
+  },
+
+  setPolicy(input: Partial<Pick<SsoPolicy, 'mode' | 'pat_max_days' | 'pat_idle_days'>>): Promise<{
+    mode: string
+    accounts_signed_out: number
+    you_were_signed_out: boolean
+  }> {
+    return request('/api/sso/policy', { method: 'PUT', body: JSON.stringify(input) })
+  },
+
+  setEmergencyAccess(userId: number, enabled: boolean): Promise<{ emergency_access: boolean }> {
+    return request(`/api/users/${userId}/emergency-access`, { method: 'PUT', body: JSON.stringify({ enabled }) })
+  },
+
+  /** A single-use sign-in invite (shown once). */
+  createInvite(userId: number): Promise<{ url: string; expires_at: string }> {
+    return request(`/api/users/${userId}/sso-invites`, { method: 'POST' })
+  },
+
+  /** Redeems an invite: links the identity at `provider`, then signs in. */
+  startInvite(code: string, provider: string): Promise<{ authorize_url: string }> {
+    return request('/api/auth/sso-invite/start', { method: 'POST', body: JSON.stringify({ code, provider }) })
+  },
+
+  /** Confirms it is you with your password (sensitive settings). */
+  reauthenticate(password: string): Promise<void> {
+    return request('/api/account/reauthenticate', { method: 'POST', body: JSON.stringify({ password }) })
+  },
+
+  /** Confirms it is you at a linked provider; the browser then goes to `authorize_url`. */
+  reauthenticateSso(provider: string, returnTo: string): Promise<{ authorize_url: string }> {
+    return request('/api/account/reauthenticate/sso', {
+      method: 'POST',
+      body: JSON.stringify({ provider, return_to: returnTo }),
+    })
   },
 }
 

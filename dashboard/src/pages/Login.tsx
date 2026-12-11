@@ -17,15 +17,20 @@ export default function Login() {
   const [attemptsRemaining, setAttemptsRemaining] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [workspaceName, setWorkspaceName] = useState('')
+  // Single sign-on required (M2): provider buttons first; the password form
+  // is for emergency administrators.
+  const [ssoRequired, setSsoRequired] = useState(false)
+  const [emergency, setEmergency] = useState(false)
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Fetch workspace name to personalise the page.
   useEffect(() => {
     fetch('/api/auth/workspace', { credentials: 'same-origin' })
-      .then(res => (res.ok ? (res.json() as Promise<{ workspace_name: string }>) : null))
+      .then(res => (res.ok ? (res.json() as Promise<{ workspace_name: string; sso_required?: boolean }>) : null))
       .then(data => {
         if (data?.workspace_name) setWorkspaceName(data.workspace_name)
+        setSsoRequired(Boolean(data?.sso_required))
       })
       .catch(() => {/* non-critical */})
   }, [])
@@ -152,65 +157,84 @@ export default function Login() {
             </div>
           )}
 
-          <form onSubmit={e => void handleSubmit(e)} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1.5">
-                Email address
-              </label>
-              <input
-                type="email"
-                required
-                autoComplete="email"
-                disabled={isLocked}
-                value={email}
-                onChange={e => { setEmail(e.target.value); setError(''); setAttemptsRemaining(null) }}
-                placeholder="jane@acme.com"
-                className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
-              />
+          {ssoRequired && (
+            <div className="mb-2">
+              <p className="text-sm text-gray-600 mb-3">This workspace signs in with your organization&apos;s identity provider.</p>
+              <SsoButtons lead />
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1.5">
-                Password
-              </label>
-              <div className="relative">
+          )}
+          {(!ssoRequired || emergency) && (
+            <>
+            <form onSubmit={e => void handleSubmit(e)} className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                  Email address
+                </label>
                 <input
-                  type={showPassword ? 'text' : 'password'}
+                  type="email"
                   required
-                  autoComplete="current-password"
+                  autoComplete="email"
                   disabled={isLocked}
-                  value={password}
-                  onChange={e => { setPassword(e.target.value); setError(''); setAttemptsRemaining(null) }}
-                  placeholder="Your password"
-                  className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 pr-10 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
+                  value={email}
+                  onChange={e => { setEmail(e.target.value); setError(''); setAttemptsRemaining(null) }}
+                  placeholder="jane@acme.com"
+                  className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(s => !s)}
-                  disabled={isLocked}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 transition-colors disabled:opacity-50"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
               </div>
-            </div>
 
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    disabled={isLocked}
+                    value={password}
+                    onChange={e => { setPassword(e.target.value); setError(''); setAttemptsRemaining(null) }}
+                    placeholder="Your password"
+                    className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 pr-10 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(s => !s)}
+                    disabled={isLocked}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 transition-colors disabled:opacity-50"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || isLocked || !email.trim() || !password}
+                className="w-full flex items-center justify-center gap-2 py-3.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5 text-sm mt-4"
+              >
+                {loading ? (
+                  <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                ) : (
+                  <LogIn className="w-4 h-4" />
+                )}
+                {loading ? 'Signing in…' : isLocked ? `Locked (${formatLockout(lockoutSeconds)})` : 'Sign in'}
+              </button>
+            </form>
+            </>
+          )}
+          {ssoRequired && !emergency && (
             <button
-              type="submit"
-              disabled={loading || isLocked || !email.trim() || !password}
-              className="w-full flex items-center justify-center gap-2 py-3.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5 text-sm mt-4"
+              type="button"
+              onClick={() => setEmergency(true)}
+              className="mt-6 w-full text-center text-xs font-medium text-gray-500 hover:text-gray-800"
             >
-              {loading ? (
-                <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-              ) : (
-                <LogIn className="w-4 h-4" />
-              )}
-              {loading ? 'Signing in…' : isLocked ? `Locked (${formatLockout(lockoutSeconds)})` : 'Sign in'}
+              Emergency administrator sign-in
             </button>
-          </form>
+          )}
 
-          <SsoButtons />
+          {!ssoRequired && <SsoButtons />}
 
           <p className="mt-6 text-center text-sm text-gray-500">
             No account yet?{' '}

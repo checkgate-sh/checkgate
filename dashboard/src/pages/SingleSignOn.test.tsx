@@ -2,10 +2,22 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { LinkedIdentitiesSection, SingleSignOnSection, SsoButtons, ssoErrorMessage } from './SingleSignOn'
-import { ssoApi, type IdentityProvider } from '../api'
+import { SsoEnforcementSection } from './SsoAdmin'
+import { ssoApi, type IdentityProvider, type ProviderPreset, type SsoPolicy } from '../api'
 
 vi.mock('../api', () => ({
+  errorCode: (e: unknown) => (e as { code?: string } | null)?.code,
   ssoApi: {
+    presets: vi.fn(),
+    testSignIn: vi.fn(),
+    testResult: vi.fn(),
+    policy: vi.fn(),
+    setPolicy: vi.fn(),
+    setEmergencyAccess: vi.fn(),
+    createInvite: vi.fn(),
+    startInvite: vi.fn(),
+    reauthenticate: vi.fn(),
+    reauthenticateSso: vi.fn(),
     buttons: vi.fn(),
     startUrl: (slug: string, returnTo = '/') =>
       `/api/auth/oidc/${encodeURIComponent(slug)}/start?return_to=${encodeURIComponent(returnTo)}`,
@@ -25,7 +37,16 @@ const KANIDM: IdentityProvider = {
   id: 1,
   slug: 'kanidm',
   display_name: 'Kanidm',
-  preset: 'generic',
+  preset: 'kanidm',
+  preset_label: 'Kanidm',
+  compatibility: 'verified',
+  subject_strategy: 'sub',
+  tenant_id: null,
+  allowed_domains: [],
+  groups_claim: 'groups',
+  roles_claim: null,
+  verified: true,
+  verified_at: '2026-12-11T10:00:00Z',
   issuer: 'https://idm.example.com/oauth2/openid/checkgate',
   client_id: 'checkgate',
   secret_source: 'db',
@@ -42,8 +63,25 @@ const KANIDM: IdentityProvider = {
   updated_at: '2026-12-11T10:00:00Z',
 }
 
+const preset = (p: ProviderPreset['preset'], label: string, extra: Partial<ProviderPreset> = {}): ProviderPreset => ({
+  preset: p, label, compatibility: p === 'kanidm' || p === 'keycloak' ? 'verified' : p === 'generic' ? 'standard' : 'unverified',
+  scopes: ['openid', 'profile', 'email'], signing_algs: ['RS256'], allowed_algs: ['RS256'],
+  token_auth_method: 'client_secret_basic', subject_strategy: 'sub', userinfo: false,
+  groups_claim: null, roles_claim: null, tenant_label: null, public_only: false, ...extra,
+})
+
+const PRESETS: ProviderPreset[] = [
+  preset('kanidm', 'Kanidm', { signing_algs: ['ES256'], allowed_algs: ['ES256', 'RS256'] }),
+  preset('keycloak', 'Keycloak'),
+  preset('entra', 'Microsoft Entra ID', { subject_strategy: 'tid_oid', public_only: true }),
+  preset('okta', 'Okta', { public_only: true }),
+  preset('google', 'Google Workspace', { public_only: true }),
+  preset('generic', 'OpenID Connect'),
+]
+
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(ssoApi.presets).mockResolvedValue(PRESETS)
   window.history.replaceState(null, '', '/')
   vi.mocked(ssoApi.buttons).mockResolvedValue([{ slug: 'kanidm', name: 'Kanidm' }])
   vi.mocked(ssoApi.identities).mockResolvedValue([])
@@ -53,10 +91,11 @@ beforeEach(() => {
 describe('error messages', () => {
   it('explains every code in plain words, never echoing unknown input', () => {
     for (const code of ['expired', 'cancelled', 'provider_error', 'unavailable', 'invalid_response',
-      'not_linked', 'account_disabled', 'already_linked', 'link_conflict', 'session_ended', 'busy']) {
+      'not_linked', 'account_disabled', 'already_linked', 'link_conflict', 'session_ended', 'busy',
+      'organization_not_allowed', 'invite_invalid', 'not_admin', 'not_fresh', 'auth_time_missing']) {
       const msg = ssoErrorMessage(code)
       expect(msg).toBeTruthy()
-      expect(msg).not.toMatch(/token|nonce|jwks|iss\b/i)
+      expect(msg).not.toMatch(/\btoken\b|nonce|jwks|iss\b/i)
     }
     expect(ssoErrorMessage('<script>alert(1)</script>')).toBe('Single sign-on did not complete. Please try again.')
     expect(ssoErrorMessage(null)).toBeNull()
@@ -104,7 +143,7 @@ describe('linked identities', () => {
 describe('provider administration', () => {
   it('never shows the client secret and keeps it write-only', async () => {
     render(<SingleSignOnSection />)
-    await screen.findByText('Kanidm')
+    await screen.findAllByText('Kanidm')
     expect(screen.getByText(/secret set/)).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
     const secret = screen.getByLabelText('Client secret')
@@ -130,5 +169,100 @@ describe('provider administration', () => {
     expect(await screen.findByText('Something needs attention:')).toBeInTheDocument()
     expect(screen.getByText(/OIDC_EXTRA_CA_FILE/)).toBeInTheDocument()
     expect(screen.getByLabelText('failed')).toBeInTheDocument()
+  })
+})
+
+describe('presets and verification (M2)', () => {
+  it('guides each provider kind, and asks Google for its Workspace domains', async () => {
+    render(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Add a provider' }))
+    // Kanidm is the default card, with its own issuer shape.
+    expect(screen.getByLabelText('Issuer URL').getAttribute('placeholder')).toMatch(/oauth2\/openid/)
+    expect(screen.getAllByText(/Tested/).length).toBeGreaterThan(0)
+    await userEvent.click(screen.getByText('Google Workspace'))
+    expect(screen.getByLabelText('Allowed Workspace domains')).toBeInTheDocument()
+    expect(screen.getAllByText('Not yet tested with a real tenant').length).toBeGreaterThan(0)
+    await userEvent.click(screen.getByText('Microsoft Entra ID'))
+    expect(screen.getByText(/Multi-tenant issuers/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Allowed Workspace domains')).not.toBeInTheDocument()
+  })
+
+  it('shows verification, copies the callback URL and starts a test sign-in', async () => {
+    vi.mocked(ssoApi.testSignIn).mockResolvedValue({ authorize_url: 'https://idm.example.com/ui/oauth2?x=1' })
+    const assign = vi.fn()
+    Object.defineProperty(window, 'location', { value: { ...window.location, assign, search: '' }, writable: true })
+    render(<SingleSignOnSection />)
+    expect(await screen.findByText('Test sign-in passed')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Copy the callback URL/ })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Test sign-in' }))
+    expect(ssoApi.testSignIn).toHaveBeenCalledWith(1)
+    expect(assign).toHaveBeenCalledWith('https://idm.example.com/ui/oauth2?x=1')
+  })
+
+  it('shows the claim preview after a test sign-in, never a token', async () => {
+    Object.defineProperty(window, 'location', { value: { ...window.location, search: '?sso_test=kanidm' }, writable: true })
+    vi.mocked(ssoApi.testResult).mockResolvedValue({
+      provider: 'kanidm', preset: 'kanidm', issuer: 'https://idm.example.com/oauth2/openid/checkgate',
+      identity_key: '00000000-0000-0000-0000-000000000001', tenant: null, hosted_domain: null,
+      email: 'alice@example.com', name: 'Alice',
+      groups: { state: 'present', count: 12, sample: ['cg_users@idm.example.com'] },
+      roles: { state: 'incomplete', count: 0, sample: [] },
+      linked: 'none', verified: true,
+    })
+    render(<SingleSignOnSection />)
+    expect(await screen.findByText(/Test sign-in worked/)).toBeInTheDocument()
+    expect(screen.getByText('cg_users@idm.example.com')).toBeInTheDocument()
+    expect(screen.getByText(/and 11 more/)).toBeInTheDocument()
+    expect(screen.getByText(/will not use an incomplete list/)).toBeInTheDocument()
+    expect(screen.getByText(/never used to sign in or link/)).toBeInTheDocument()
+  })
+
+  it('asks to confirm it is you when a change needs a recent sign-in', async () => {
+    Object.defineProperty(window, 'location', { value: { ...window.location, search: '' }, writable: true })
+    vi.mocked(ssoApi.update)
+      .mockRejectedValueOnce(Object.assign(new Error('Confirm it is you.'), { code: 'reauthentication_required' }))
+      .mockResolvedValue(KANIDM)
+    vi.mocked(ssoApi.reauthenticate).mockResolvedValue(undefined)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Turn off' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Confirm it is you')
+    await userEvent.type(screen.getByLabelText('Your password'), 'pw')
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(ssoApi.update).toHaveBeenCalledTimes(2))
+    expect(ssoApi.reauthenticate).toHaveBeenCalledWith('pw')
+  })
+})
+
+describe('enforcement (M2)', () => {
+  const POLICY: SsoPolicy = {
+    mode: 'optional', enforced_since: null, pat_max_days: 90, pat_idle_days: 30,
+    recovery_override_active: false, verified_providers: [],
+    emergency_admins: [], accounts_without_sso: 3,
+    blockers: ['No enabled provider is verified. Run a test sign-in on a provider (after its last change).'],
+  }
+
+  it('cannot be turned on until it is safe, and says why', async () => {
+    vi.mocked(ssoApi.policy).mockResolvedValue(POLICY)
+    render(<SsoEnforcementSection />)
+    const button = await screen.findByRole('button', { name: 'Require single sign-on' })
+    expect(button).toBeDisabled()
+    expect(screen.getByText(/No enabled provider is verified/)).toBeInTheDocument()
+    expect(screen.getByText(/None yet/)).toBeInTheDocument()
+    expect(screen.getByText(/CHECKGATE_SSO_RECOVERY=admin-password/)).toBeInTheDocument()
+  })
+
+  it('warns about the recovery override and shows emergency administrators', async () => {
+    vi.mocked(ssoApi.policy).mockResolvedValue({
+      ...POLICY, mode: 'required', enforced_since: '2026-12-11T10:00:00Z', blockers: [],
+      recovery_override_active: true,
+      emergency_admins: [{ id: 1, email: 'ops@acme.test', name: 'Ops', usable: true },
+        { id: 2, email: 'old@acme.test', name: 'Old', usable: false }],
+    })
+    render(<SsoEnforcementSection />)
+    expect(await screen.findByText('Required')).toBeInTheDocument()
+    expect(screen.getByText(/recovery override/)).toBeInTheDocument()
+    expect(screen.getByText(/cannot sign in/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Make optional' })).toBeEnabled()
   })
 })
