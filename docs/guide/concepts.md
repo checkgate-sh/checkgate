@@ -362,12 +362,14 @@ Checkgate uses two separate authentication mechanisms:
 
 ### Dashboard Users (Session Cookie)
 
-Human users log in with **email and password** at `/login`. On success, the server issues an HttpOnly encrypted session cookie (`lg_session`). The cookie is:
+Human users log in with **email and password** at `/login`. On success, the server creates a server-side session and issues an HttpOnly cookie (`__Host-cg_session`, or `cg_session` when `COOKIE_SECURE=false`) holding a random session id. The cookie is:
 
 - `HttpOnly` — not accessible to JavaScript
 - `SameSite=Strict` — not sent on cross-origin requests (primary CSRF protection)
-- AES-256-GCM encrypted — tamper-proof
-- Valid for 7 days
+- AES-256-GCM encrypted, and only an opaque id: the session itself lives in PostgreSQL
+- Valid for 7 days by default (`SESSION_MAX_AGE_HOURS`), with an optional idle limit (`SESSION_IDLE_TIMEOUT_MINUTES`)
+
+Because sessions are stored on the server, signing out, **Sign out everywhere**, changing your password, or an administrator disabling an account or ending its sessions takes effect on every server instance at the next request. Live dashboard streams close at once. Sessions from 0.2.x (`lg_session`) keep working for up to seven days after the upgrade, each as a revocable session, then you sign in again.
 
 ### SDK Clients (Bearer Token)
 
