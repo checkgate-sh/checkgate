@@ -272,6 +272,18 @@ const CASES: &[Case] = &[
     c("GET", "/account/sessions", Api),
     c("DELETE", "/account/sessions/{id}", Api),
     v("DELETE", "/account/sessions/{id}", "others"),
+    // v0.3.0 M1b: OpenID Connect (expected codes in ADDITIONS_FILE).
+    c("GET", "/providers", ApiAuth),
+    c("GET", "/oidc/{slug}/start", ApiAuth),
+    c("GET", "/oidc/{slug}/callback", ApiAuth),
+    c("GET", "/identity-providers", Api),
+    c("POST", "/identity-providers", Api),
+    c("PATCH", "/identity-providers/{id}", Api),
+    c("DELETE", "/identity-providers/{id}", Api),
+    c("POST", "/identity-providers/{id}/test", Api),
+    c("GET", "/account/identities", Api),
+    c("POST", "/account/identities/link", Api),
+    c("DELETE", "/account/identities/{id}", Api),
     c("GET", "/tokens", Api),
     c("POST", "/tokens", Api),
     v("DELETE", "/tokens/{id}", "editor's token"),
@@ -1091,6 +1103,28 @@ impl Fx {
                 params.push(("{id}", session.to_string()));
                 None
             }
+            ("GET", "/oidc/{slug}/start" | "/oidc/{slug}/callback", _) => {
+                params.push(("{slug}", "nope".to_string()));
+                None
+            }
+            ("POST", "/identity-providers", _) => Some(json!({
+                "slug": format!("m{n}"), "display_name": "Matrix",
+                "issuer": format!("https://127.0.0.1:9/m{n}"), "client_id": "c",
+            })),
+            ("PATCH" | "DELETE", "/identity-providers/{id}", _)
+            | ("POST", "/identity-providers/{id}/test", _) => {
+                params.push(("{id}", self.fresh_provider(n).await));
+                (case.method == "PATCH").then(|| json!({ "display_name": "Renamed" }))
+            }
+            // A password, so the result does not depend on the session's age
+            // (linking needs a recent sign-in or the password).
+            ("POST", "/account/identities/link", _) => {
+                Some(json!({ "provider": "nope", "password": PASSWORD }))
+            }
+            ("DELETE", "/account/identities/{id}", _) => {
+                params.push(("{id}", "999999".to_string()));
+                None
+            }
             ("POST", "/account/password", _) => {
                 if p.is_session() {
                     client_override = Some(self.fresh_session(p.account()?).await.0);
@@ -1347,6 +1381,37 @@ impl Fx {
 
     /// A new session of `email`'s account (password `PASSWORD`), as a client
     /// with a fixed cookie, and its session id.
+    async fn fresh_provider(&self, n: u32) -> String {
+        // Stay under the cap of 20 providers: earlier cases leave some.
+        let existing = request(
+            &self.admin,
+            "GET",
+            &self.server.url("/api/identity-providers"),
+            None,
+            200,
+        )
+        .await;
+        for p in existing.as_array().unwrap() {
+            let url = self
+                .server
+                .url(&format!("/api/identity-providers/{}", id_of(p)));
+            request(&self.admin, "DELETE", &url, None, 204).await;
+        }
+        id_of(
+            &request(
+                &self.admin,
+                "POST",
+                &self.server.url("/api/identity-providers"),
+                Some(json!({
+                    "slug": format!("t{n}"), "display_name": "Target",
+                    "issuer": format!("https://127.0.0.1:9/t{n}"), "client_id": "c",
+                })),
+                201,
+            )
+            .await,
+        )
+    }
+
     async fn fresh_session(&self, email: &str) -> (reqwest::Client, i64) {
         let client = session_principal(&self.server, email).await;
         let list = request(
@@ -1375,6 +1440,9 @@ impl Fx {
 /// analytics) are left out.
 const COUNTED: &[&str] = &[
     "/users",
+    "/providers",
+    "/identity-providers",
+    "/account/identities",
     "/users/{id}/sessions",
     "/tokens",
     "/projects",
@@ -1419,6 +1487,13 @@ async fn call(
         .await
         .unwrap_or_else(|e| panic!("{} {path}: {e}", case.method));
     let status = resp.status().as_u16();
+    // The sign-in routes answer redirects into the dashboard; the clients
+    // follow them, so record where they led rather than the static fallback.
+    if case.route.starts_with("/oidc/")
+        && resp.url().path() != path.split('?').next().unwrap_or(path)
+    {
+        return format!("303>{}", resp.url().path());
+    }
     // A stream never ends; everything else is read so the connection is reused.
     if case.route == "/stream" {
         return status.to_string();

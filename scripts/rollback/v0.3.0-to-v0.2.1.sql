@@ -18,9 +18,15 @@
 --     0.2.1 deployment, which signs everybody out once. This script refuses
 --     to run until you confirm that you did (see "How to run").
 --
+--   * Single sign-on. 0.2.1 has no SSO: people sign in with their passwords
+--     (every account keeps one in 0.3.0). Linked identities, provider
+--     settings and the encrypted client secrets stay in their tables, unused.
+--
 -- The new tables and columns stay: 0.2.1 ignores them, and starting 0.3.0
 -- again reuses them (revoked sessions stay revoked, audit history is kept,
--- the seven-day window for 0.2.x cookies is not reopened).
+-- the seven-day window for 0.2.x cookies is not reopened, linked identities
+-- and providers come back; client secrets stay readable because
+-- CHECKGATE_SECRET_KEY is separate from SESSION_SECRET).
 --
 -- How to run:
 --   1. Stop every 0.3.0 instance.
@@ -71,6 +77,6 @@ BEGIN
 END $$;
 
 DELETE FROM _sqlx_migrations
- WHERE version IN (20261211000031, 20261212000032, 20261212000033);
+ WHERE version IN (20261211000031, 20261212000032, 20261212000033, 20261213000034);
 
 COMMIT;

@@ -15,6 +15,7 @@ mod api;
 mod audit_events;
 mod auth;
 mod client_ip;
+mod identity;
 mod ingest_quota;
 mod integrations;
 mod lifecycle;
@@ -164,6 +165,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              `cg_session` (browsers refuse `__Host-` cookies without Secure)"
         );
     }
+
+    // Single sign-on settings. All optional: without a configured provider
+    // the identity module builds no HTTP client and makes no request.
+    let identity_config = identity::config::IdentityConfig::from_env().map_err(|e| {
+        error!(error = %e, "Invalid single sign-on setting");
+        e
+    })?;
+    if !identity::jose::ensure_provider() {
+        error!("The ID token verifier could not be installed; refusing to start");
+        return Err("ID token verifier unavailable".into());
+    }
+    if identity_config.allow_insecure_http {
+        warn!(
+            "OIDC_ALLOW_INSECURE_HTTP=true — identity providers may be reached over plain HTTP; \
+             for local development and tests only"
+        );
+    }
+    info!(
+        public_url = identity_config.public_url.as_ref().map(|u| u.as_str()),
+        secret_key = identity_config.secret_key.is_some(),
+        allow_private_issuers = identity_config.allow_private,
+        extra_ca = identity_config.extra_ca_pem.is_some(),
+        https_proxy = identity_config.https_proxy.is_some(),
+        clock_skew_secs = identity_config.clock_skew.as_secs(),
+        sso_session_max_age_minutes = session_config.sso_max_age.as_secs() / 60,
+        "Single sign-on settings"
+    );
 
     // A peer that stops reading leaves the SSE stream unpolled (its socket is
     // full), so no application timer can fire for it; the kernel can. With
@@ -442,6 +470,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: Arc::new(session_config),
         connected_clients: Arc::new(DashMap::new()),
         webhook_client,
+        identity: Arc::new(identity::Identity::new(identity_config)),
         setup_token,
         sync: sync::SyncState::new(sync_config),
         metrics: Arc::clone(&metrics),

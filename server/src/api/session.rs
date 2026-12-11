@@ -279,6 +279,7 @@ pub(crate) async fn start_session(
     action: Action,
     client: &ClientInfo,
     verified_hash: Option<&str>,
+    details: Option<serde_json::Value>,
 ) -> Result<sessions::NewSession, StartError> {
     let current: Option<(Option<String>, bool)> = sqlx::query_as(
         "SELECT password_hash, disabled_at IS NOT NULL FROM users WHERE id = $1 FOR SHARE",
@@ -314,7 +315,7 @@ pub(crate) async fn start_session(
             client,
             target_type: Some("user"),
             target_id: Some(user_id.to_string()),
-            details: None,
+            details,
         },
     )
     .await?;
@@ -734,6 +735,7 @@ pub async fn login(
         Action::Login,
         &client,
         verified_hash.as_deref(),
+        None,
     )
     .await
     .map_err(|e| match e {
@@ -1017,6 +1019,7 @@ pub async fn setup_complete(
         AuthMethod::Setup,
         Action::Setup,
         &client,
+        None,
         None,
     )
     .await

@@ -50,7 +50,7 @@ pub(crate) async fn signal_recheck(state: &AppState, user_id: i64) {
 }
 
 /// The caller's dashboard session, or `403` for a token.
-fn session_of(ctx: &AuthContext) -> Result<(SessionClaims, i64), StatusCode> {
+pub(crate) fn session_of(ctx: &AuthContext) -> Result<(SessionClaims, i64), StatusCode> {
     let claims = crate::auth::session(ctx).ok_or(StatusCode::FORBIDDEN)?;
     let id = claims.session_id.ok_or(StatusCode::FORBIDDEN)?;
     Ok((claims.clone(), id))
@@ -63,7 +63,7 @@ fn db_error(what: &'static str) -> impl Fn(sqlx::Error) -> StatusCode {
     }
 }
 
-fn user_actor(claims: &SessionClaims, session_id: i64) -> audit::Actor {
+pub(crate) fn user_actor(claims: &SessionClaims, session_id: i64) -> audit::Actor {
     audit::Actor {
         user_id: Some(claims.user_id),
         display: Some(claims.email.clone()),
@@ -368,4 +368,16 @@ pub fn router() -> Router<AppState> {
         .route("/account/sessions/{id}", delete(revoke_session))
         .route("/account/sessions/revoke-all", post(revoke_all_sessions))
         .route("/account/password", post(change_password))
+        .route(
+            "/account/identities",
+            get(crate::identity::account::list_identities),
+        )
+        .route(
+            "/account/identities/link",
+            post(crate::identity::account::start_link),
+        )
+        .route(
+            "/account/identities/{id}",
+            delete(crate::identity::account::unlink),
+        )
 }

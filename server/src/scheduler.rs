@@ -172,6 +172,13 @@ mod tests {
             sessions: Arc::new(crate::sessions::SessionConfig::from_lookup(|_| None).unwrap()),
             connected_clients: Arc::new(DashMap::new()),
             webhook_client: reqwest::Client::new(),
+            identity: Arc::new(crate::identity::Identity::new(
+                crate::identity::config::IdentityConfig::from_lookup(
+                    |_| None,
+                    |_| Err(String::new()),
+                )
+                .unwrap(),
+            )),
             setup_token: None,
             sync: crate::sync::SyncState::new(crate::sync::SyncConfig::from_env().unwrap()),
             metrics: crate::metrics::Metrics::new(5),

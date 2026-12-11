@@ -26,7 +26,7 @@ use axum::{
     http::{HeaderValue, Request, StatusCode, header},
     middleware::Next,
     response::Response,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use tracing::warn;
 
@@ -147,6 +147,7 @@ pub fn read_router() -> Router<AppState> {
         .merge(tokens::read_router())
         .merge(change_requests::read_router())
         .merge(playground::read_router())
+        .route("/identity-providers", get(crate::identity::admin::list))
 }
 
 /// Self-service write routes — any authenticated user, no elevated role
@@ -178,6 +179,15 @@ pub fn admin_write_router() -> Router<AppState> {
         .merge(keys::write_router())
         .merge(users::write_router())
         .merge(projects::write_router())
+        .route("/identity-providers", post(crate::identity::admin::create))
+        .route(
+            "/identity-providers/{id}",
+            patch(crate::identity::admin::update).delete(crate::identity::admin::delete),
+        )
+        .route(
+            "/identity-providers/{id}/test",
+            post(crate::identity::admin::test),
+        )
 }
 
 /// Segment write routes — require editor or admin role.
@@ -203,6 +213,12 @@ pub fn auth_router() -> Router<AppState> {
         .route("/logout", post(session::logout))
         .route("/me", get(session::me))
         .route("/workspace", get(session::workspace_info))
+        .route("/providers", get(crate::identity::admin::public_list))
+        .route("/oidc/{slug}/start", get(crate::identity::flow::start))
+        .route(
+            "/oidc/{slug}/callback",
+            get(crate::identity::flow::callback),
+        )
 }
 
 /// Public setup routes — mounted under `/api` WITHOUT auth middleware.

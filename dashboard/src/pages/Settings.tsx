@@ -4,6 +4,7 @@ import { useNavigate, Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
 import { tokensApi, type TokenInfo, type NewTokenResponse, type TokenScope } from '../api'
+import { SingleSignOnSection } from './SingleSignOn'
 
 export function SectionCard({ icon: Icon, title, description, children }: {
   icon: React.ElementType
@@ -322,6 +323,9 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
             </div>
           </SectionCard>
 
+          {/* Single sign-on providers (workspace administrators) */}
+          {session?.user.role === 'admin' && <SingleSignOnSection />}
+
           {/* Personal access tokens */}
           <PersonalAccessTokensSection />
         </div>
@@ -349,7 +353,7 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
                 </div>
                 <div className="p-3 rounded-lg bg-gray-50 border border-gray-200">
                   <p className="text-gray-500 mb-0.5">Session TTL</p>
-                  <p className="text-gray-800 font-mono">7 days</p>
+                  <p className="text-gray-800 font-mono">7 days · SSO 8 h</p>
                 </div>
               </div>
             </div>
