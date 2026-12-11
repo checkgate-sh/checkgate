@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback } from 'react'
-import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil } from 'lucide-react'
+import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil, Ban, RotateCcw, MonitorSmartphone } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
-import { userApi, type ApiUser } from '../api'
+import { userApi, type ApiUser, type SessionInfo } from '../api'
 import type { UserRole } from '../types'
+import { describeDevice, timeAgo } from './Account'
 
 const inputClass =
   'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
@@ -26,6 +27,130 @@ function RoleBadge({ role }: { role: string }) {
     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600 ring-1 ring-gray-200">
       <Eye className="w-3 h-3" /> Viewer
     </span>
+  )
+}
+
+export function StatusBadge({ user }: { user: ApiUser }) {
+  if (user.disabled_at) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 ring-1 ring-amber-200">
+        <Ban className="w-3 h-3" /> Disabled
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200">
+      Active
+    </span>
+  )
+}
+
+/** An administrator's view of one person's signed-in sessions. */
+function SessionsModal({ user, onClose, onChanged }: {
+  user: ApiUser
+  onClose: () => void
+  onChanged: () => void
+}) {
+  const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      setSessions(await userApi.sessions(user.id))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load sessions.')
+    }
+  }, [user.id])
+
+  useEffect(() => { void load() }, [load])
+
+  async function endOne(s: SessionInfo) {
+    setBusy(true)
+    try {
+      await userApi.revokeSession(user.id, s.id)
+      setSessions(prev => prev?.filter(x => x.id !== s.id) ?? null)
+      onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not sign out that session.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function endAll() {
+    if (!confirm(`Sign ${user.name} out everywhere? They can sign in again unless you also disable the account.`)) return
+    setBusy(true)
+    try {
+      await userApi.revokeSessions(user.id)
+      setSessions([])
+      onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not sign out.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="sessions-title">
+      <div className="absolute inset-0 bg-gray-900/40 backdrop-blur-sm" onClick={onClose} />
+      <div className="relative bg-white border border-gray-50 shadow-premium-xl rounded-2xl w-full max-w-lg">
+        <div className="flex items-center justify-between px-6 py-5 border-b border-gray-50">
+          <h3 id="sessions-title" className="text-gray-900 font-display font-bold text-lg">
+            {user.name}'s sessions
+          </h3>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+            aria-label="Close"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-5">
+          {error && <p role="alert" className="text-rose-600 text-sm mb-3">{error}</p>}
+          {sessions === null ? (
+            <p className="text-gray-400 text-sm">Loading…</p>
+          ) : sessions.length === 0 ? (
+            <p className="text-gray-500 text-sm">Not signed in anywhere.</p>
+          ) : (
+            <ul className="divide-y divide-gray-50">
+              {sessions.map(s => (
+                <li key={s.id} className="flex items-center justify-between gap-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-gray-900 text-sm font-medium">
+                      {describeDevice(s.user_agent)}
+                      {s.current && <span className="ml-2 text-xs font-normal text-gray-400">(this browser)</span>}
+                    </p>
+                    <p className="text-gray-500 text-xs">
+                      {s.client_ip ?? 'Unknown address'} · last active {timeAgo(s.last_seen_at)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => void endOne(s)}
+                    disabled={busy}
+                    className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-50"
+                    aria-label={`Sign out ${describeDevice(s.user_agent)}`}
+                  >
+                    Sign out
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex justify-end gap-3 pt-4">
+            <button
+              onClick={() => void endAll()}
+              disabled={busy || !sessions || sessions.length === 0}
+              className="px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 disabled:opacity-50"
+            >
+              Sign out everywhere
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -185,6 +310,7 @@ export default function Users() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showModal, setShowModal] = useState(false)
+  const [sessionsOf, setSessionsOf] = useState<ApiUser | null>(null)
 
   const isAdmin = session?.user.role === 'admin'
 
@@ -220,6 +346,29 @@ export default function Users() {
     }
   }
 
+  async function handleDisable(user: ApiUser) {
+    if (!confirm(
+      `Disable ${user.name}? They are signed out everywhere at once and cannot sign in. ` +
+      'Their personal access tokens stop working until you reactivate the account.',
+    )) return
+    try {
+      await userApi.disable(user.id)
+      await load()
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Could not disable this account. The workspace needs at least one active administrator.')
+    }
+  }
+
+  async function handleEnable(user: ApiUser) {
+    if (!confirm(`Reactivate ${user.name}? They can sign in again, and their personal access tokens work again.`)) return
+    try {
+      await userApi.enable(user.id)
+      await load()
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Could not reactivate this account.')
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-40 text-gray-400 text-sm">Loading…</div>
@@ -238,6 +387,13 @@ export default function Users() {
         <AddUserModal
           onClose={() => setShowModal(false)}
           onAdd={handleAdd}
+        />
+      )}
+      {sessionsOf && (
+        <SessionsModal
+          user={sessionsOf}
+          onClose={() => setSessionsOf(null)}
+          onChanged={() => void load()}
         />
       )}
 
@@ -260,6 +416,8 @@ export default function Users() {
             <tr className="border-b border-gray-50 bg-gray-50/50">
               <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">User</th>
               <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Role</th>
+              <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Status</th>
+              {isAdmin && <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden md:table-cell">Sessions</th>}
               <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">Joined</th>
               {isAdmin && <th className="px-8 py-4" />}
             </tr>
@@ -286,12 +444,48 @@ export default function Users() {
                 <td className="px-5 py-3.5">
                   <RoleBadge role={user.role} />
                 </td>
+                <td className="px-5 py-3.5">
+                  <StatusBadge user={user} />
+                </td>
+                {isAdmin && (
+                  <td className="px-5 py-3.5 text-gray-500 text-xs hidden md:table-cell">
+                    {user.active_sessions ?? 0}
+                  </td>
+                )}
                 <td className="px-5 py-3.5 text-gray-500 text-xs hidden sm:table-cell">
                   {new Date(user.created_at).toLocaleDateString()}
                 </td>
                 {isAdmin && (
                   <td className="px-5 py-3.5">
-                    <div className="flex justify-end opacity-0 group-hover:opacity-100 transition-opacity">
+                    <div className="flex justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      <button
+                        onClick={() => setSessionsOf(user)}
+                        className="p-1.5 rounded-md text-gray-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"
+                        aria-label={`Sessions of ${user.name}`}
+                        title="Sessions"
+                      >
+                        <MonitorSmartphone className="w-3.5 h-3.5" />
+                      </button>
+                      {user.disabled_at ? (
+                        <button
+                          onClick={() => void handleEnable(user)}
+                          className="p-1.5 rounded-md text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 transition-colors"
+                          aria-label={`Reactivate ${user.name}`}
+                          title="Reactivate"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => void handleDisable(user)}
+                          disabled={user.email === session?.user.email}
+                          className="p-1.5 rounded-md text-gray-400 hover:text-amber-600 hover:bg-amber-50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          aria-label={`Disable ${user.name}`}
+                          title="Disable"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <button
                         onClick={() => void handleRemove(user)}
                         disabled={user.email === session?.user.email}

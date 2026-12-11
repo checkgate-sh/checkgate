@@ -142,6 +142,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const body = await res.json() as { error: string; attempts_remaining?: number }
         return { ok: false, error: body.error, attemptsRemaining: body.attempts_remaining }
       }
+      if (res.status === 403) {
+        // A disabled account (only said after a correct password).
+        const body = await res.json().catch(() => ({})) as { error?: string }
+        return { ok: false, error: body.error ?? 'This account cannot sign in.' }
+      }
       if (!res.ok) {
         return { ok: false, error: `Server error (${res.status}). Please try again.` }
       }

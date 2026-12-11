@@ -393,8 +393,15 @@ export default function Sidebar() {
 
       {/* User section */}
       <div className={`py-4 border-t border-gray-100 bg-gray-50/50 ${collapsed ? 'px-3' : 'px-4'}`}>
-        <div className={`flex items-center mb-2 ${collapsed ? 'justify-center' : 'gap-3 px-2 py-2'}`}>
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-brand-500 to-brand-600 shadow-md shadow-brand-200 flex items-center justify-center shrink-0" title={collapsed ? session?.user.name : undefined}>
+        <NavLink
+          to="/account"
+          title={collapsed ? `${session?.user.name ?? ''} · My account` : 'My account: password, sessions, tokens'}
+          aria-label="My account"
+          className={({ isActive }) =>
+            `flex items-center mb-2 rounded-xl transition-colors hover:bg-white ${isActive ? 'bg-white ring-1 ring-brand-100' : ''} ${collapsed ? 'justify-center' : 'gap-3 px-2 py-2'}`
+          }
+        >
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-brand-500 to-brand-600 shadow-md shadow-brand-200 flex items-center justify-center shrink-0">
             <span className="text-white text-sm font-bold">
               {session?.user.name.charAt(0).toUpperCase() ?? '?'}
             </span>
@@ -402,10 +409,10 @@ export default function Sidebar() {
           {!collapsed && (
             <div className="flex-1 min-w-0">
               <p className="text-gray-900 text-xs font-bold truncate">{session?.user.name}</p>
-              <p className="text-gray-500 text-[10px] tracking-wider uppercase font-semibold">{session?.user.role}</p>
+              <p className="text-gray-500 text-[10px] tracking-wider uppercase font-semibold">{session?.user.role} · My account</p>
             </div>
           )}
-        </div>
+        </NavLink>
         <button
           onClick={handleLogout}
           title={collapsed ? 'Sign out' : undefined}
