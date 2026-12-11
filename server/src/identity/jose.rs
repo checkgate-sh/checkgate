@@ -403,6 +403,8 @@ pub(crate) enum TokenError {
     NotYetValid,
     Nonce,
     Subject,
+    /// Linking: `auth_time` missing or older than the transaction.
+    AuthenticationNotFresh,
     /// The crypto provider is not installed (never expected).
     Provider,
 }
@@ -425,6 +427,7 @@ impl TokenError {
             TokenError::NotYetValid => "token_nbf",
             TokenError::Nonce => "token_nonce",
             TokenError::Subject => "token_subject",
+            TokenError::AuthenticationNotFresh => "token_auth_time",
             TokenError::Provider => "token_provider",
         }
     }
@@ -490,6 +493,9 @@ pub(crate) struct Expected<'a> {
     pub transaction_started: i64,
     pub now: i64,
     pub skew: i64,
+    /// Linking: the provider must have authenticated the person at or after
+    /// this time (`auth_time`, requested with `max_age=0`).
+    pub authenticated_after: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -502,6 +508,7 @@ struct RawClaims {
     iat: Option<serde_json::Number>,
     nbf: Option<serde_json::Number>,
     nonce: Option<String>,
+    auth_time: Option<serde_json::Number>,
     email: Option<String>,
     name: Option<String>,
     preferred_username: Option<String>,
@@ -614,6 +621,16 @@ pub(crate) fn verify(
         let nbf = seconds(nbf).ok_or(TokenError::Malformed)?;
         if nbf > now.saturating_add(skew) {
             return Err(TokenError::NotYetValid);
+        }
+    }
+    if let Some(after) = expected.authenticated_after {
+        let at = c
+            .auth_time
+            .as_ref()
+            .and_then(seconds)
+            .ok_or(TokenError::AuthenticationNotFresh)?;
+        if at < after.saturating_sub(skew) || at > now.saturating_add(skew) {
+            return Err(TokenError::AuthenticationNotFresh);
         }
     }
     let nonce_ok = c.nonce.as_deref().is_some_and(|n| {
@@ -757,6 +774,7 @@ mod tests {
             transaction_started: now() - 5,
             now: now(),
             skew: 0,
+            authenticated_after: None,
         }
     }
 
@@ -936,6 +954,46 @@ mod tests {
         c["azp"] = json!(CLIENT);
         c["aud"] = json!([CLIENT]);
         assert!(check(&key, "k1", &token(&key, "k1", &c)).is_ok());
+    }
+
+    #[test]
+    fn linking_requires_a_fresh_authentication() {
+        let key = TestKey::es256();
+        let keys = parse_jwks(json!({ "keys": [key.jwk("k1")] }).to_string().as_bytes()).unwrap();
+        let fresh = Expected {
+            authenticated_after: Some(now() - 5),
+            ..expected()
+        };
+        let run = |c: &serde_json::Value| {
+            let t = token(&key, "k1", c);
+            let (alg, kid) = header_of(&t, &all()).unwrap();
+            verify(
+                &t,
+                alg,
+                select_key(&keys, alg, kid.as_deref()).unwrap(),
+                &fresh,
+            )
+        };
+        let mut c = claims();
+        assert_eq!(
+            run(&c).unwrap_err(),
+            TokenError::AuthenticationNotFresh,
+            "missing"
+        );
+        c["auth_time"] = json!(now() - 3600);
+        assert_eq!(
+            run(&c).unwrap_err(),
+            TokenError::AuthenticationNotFresh,
+            "stale"
+        );
+        c["auth_time"] = json!(now() + 3600);
+        assert_eq!(
+            run(&c).unwrap_err(),
+            TokenError::AuthenticationNotFresh,
+            "future"
+        );
+        c["auth_time"] = json!(now());
+        assert!(run(&c).is_ok());
     }
 
     #[test]

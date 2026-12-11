@@ -190,10 +190,17 @@ impl SecretKey {
     }
 }
 
-/// The authenticated context of `identity_providers.client_secret_enc` for
-/// one row.
-pub(crate) fn client_secret_context(provider_id: i64) -> Vec<u8> {
-    format!("checkgate:identity_providers.client_secret_enc:{provider_id}").into_bytes()
+/// The authenticated context of `identity_providers.client_secret_enc`: the
+/// row, the issuer and the client id. A secret sealed for one issuer and
+/// client never opens for another (review M-1: an edited issuer must not
+/// receive a secret that was entered for the old one).
+pub(crate) fn client_secret_context(provider_id: i64, issuer: &str, client_id: &str) -> Vec<u8> {
+    let mut ctx =
+        format!("checkgate:identity_providers.client_secret_enc:{provider_id}\0").into_bytes();
+    ctx.extend_from_slice(issuer.as_bytes());
+    ctx.push(0);
+    ctx.extend_from_slice(client_id.as_bytes());
+    ctx
 }
 
 #[cfg(test)]
@@ -207,19 +214,37 @@ mod tests {
     #[test]
     fn round_trip_and_binding() {
         let k = key(7);
-        let sealed = k.seal(&client_secret_context(1), "s3cr3t").unwrap();
+        let sealed = k
+            .seal(&client_secret_context(1, "https://a", "c"), "s3cr3t")
+            .unwrap();
         assert!(!sealed.windows(6).any(|w| w == b"s3cr3t"));
         assert_eq!(
-            k.open(&client_secret_context(1), &sealed).unwrap().expose(),
+            k.open(&client_secret_context(1, "https://a", "c"), &sealed)
+                .unwrap()
+                .expose(),
             "s3cr3t"
         );
-        // Another row, another key, damage, truncation.
+        // Another issuer or client id for the same row.
         assert_eq!(
-            k.open(&client_secret_context(2), &sealed).unwrap_err(),
+            k.open(&client_secret_context(1, "https://evil", "c"), &sealed)
+                .unwrap_err(),
             OpenError::Corrupt
         );
         assert_eq!(
-            key(8).open(&client_secret_context(1), &sealed).unwrap_err(),
+            k.open(&client_secret_context(1, "https://a", "other"), &sealed)
+                .unwrap_err(),
+            OpenError::Corrupt
+        );
+        // Another row, another key, damage, truncation.
+        assert_eq!(
+            k.open(&client_secret_context(2, "https://a", "c"), &sealed)
+                .unwrap_err(),
+            OpenError::Corrupt
+        );
+        assert_eq!(
+            key(8)
+                .open(&client_secret_context(1, "https://a", "c"), &sealed)
+                .unwrap_err(),
             OpenError::WrongKey
         );
         let mut damaged = sealed.clone();
@@ -227,20 +252,26 @@ mod tests {
             *last ^= 1;
         }
         assert_eq!(
-            k.open(&client_secret_context(1), &damaged).unwrap_err(),
-            OpenError::Corrupt
-        );
-        assert_eq!(
-            k.open(&client_secret_context(1), &sealed[..10])
+            k.open(&client_secret_context(1, "https://a", "c"), &damaged)
                 .unwrap_err(),
             OpenError::Corrupt
         );
         assert_eq!(
-            k.open(&client_secret_context(1), &[]).unwrap_err(),
+            k.open(&client_secret_context(1, "https://a", "c"), &sealed[..10])
+                .unwrap_err(),
+            OpenError::Corrupt
+        );
+        assert_eq!(
+            k.open(&client_secret_context(1, "https://a", "c"), &[])
+                .unwrap_err(),
             OpenError::Corrupt
         );
         // Two seals of one value differ (random nonce).
-        assert_ne!(sealed, k.seal(&client_secret_context(1), "s3cr3t").unwrap());
+        assert_ne!(
+            sealed,
+            k.seal(&client_secret_context(1, "https://a", "c"), "s3cr3t")
+                .unwrap()
+        );
     }
 
     #[test]

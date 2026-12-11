@@ -112,9 +112,14 @@ pub async fn start_link(
         .map_err(|s| fail(s, "Sign in to the dashboard to link a sign-in method."))?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
 
-    // Recent authentication: a fresh sign-in, or the password now.
+    // Recent authentication: a fresh password sign-in, or the password now.
+    // A recent SSO sign-in does not count: it may have been silent (an
+    // existing provider session) and proves nothing about who is at the
+    // keyboard (review L-4).
     let recent: bool = sqlx::query_scalar(
-        "SELECT created_at > NOW() - $2 * interval '1 second' FROM user_sessions WHERE id = $1",
+        "SELECT created_at > NOW() - $2 * interval '1 second' \
+                AND auth_method IN ('password', 'setup') \
+         FROM user_sessions WHERE id = $1",
     )
     .bind(session_id)
     .bind(RECENT_SIGN_IN_SECS)
@@ -270,9 +275,14 @@ pub async fn unlink(
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("Failed to lock account"))?;
-    let row: Option<(i64, String, i64)> = sqlx::query_as(
-        "SELECT i.provider_id, p.slug, \
-                (SELECT count(*) FROM user_identities o WHERE o.user_id = i.user_id) \
+    // The account keeps a way to sign in: its password, or another identity
+    // at an enabled provider (an identity at a disabled provider is not one;
+    // unlinking it removes nothing usable).
+    let row: Option<(i64, String, bool, i64)> = sqlx::query_as(
+        "SELECT i.provider_id, p.slug, p.enabled, \
+                (SELECT count(*) FROM user_identities o JOIN identity_providers op \
+                   ON op.id = o.provider_id \
+                  WHERE o.user_id = i.user_id AND o.id <> i.id AND op.enabled) \
          FROM user_identities i JOIN identity_providers p ON p.id = i.provider_id \
          WHERE i.id = $1 AND i.user_id = $2",
     )
@@ -281,10 +291,10 @@ pub async fn unlink(
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal("Failed to read identity"))?;
-    let Some((provider_id, slug, count)) = row else {
+    let Some((provider_id, slug, enabled, other_usable)) = row else {
         return Err(fail(StatusCode::NOT_FOUND, "Not found."));
     };
-    if has_password != Some(true) && count <= 1 {
+    if has_password != Some(true) && enabled && other_usable == 0 {
         return Err(fail(
             StatusCode::CONFLICT,
             "This is your only way to sign in. Set a password or link another sign-in method first.",

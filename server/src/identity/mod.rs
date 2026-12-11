@@ -38,12 +38,16 @@ use self::providers::Provider;
 
 /// Minimum interval between connection tests of one provider (per instance).
 const TEST_INTERVAL: Duration = Duration::from_secs(6);
+/// Sign-in completions in flight per provider and instance: a slow or
+/// unreachable provider cannot take every outbound slot from the others.
+pub(crate) const PER_PROVIDER_CONCURRENT: usize = 8;
 
 pub(crate) struct Identity {
     pub cfg: Arc<IdentityConfig>,
     pub http: IdpHttp,
     pub cache: ProviderCache,
     last_test: Mutex<HashMap<i64, Instant>>,
+    provider_slots: Mutex<HashMap<i64, Arc<tokio::sync::Semaphore>>>,
 }
 
 impl Identity {
@@ -54,7 +58,30 @@ impl Identity {
             cfg,
             cache: ProviderCache::default(),
             last_test: Mutex::new(HashMap::new()),
+            provider_slots: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// One of the provider's completion slots, waiting at most
+    /// [`http::PERMIT_WAIT`]; `None` when it stays busy.
+    pub(crate) async fn provider_permit(
+        &self,
+        provider_id: i64,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let sem =
+            {
+                let mut slots = self
+                    .provider_slots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(slots.entry(provider_id).or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(PER_PROVIDER_CONCURRENT))
+                }))
+            };
+        tokio::time::timeout(http::PERMIT_WAIT, sem.acquire_owned())
+            .await
+            .ok()?
+            .ok()
     }
 
     /// The provider's metadata, from the cache or fetched.

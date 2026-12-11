@@ -37,8 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   never by email; unlinked identities cannot sign in. SSO sessions last 8
   hours (`SSO_SESSION_MAX_AGE_MINUTES`). Administrators configure providers in
   Settings (`/api/identity-providers`, with a connection test); client secrets
-  are write-only and stored encrypted under the new `CHECKGATE_SECRET_KEY`, or
-  read from `CHECKGATE_OIDC_<SLUG>_CLIENT_SECRET`. New settings:
+  are write-only and stored encrypted under the new `CHECKGATE_SECRET_KEY`
+  (bound to the provider's issuer and client ID: changing either removes it),
+  or read from `CHECKGATE_OIDC_<SLUG>_CLIENT_SECRET` together with
+  `CHECKGATE_OIDC_<SLUG>_ISSUER`, which pins where it may be sent. New settings:
   `CHECKGATE_PUBLIC_URL`, `CHECKGATE_SECRET_KEY(_FILE)`,
   `OIDC_ALLOW_PRIVATE_ISSUERS`, `OIDC_EXTRA_CA_FILE`, `OIDC_HTTPS_PROXY`,
   `OIDC_CLOCK_SKEW_SECS`, `OIDC_ALLOW_INSECURE_HTTP`. Without a configured

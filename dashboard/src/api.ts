@@ -487,6 +487,8 @@ export interface IdentityProvider {
   has_client_secret: boolean
   /** For `secret_source = env`: the variable to set on every server. */
   secret_env_var: string | null
+  /** For `secret_source = env`: the variable pinning the issuer the secret may be sent to. */
+  secret_env_issuer_var: string | null
   token_auth_method: 'client_secret_basic' | 'client_secret_post'
   scopes: string[]
   signing_algs: string[]

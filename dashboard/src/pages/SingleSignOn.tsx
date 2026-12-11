@@ -346,11 +346,12 @@ function ProviderForm({ editing, onSaved, onCancel }: {
               onChange={e => set('client_secret', e.target.value)}
               placeholder={editing?.has_client_secret ? 'Stored. Leave blank to keep it.' : 'Paste the client secret'}
             />
-            <p className="text-xs text-gray-400 mt-1">Write-only: Checkgate never shows it again. Needs CHECKGATE_SECRET_KEY on every server.</p>
+            <p className="text-xs text-gray-400 mt-1">Write-only: Checkgate never shows it again. Needs CHECKGATE_SECRET_KEY on every server. Changing the issuer or client ID removes it.</p>
           </>
         ) : (
           <p className="text-xs text-gray-500">
-            Set <code className="text-gray-700">CHECKGATE_OIDC_{(form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')}_CLIENT_SECRET</code> (or <code>…_FILE</code>) on every server.
+            Set <code className="text-gray-700">CHECKGATE_OIDC_{(form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')}_CLIENT_SECRET</code> (or <code>…_FILE</code>) and{' '}
+            <code className="text-gray-700">CHECKGATE_OIDC_{(form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')}_ISSUER</code> (this provider&apos;s issuer) on every server. The secret is only sent to that issuer.
           </p>
         )}
       </fieldset>

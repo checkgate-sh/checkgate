@@ -80,6 +80,9 @@ pub struct ProviderView {
     has_client_secret: bool,
     /// For `secret_source = env`: the variable to set on every server.
     secret_env_var: Option<String>,
+    /// For `secret_source = env`: the variable pinning the issuer the secret
+    /// may be sent to (must equal `issuer`).
+    secret_env_issuer_var: Option<String>,
     token_auth_method: &'static str,
     scopes: Vec<String>,
     signing_algs: Vec<&'static str>,
@@ -103,6 +106,8 @@ fn view(state: &AppState, p: &Provider, linked: i64) -> ProviderView {
         secret_source: p.secret_source.as_str(),
         has_client_secret: p.has_client_secret(),
         secret_env_var: (p.secret_source == SecretSource::Env).then(|| p.env_secret_name()),
+        secret_env_issuer_var: (p.secret_source == SecretSource::Env)
+            .then(|| providers::env_issuer_name(&p.slug)),
         token_auth_method: p.token_auth.as_str(),
         scopes: p.scopes.clone(),
         signing_algs: p.signing_algs.iter().map(|a| jose::alg_name(*a)).collect(),
@@ -464,7 +469,7 @@ pub async fn create(
     })?;
     if let (Some(s), Some(key)) = (secret, state.identity.cfg.secret_key.as_ref()) {
         let sealed = key
-            .seal(&secrets::client_secret_context(id), s)
+            .seal(&secrets::client_secret_context(id, &issuer, &client_id), s)
             .map_err(|()| fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error."))?;
         sqlx::query("UPDATE identity_providers SET client_secret_enc = $2 WHERE id = $1")
             .bind(id)
@@ -618,8 +623,15 @@ pub async fn update(
         changed.push("userinfo");
     }
     // Secret: omitted keeps it; "" removes it; a value replaces it. Moving
-    // to the environment removes a stored one.
-    let mut sealed = current.client_secret_enc.clone();
+    // to the environment removes a stored one. A new issuer or client id
+    // also removes it: a secret entered for one provider is never sent to
+    // another (review M-1; the sealed value would not open anyway).
+    let target_changed = issuer != current.issuer || client_id != current.client_id;
+    let mut sealed = if target_changed {
+        None
+    } else {
+        current.client_secret_enc.clone()
+    };
     if source == SecretSource::Env {
         sealed = None;
         if input
@@ -641,7 +653,7 @@ pub async fn update(
                 invalid("Set CHECKGATE_SECRET_KEY (the same value on every server) before storing a client secret, or provide the secret through the environment.")
             })?;
             sealed = Some(
-                key.seal(&secrets::client_secret_context(id), s)
+                key.seal(&secrets::client_secret_context(id, &issuer, &client_id), s)
                     .map_err(|()| fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error."))?,
             );
         }
@@ -686,7 +698,15 @@ pub async fn update(
     if updated.enabled
         && let Some(why) = enable_blocker(&state, &updated)
     {
+        if target_changed && current.secret_source == SecretSource::Db && sealed.is_none() {
+            return Err(invalid(
+                "The issuer or client ID changed, so the stored client secret was removed. Enter the client secret again.",
+            ));
+        }
         return Err(invalid(why));
+    }
+    if target_changed {
+        changed.push("client_secret_removed");
     }
     // Disabling ends the sessions this provider signed in.
     let ended = if current.enabled && !updated.enabled {

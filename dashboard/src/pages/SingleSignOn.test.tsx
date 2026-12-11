@@ -31,6 +31,7 @@ const KANIDM: IdentityProvider = {
   secret_source: 'db',
   has_client_secret: true,
   secret_env_var: null,
+  secret_env_issuer_var: null,
   token_auth_method: 'client_secret_basic',
   scopes: ['openid', 'profile', 'email'],
   signing_algs: ['ES256'],

@@ -337,8 +337,10 @@ Google Workspace are planned). Password sign-in keeps working.
 **Set up** (Settings → Single sign-on, workspace administrators):
 
 1. Set `CHECKGATE_PUBLIC_URL` on every server, and `CHECKGATE_SECRET_KEY` if
-   the client secret is to be stored by Checkgate (otherwise set
-   `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET`, or `..._FILE`, on every server).
+   the client secret is to be stored by Checkgate. To supply it from the
+   environment instead, set `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET` (or
+   `..._FILE`) **and** `CHECKGATE_OIDC_<SHORT_NAME>_ISSUER` (the provider's
+   issuer) on every server: the secret is only ever sent to that issuer.
 2. Add the provider: a short name (part of the callback URL; it cannot change),
    the button label, the issuer URL exactly as the provider shows it, the
    client ID and secret, and the accepted signature algorithms (RS256, ES256
@@ -349,9 +351,12 @@ Google Workspace are planned). Password sign-in keeps working.
    provider as a confidential client with the authorization code flow.
 4. **Test connection**, then turn the provider on.
 
+A stored client secret belongs to one issuer and client ID: changing either
+removes it, and it must be entered again.
+
 **Linking accounts.** A provider identity is used only after its owner links
-it from **My account → Single sign-on** (a recent sign-in or the password is
-required, and the provider asks them to sign in again). Checkgate never
+it from **My account → Single sign-on** (a password sign-in within the last
+five minutes, or the password; the provider must authenticate them again). Checkgate never
 links or creates accounts by email address. An identity that is not linked
 cannot sign in. Unlinking an identity ends the sessions it started.
 

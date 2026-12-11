@@ -138,6 +138,16 @@ pub(crate) fn safe_return_to(raw: Option<&str>) -> String {
         return fallback();
     }
     let lower = r.to_ascii_lowercase();
+    // Dot-segments (plain or encoded) would let `/./api` or `/x/../api`
+    // reach a path the checks below refuse (review L-1).
+    let path = lower.split(['?', '#']).next().unwrap_or_default();
+    if path.contains("%2e")
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return fallback();
+    }
     if lower.starts_with("/%2f")
         || lower.starts_with("/%5c")
         || lower.starts_with("/%09")
@@ -240,7 +250,7 @@ pub(crate) fn begin(
         if intent == Intent::Link {
             // Linking must prove control of the identity now, not reuse
             // whoever is signed in to the provider in this browser.
-            q.append_pair("prompt", "login");
+            q.append_pair("prompt", "login").append_pair("max_age", "0");
         }
     }
     let value = serde_json::to_string(&txn).map_err(|_| Failure::new("unavailable", "encode"))?;
@@ -349,6 +359,10 @@ pub async fn callback(
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     let secure = state.sessions.cookie_secure;
+    if !valid_slug(&slug) {
+        // Never logged as given: the path is attacker-controlled (review L-2).
+        return (remove_txn(jar, secure), login_error("expired")).into_response();
+    }
     let txn: Option<Transaction> = jar
         .get(cookie_name(secure))
         .and_then(|c| serde_json::from_str(c.value()).ok());
@@ -522,6 +536,26 @@ async fn complete(
         warn!(provider = %provider.slug, why, "Client secret unavailable");
         Failure::new("unavailable", "client_secret_unavailable")
     })?;
+    // Replays stop here, before the code is redeemed again at the provider
+    // (review L-10); the insert below remains the cluster-wide guarantee.
+    let txn_hash = Sha256::digest(txn.id.as_bytes()).to_vec();
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM oidc_consumed_transactions WHERE txn_hash = $1)",
+    )
+    .bind(&txn_hash)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| Failure::new("unavailable", "db"))?;
+    if seen {
+        return Err(Failure::new("expired", "transaction_replayed"));
+    }
+    // A slow or unreachable provider holds at most its own share of the
+    // outbound request slots (review L-6).
+    let _provider_slot = state
+        .identity
+        .provider_permit(provider.id)
+        .await
+        .ok_or(Failure::new("busy", "provider_busy"))?;
     let redirect = redirect_uri(public, &provider.slug);
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
@@ -570,7 +604,7 @@ async fn complete(
     let consumed = sqlx::query(
         "INSERT INTO oidc_consumed_transactions (txn_hash) VALUES ($1) ON CONFLICT DO NOTHING",
     )
-    .bind(Sha256::digest(txn.id.as_bytes()).to_vec())
+    .bind(&txn_hash)
     .execute(&state.db)
     .await
     .map_err(|_| Failure::new("unavailable", "db"))?;
@@ -626,6 +660,7 @@ async fn verify_id_token(
             transaction_started: txn.started,
             now: now_secs(),
             skew,
+            authenticated_after: (txn.intent == Intent::Link).then_some(txn.started),
         },
     )
     .map_err(token_failure)
@@ -897,6 +932,11 @@ mod tests {
             "/api/auth/logout",
             "/api",
             "/API/tokens",
+            "/./api/auth/logout",
+            "/x/../api/tokens",
+            "/x/%2e%2e/api/tokens",
+            "/%2E/api",
+            "/flags/..",
         ] {
             assert_eq!(safe_return_to(Some(bad)), "/", "{bad:?}");
         }

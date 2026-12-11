@@ -145,10 +145,13 @@ impl Provider {
                      cannot be decrypted"
                         .to_string()
                 })?;
-                key.open(&secrets::client_secret_context(self.id), sealed)
-                    .map_err(|e| e.to_string())
+                key.open(
+                    &secrets::client_secret_context(self.id, &self.issuer, &self.client_id),
+                    sealed,
+                )
+                .map_err(|e| e.to_string())
             }
-            SecretSource::Env => env_secret(&self.slug),
+            SecretSource::Env => env_secret(&self.slug, &self.issuer),
         }
     }
 
@@ -156,7 +159,7 @@ impl Provider {
     pub(crate) fn has_client_secret(&self) -> bool {
         match self.secret_source {
             SecretSource::Db => self.client_secret_enc.is_some(),
-            SecretSource::Env => env_secret(&self.slug).is_ok(),
+            SecretSource::Env => env_secret(&self.slug, &self.issuer).is_ok(),
         }
     }
 }
@@ -168,8 +171,36 @@ pub(crate) fn env_secret_name(slug: &str) -> String {
     )
 }
 
+/// `CHECKGATE_OIDC_<SLUG>_ISSUER`: the issuer an environment-supplied secret
+/// may be sent to.
+pub(crate) fn env_issuer_name(slug: &str) -> String {
+    format!(
+        "CHECKGATE_OIDC_{}_ISSUER",
+        slug.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
 /// Reads an environment-supplied secret, directly or from `<NAME>_FILE`.
-fn env_secret(slug: &str) -> Result<SecretString, String> {
+///
+/// The operator who sets the secret also pins the issuer it belongs to
+/// (`CHECKGATE_OIDC_<SLUG>_ISSUER`): an administrator who edits the provider,
+/// or deletes and recreates it with the same short name, cannot redirect the
+/// secret to another host (review M-1).
+fn env_secret(slug: &str, issuer: &str) -> Result<SecretString, String> {
+    let pin_name = env_issuer_name(slug);
+    match std::env::var(&pin_name) {
+        Ok(pinned) if pinned.trim() == issuer => {}
+        Ok(_) => {
+            return Err(format!(
+                "{pin_name} on this server names a different issuer; the environment secret is only sent to that issuer"
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "{pin_name} is not set on this server; set it to the provider's issuer next to the client secret"
+            ));
+        }
+    }
     let name = env_secret_name(slug);
     if let Ok(v) = std::env::var(&name)
         && !v.is_empty()

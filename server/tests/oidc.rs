@@ -1656,3 +1656,323 @@ async fn rollback_and_reupgrade_keep_sso_decisions() {
     );
     assert_eq!(me_status(&again, &server).await, 200);
 }
+
+/// Review M-1: a client secret entered for one issuer and client is never
+/// sent anywhere else, whoever edits the provider.
+#[tokio::test]
+async fn secrets_follow_the_issuer_and_client() {
+    let Some(w) = world("cg_oidc_secret_target", "").await else {
+        return;
+    };
+    let evil = MockIdp::start("").await;
+    let url = w
+        .server
+        .url(&format!("/api/identity-providers/{}", w.provider_id));
+    // While enabled: refused, the secret must be entered again.
+    let r = w
+        .admin
+        .patch(&url)
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "issuer": evil.issuer() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert!(
+        r.text()
+            .await
+            .unwrap()
+            .contains("Enter the client secret again")
+    );
+    // Disabled first, then moved: the stored secret is gone.
+    request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "enabled": false })),
+        200,
+    )
+    .await;
+    let p = request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "issuer": evil.issuer() })),
+        200,
+    )
+    .await;
+    assert_eq!(p["has_client_secret"], false);
+    request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "enabled": true })),
+        422,
+    )
+    .await;
+    // Same for the client id.
+    request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "issuer": w.idp.issuer(), "client_secret": CLIENT_SECRET })),
+        200,
+    )
+    .await;
+    let p = request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "client_id": "other" })),
+        200,
+    )
+    .await;
+    assert_eq!(p["has_client_secret"], false);
+    assert_eq!(
+        evil.hits().token.load(Ordering::SeqCst),
+        0,
+        "the secret never reached the other host"
+    );
+    // A sealed value copied into another row does not open there.
+    let pool = db(&w).await;
+    request(
+        &w.admin,
+        "PATCH",
+        &url,
+        Some(json!({ "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "enabled": true })),
+        200,
+    )
+    .await;
+    let other = request(
+        &w.admin,
+        "POST",
+        &w.server.url("/api/identity-providers"),
+        Some(json!({
+            "slug": "copy", "display_name": "Copy", "issuer": evil.issuer(), "client_id": CLIENT_ID,
+        })),
+        201,
+    )
+    .await;
+    sqlx::query("UPDATE identity_providers SET client_secret_enc = (SELECT client_secret_enc FROM identity_providers WHERE id = $1) WHERE id = $2")
+        .bind(w.provider_id).bind(other["id"].as_i64().unwrap()).execute(&pool).await.unwrap();
+    let r = w
+        .admin
+        .patch(
+            w.server
+                .url(&format!("/api/identity-providers/{}", other["id"])),
+        )
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert!(r.text().await.unwrap().contains("cannot be decrypted"));
+}
+
+/// Review M-1, environment secrets: the operator pins the issuer.
+#[tokio::test]
+async fn environment_secrets_are_pinned_to_an_issuer() {
+    let Some(env) = test_env() else { return };
+    let idp = MockIdp::start("").await;
+    let evil = MockIdp::start("").await;
+    let issuer = idp.issuer();
+    let db_url = env.fresh_database("cg_oidc_env_pin").await;
+    let mut vars = sso_env();
+    vars.push(("CHECKGATE_OIDC_ENVP_CLIENT_SECRET", Some(CLIENT_SECRET)));
+    let server = Server::spawn(&db_url, &env.redis_url, &vars).await;
+    let (admin, _, _) = complete_setup(&server).await;
+    let p = request(
+        &admin,
+        "POST",
+        &server.url("/api/identity-providers"),
+        Some(json!({
+            "slug": "envp", "display_name": "Env", "issuer": issuer, "client_id": CLIENT_ID,
+            "secret_source": "env", "signing_algs": ["ES256"],
+        })),
+        201,
+    )
+    .await;
+    assert_eq!(p["has_client_secret"], false, "no issuer pin: unusable");
+    assert_eq!(p["secret_env_issuer_var"], "CHECKGATE_OIDC_ENVP_ISSUER");
+    drop(server);
+    vars.push((
+        "CHECKGATE_OIDC_ENVP_ISSUER",
+        Some(Box::leak(issuer.clone().into_boxed_str())),
+    ));
+    let server = Server::spawn(&db_url, &env.redis_url, &vars).await;
+    let admin = common::login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let url = server.url(&format!("/api/identity-providers/{}", p["id"]));
+    let p = request(&admin, "PATCH", &url, Some(json!({ "enabled": true })), 200).await;
+    assert_eq!(p["has_client_secret"], true);
+    // An administrator moves it elsewhere: the secret no longer applies.
+    request(
+        &admin,
+        "PATCH",
+        &url,
+        Some(json!({ "enabled": false })),
+        200,
+    )
+    .await;
+    let p = request(
+        &admin,
+        "PATCH",
+        &url,
+        Some(json!({ "issuer": evil.issuer() })),
+        200,
+    )
+    .await;
+    assert_eq!(p["has_client_secret"], false);
+    request(&admin, "PATCH", &url, Some(json!({ "enabled": true })), 422).await;
+    // Delete and recreate with the same short name: still pinned.
+    request(&admin, "DELETE", &url, None, 204).await;
+    let p = request(
+        &admin,
+        "POST",
+        &server.url("/api/identity-providers"),
+        Some(json!({
+            "slug": "envp", "display_name": "Env", "issuer": evil.issuer(), "client_id": CLIENT_ID,
+            "secret_source": "env",
+        })),
+        201,
+    )
+    .await;
+    assert_eq!(p["has_client_secret"], false);
+    assert_eq!(evil.hits().token.load(Ordering::SeqCst), 0);
+}
+
+/// Mix-up: a transaction started for one provider never completes at
+/// another, and a provider changed mid-flight is refused.
+#[tokio::test]
+async fn mix_up_between_two_providers() {
+    let Some(w) = world("cg_oidc_mixup", "").await else {
+        return;
+    };
+    link_admin(&w).await;
+    let other = MockIdp::start("").await;
+    request(&w.admin, "POST", &w.server.url("/api/identity-providers"), Some(json!({
+        "slug": "other", "display_name": "Other", "issuer": other.issuer(), "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET, "enabled": true, "signing_algs": ["ES256"],
+    })), 201).await;
+    // Started at "mock"; the code is delivered to "other"'s callback.
+    let b = browser();
+    let r = b
+        .get(w.server.url("/api/auth/oidc/mock/start"))
+        .send()
+        .await
+        .unwrap();
+    let authorize = r.headers()["location"].to_str().unwrap().to_string();
+    let idp = b.get(&authorize).send().await.unwrap();
+    let cb = idp.headers()["location"]
+        .to_str()
+        .unwrap()
+        .replacen(PUBLIC_URL, &w.server.base, 1);
+    let swapped = cb.replace("/oidc/mock/", "/oidc/other/");
+    let r = b.get(&swapped).send().await.unwrap();
+    assert_eq!(r.headers()["location"], "/login?sso_error=expired");
+    assert_eq!(other.hits().token.load(Ordering::SeqCst), 0);
+    // The provider's issuer changes between start and callback.
+    let b = browser();
+    let r = b
+        .get(w.server.url("/api/auth/oidc/other/start"))
+        .send()
+        .await
+        .unwrap();
+    let authorize = r.headers()["location"].to_str().unwrap().to_string();
+    let idp = b.get(&authorize).send().await.unwrap();
+    let cb = idp.headers()["location"]
+        .to_str()
+        .unwrap()
+        .replacen(PUBLIC_URL, &w.server.base, 1);
+    let list = request(
+        &w.admin,
+        "GET",
+        &w.server.url("/api/identity-providers"),
+        None,
+        200,
+    )
+    .await;
+    let other_id = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == "other")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let third = MockIdp::start("").await;
+    request(
+        &w.admin,
+        "PATCH",
+        &w.server.url(&format!("/api/identity-providers/{other_id}")),
+        Some(json!({ "issuer": third.issuer(), "client_secret": CLIENT_SECRET })),
+        200,
+    )
+    .await;
+    let r = b.get(&cb).send().await.unwrap();
+    assert_eq!(r.headers()["location"], "/login?sso_error=unavailable");
+    assert_eq!(other.hits().token.load(Ordering::SeqCst), 0);
+    assert_eq!(third.hits().token.load(Ordering::SeqCst), 0);
+    // A callback path that is not a valid short name is refused quietly.
+    let r = b
+        .get(
+            w.server
+                .url("/api/auth/oidc/bad%0Aslug/callback?state=x&code=y"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["location"], "/login?sso_error=expired");
+    assert!(!w.server.log().contains("bad\nslug"));
+}
+
+/// Review L-3, L-4: linking proves a fresh authentication at the provider,
+/// and a recent SSO sign-in is not "recent authentication".
+#[tokio::test]
+async fn linking_requires_fresh_authentication() {
+    let Some(w) = world("cg_oidc_link_fresh", "").await else {
+        return;
+    };
+    let b = password_browser(&w.server).await;
+    let r = start_link(&b, &w.server, json!({ "provider": "mock" }), 200).await;
+    let url = r["authorize_url"].as_str().unwrap().to_string();
+    assert!(
+        url.contains("prompt=login") && url.contains("max_age=0"),
+        "{url}"
+    );
+    // The provider reuses an old authentication instead.
+    let old = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+        - 3600;
+    w.idp.set(|k| {
+        k.claims.insert("auth_time".into(), json!(old));
+    });
+    let landing = finish(&b, &w.server.base, &url).await;
+    assert_eq!(landing.location, "/account?sso_error=invalid_response");
+    w.idp.reset();
+    link_admin(&w).await;
+    // A fresh SSO session cannot link another provider without the password.
+    let other = MockIdp::start("").await;
+    request(&w.admin, "POST", &w.server.url("/api/identity-providers"), Some(json!({
+        "slug": "other", "display_name": "Other", "issuer": other.issuer(), "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET, "enabled": true, "signing_algs": ["ES256"],
+    })), 201).await;
+    let sso = browser();
+    assert_eq!(
+        sign_in(&sso, &w.server.base, "mock").await.location,
+        "/flags"
+    );
+    start_link(&sso, &w.server, json!({ "provider": "other" }), 401).await;
+    start_link(
+        &sso,
+        &w.server,
+        json!({ "provider": "other", "password": ADMIN_PASSWORD }),
+        200,
+    )
+    .await;
+}

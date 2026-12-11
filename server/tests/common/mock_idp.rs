@@ -481,7 +481,7 @@ async fn token(
         .as_secs();
     let mut claims = json!({
         "iss": s.issuer, "sub": sub, "aud": CLIENT_ID, "exp": now + 300, "iat": now,
-        "nonce": nonce, "name": "Alice Example",
+        "nonce": nonce, "name": "Alice Example", "auth_time": now,
     });
     if let Some(email) = &k.email {
         claims["email"] = json!(email);
