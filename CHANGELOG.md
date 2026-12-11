@@ -62,7 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   browser presented, if any (session fixation).
 - **CSRF:** a mutating request authenticated by the session cookie now always
   needs the `X-Checkgate-Request` header, even when it also carries an
-  unrelated `Authorization: Bearer` value.
+  unrelated `Authorization: Bearer` value; so do sign-in and logout.
+- **Sign-in re-checks the account** after the password check: a sign-in
+  that races a password change or a disable gets no session.
+- Failed sign-in audit events record the account by id (or that no account
+  matched), never the typed address.
 - **`SESSION_SECRET` shorter than 32 bytes** stops the server with a clear
   error instead of a panic.
 - **Change-request ownership is never inferred.** An id filled from an email

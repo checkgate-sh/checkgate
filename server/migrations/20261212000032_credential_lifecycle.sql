@@ -31,8 +31,8 @@
 --    longest a legacy cookie lives) a valid legacy cookie is converted to one
 --    user_sessions row, keyed by the SHA-256 of its decrypted contents, with
 --    its own expiry (never extended) and its original issue time as
---    created_at; the browser then gets a new cookie. Revoking that row also
---    refuses the legacy cookie. After the seven days legacy cookies are
+--    created_at. The browser keeps the legacy cookie until its next
+--    sign-in; revoking that row refuses the cookie. After the seven days legacy cookies are
 --    refused. Re-running this file keeps the first time.
 --
 -- 5. change_requests.requester_id_verified (review of migration 031). 031

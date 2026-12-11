@@ -237,10 +237,7 @@ pub async fn delete_user(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to fetch user for delete");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?
+    .map_err(lock_error("Failed to fetch user for delete"))?
     .ok_or(StatusCode::NOT_FOUND)?;
 
     let role: String = user_row.get("role");
@@ -287,6 +284,24 @@ pub async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A database error while locking account rows. Two concurrent removals of
+/// two different admins can deadlock (each holds its target and waits for
+/// the other's); PostgreSQL aborts one, which is answered `409` (try again)
+/// instead of `500`. The last-admin rule holds either way.
+fn lock_error(what: &'static str) -> impl Fn(sqlx::Error) -> StatusCode {
+    move |e| {
+        if e.as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "40P01")
+        {
+            warn!("{what}: deadlock with a concurrent account change; answered 409");
+            return StatusCode::CONFLICT;
+        }
+        error!(error = %e, "{what}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 /// Whether an enabled workspace admin other than `except` exists. Locks the
 /// admin rows, so two concurrent removals (delete or disable) cannot both
 /// pass and leave the workspace without one.
@@ -301,10 +316,7 @@ async fn another_enabled_admin(
     .bind(except)
     .fetch_one(&mut **tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to count admins");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(lock_error("Failed to count admins"))?;
     Ok(count > 0)
 }
 
@@ -340,10 +352,7 @@ pub async fn disable_user(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to fetch user for disable");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?
+    .map_err(lock_error("Failed to fetch user for disable"))?
     .ok_or(StatusCode::NOT_FOUND)?;
     if row.get::<bool, _>("disabled") {
         return Ok(Json(json!({ "disabled": true, "sessions_ended": 0 })));

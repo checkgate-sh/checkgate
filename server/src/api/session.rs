@@ -195,17 +195,28 @@ fn internal_json() -> (StatusCode, Json<serde_json::Value>) {
 
 /// A sign-in attempt that changed nothing, for the audit log. The attempted
 /// address is recorded as the target (it may name no account).
+///
+/// The typed address is **never** stored: it is attacker-chosen, and people
+/// sometimes type a password into it. The target is the account it names,
+/// if any; otherwise the event records only that no account matched.
 async fn audit_attempt(
     state: &AppState,
     client: &ClientInfo,
     outcome: Outcome,
     email: &str,
-    user_id: Option<i64>,
     reason: &'static str,
 ) {
+    let target: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Could not resolve the account of a failed sign-in");
+            None
+        });
     let actor = audit::Actor {
-        user_id,
-        display: user_id.map(|_| email.to_string()),
+        user_id: None,
+        display: None,
         auth_method: Some(AuthMethod::Password.as_str()),
         credential_id: None,
     };
@@ -217,16 +228,43 @@ async fn audit_attempt(
             actor: &actor,
             client,
             target_type: Some("user"),
-            target_id: Some(email.to_string()),
-            details: Some(serde_json::json!({ "reason": reason })),
+            target_id: target.map(|id| id.to_string()),
+            details: Some(serde_json::json!({
+                "reason": reason,
+                "account": if target.is_some() { "existing" } else { "unknown" },
+            })),
         },
     )
     .await;
 }
 
+/// Why a sign-in that passed the password check still gets no session.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    Db(sqlx::Error),
+    /// The account was disabled meanwhile.
+    Disabled,
+    /// The account was deleted, or its password changed, meanwhile.
+    Changed,
+}
+
+impl From<sqlx::Error> for StartError {
+    fn from(e: sqlx::Error) -> Self {
+        StartError::Db(e)
+    }
+}
+
 /// Starts a session for `user_id` and records the sign-in, in one
 /// transaction. A session cookie the browser already presented is revoked:
 /// a sign-in always gets a new id, never one set before it (fixation).
+///
+/// The account row is re-read `FOR SHARE` first. The password was checked
+/// before this transaction (Argon2 can wait in a queue), so a password
+/// change or a disable may have committed since: the sign-in is refused
+/// unless the account is still enabled and, for a password sign-in, still
+/// has `verified_hash`. The lock also orders this sign-in against such a
+/// change that has not committed yet: the change waits, and then revokes
+/// the session this transaction creates.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call site per sign-in kind; a struct would only rename the arguments"
@@ -240,7 +278,23 @@ pub(crate) async fn start_session(
     method: AuthMethod,
     action: Action,
     client: &ClientInfo,
-) -> Result<sessions::NewSession, sqlx::Error> {
+    verified_hash: Option<&str>,
+) -> Result<sessions::NewSession, StartError> {
+    let current: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT password_hash, disabled_at IS NOT NULL FROM users WHERE id = $1 FOR SHARE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match current {
+        None => return Err(StartError::Changed),
+        Some((_, true)) => return Err(StartError::Disabled),
+        Some((hash, false)) => {
+            if verified_hash.is_some_and(|v| hash.as_deref() != Some(v)) {
+                return Err(StartError::Changed);
+            }
+        }
+    }
     if let Some(hash) = sessions::presented_hash(&state.sessions, jar) {
         sessions::revoke_by_hash(conn, &hash, RevokeReason::Replaced).await?;
     }
@@ -505,7 +559,7 @@ pub async fn login(
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
         );
-        audit_attempt(&state, &client, Outcome::Denied, &email, None, "locked_out").await;
+        audit_attempt(&state, &client, Outcome::Denied, &email, "locked_out").await;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -531,7 +585,7 @@ pub async fn login(
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
         );
-        audit_attempt(&state, &client, Outcome::Denied, &email, None, "locked_out").await;
+        audit_attempt(&state, &client, Outcome::Denied, &email, "locked_out").await;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -561,22 +615,23 @@ pub async fn login(
     // Always call verify_password — even when the user doesn't exist or has no
     // password hash — so that "user not found" and "wrong password" take the same
     // time and cannot be distinguished by a timing side-channel.
-    let auth_ok = match &row {
+    let verified_hash: Option<String> = match &row {
         None => {
             verify_password(&req.password, DUMMY_HASH).await;
-            false
+            None
         }
         Some(r) => {
             let hash: Option<String> = r.get("password_hash");
             match hash {
                 None => {
                     verify_password(&req.password, DUMMY_HASH).await;
-                    false
+                    None
                 }
-                Some(h) => verify_password(&req.password, &h).await,
+                Some(h) => verify_password(&req.password, &h).await.then_some(h),
             }
         }
     };
+    let auth_ok = verified_hash.is_some();
 
     if !auth_ok {
         // The reserved row is the failure record, whether or not the user
@@ -610,7 +665,6 @@ pub async fn login(
             &client,
             Outcome::Failure,
             &email,
-            None,
             "invalid_credentials",
         )
         .await;
@@ -654,15 +708,7 @@ pub async fn login(
     // does not know it. The reserved attempt stays as a failure record.
     if row.get::<bool, _>("disabled") {
         warn!(user_id, ip = %ip, "Login refused: account disabled");
-        audit_attempt(
-            &state,
-            &client,
-            Outcome::Denied,
-            &email,
-            Some(user_id),
-            "account_disabled",
-        )
-        .await;
+        audit_attempt(&state, &client, Outcome::Denied, &email, "account_disabled").await;
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -687,11 +733,24 @@ pub async fn login(
         AuthMethod::Password,
         Action::Login,
         &client,
+        verified_hash.as_deref(),
     )
     .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to create session");
-        internal_json()
+    .map_err(|e| match e {
+        StartError::Disabled => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "This account is disabled. Ask a workspace administrator to reactivate it."
+            })),
+        ),
+        StartError::Changed => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Incorrect email or password." })),
+        ),
+        StartError::Db(e) => {
+            error!(error = %e, "Failed to create session");
+            internal_json()
+        }
     })?;
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit login");
@@ -958,10 +1017,11 @@ pub async fn setup_complete(
         AuthMethod::Setup,
         Action::Setup,
         &client,
+        None,
     )
     .await
     .map_err(|e| {
-        error!(error = %e, "Failed to create the first session during setup");
+        error!(error = ?e, "Failed to create the first session during setup");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 

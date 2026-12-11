@@ -16,6 +16,8 @@
 //! keyed by the SHA-256 of its decrypted contents, created on first use with
 //! the cookie's own expiry and its original issue time; revoking that row
 //! refuses the cookie, and a revoked or expired row is never re-created.
+//! The browser keeps sending the legacy cookie (it is not re-issued as a new
+//! one); the row decides, and the cookie is replaced at the next sign-in.
 //!
 //! Cookie names: `__Host-cg_session` when cookies are `Secure` (the default),
 //! which a sibling subdomain cannot set (S-18); `cg_session` when
@@ -487,10 +489,13 @@ pub(crate) async fn revoke_all(
     user_id: i64,
     reason: RevokeReason,
 ) -> Result<u64, sqlx::Error> {
-    sqlx::query("UPDATE users SET sessions_valid_after = NOW() WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET sessions_valid_after = \
+             GREATEST(COALESCE(sessions_valid_after, '-infinity'), NOW()) WHERE id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
     let result = sqlx::query(
         "UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = $2 \
          WHERE user_id = $1 AND revoked_at IS NULL",

@@ -112,8 +112,10 @@ pub async fn csrf_protection(req: Request<Body>, next: Next) -> Result<Response,
         // The bearer exemption is safe only when the bearer is what
         // authenticates the request: `auth::require_auth` refuses a
         // session-authenticated mutating request without the header, whatever
-        // else the request carries (S-11).
-        if !has_bearer && !crate::auth::has_csrf_header(req.headers()) {
+        // else the request carries (S-11). Sign-in and logout act on the
+        // session cookie and never on a bearer, so they get no exemption.
+        let cookie_route = req.uri().path().starts_with("/api/auth/");
+        if (cookie_route || !has_bearer) && !crate::auth::has_csrf_header(req.headers()) {
             warn!(
                 method = %method,
                 path = %req.uri().path(),

@@ -718,23 +718,27 @@ async fn concurrent_minting_and_parent_revocation_leave_no_survivor() {
                 }));
             }
         }
+        // Check only after every request has finished, the revocation
+        // included: a token checked earlier may simply predate it.
+        let mut minted = Vec::new();
         for task in tasks {
             let (status, token) = task.await.unwrap();
             assert!(matches!(status, 200 | 204 | 401), "unexpected {status}");
-            if let Some(token) = token {
-                created_total += 1;
-                assert_eq!(
-                    code(
-                        &bearer_client(&token),
-                        "GET",
-                        &server.url("/api/projects"),
-                        None
-                    )
-                    .await,
-                    401,
-                    "a descendant survived its parent's revocation"
-                );
-            }
+            minted.extend(token);
+        }
+        for token in minted {
+            created_total += 1;
+            assert_eq!(
+                code(
+                    &bearer_client(&token),
+                    "GET",
+                    &server.url("/api/projects"),
+                    None
+                )
+                .await,
+                401,
+                "a descendant survived its parent's revocation"
+            );
         }
         let survivors: i64 = sqlx::query_scalar(
             "WITH RECURSIVE fam AS (SELECT id FROM personal_access_tokens WHERE id = $1 \
@@ -1271,6 +1275,16 @@ async fn csrf_exemption_requires_the_bearer_to_authenticate() {
         "a token needs no CSRF header"
     );
     assert_eq!(post(Some(&cookie), None, true).await, 200);
+    // Sign-in and logout act on the cookie: a bearer never exempts them.
+    let logout = reqwest::Client::new()
+        .post(server.url("/api/auth/logout"))
+        .header("Cookie", &cookie)
+        .header("Authorization", format!("Bearer {pat}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 403);
+    assert_eq!(me(&server, &cookie).await, 200, "the session was not ended");
     // Reads need no header.
     assert_eq!(
         reqwest::Client::new()
@@ -1432,6 +1446,17 @@ async fn audit_events_cover_m1a_and_hold_no_secrets() {
     let dump = dump.join("\n");
     let log = server.log();
     let value = |c: &str| c.split_once('=').unwrap().1.to_string();
+    // A typed sign-in address is never stored (people type passwords into
+    // it): failed attempts name the account by id, or "unknown".
+    assert!(!dump.contains("nobody@acme.test"));
+    let unknown: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'auth.login' \
+           AND details->>'account' = 'unknown' AND target_id IS NULL",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unknown, 1);
     for secret in [
         PASSWORD.to_string(),
         "rotated-pass-2".into(),
@@ -1478,4 +1503,88 @@ async fn short_session_secret_is_a_clear_startup_error() {
     )
     .await;
     assert!(log.contains("SESSION_IDLE_TIMEOUT_MINUTES"), "{log}");
+}
+
+/// Review finding M-1: the password is checked before the session is
+/// created (Argon2 can wait in a queue). A password change or a disable that
+/// commits in between must win: the sign-in gets no session.
+#[tokio::test]
+async fn sign_in_racing_a_password_change_or_disable_gets_no_session() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let url = env.fresh_database("cg_m1a_login_race").await;
+    let server = Server::spawn(&url, &env.redis_url, &[]).await;
+    let (admin, _, _) = complete_setup(&server).await;
+    let db = db(&url).await;
+    let kai = new_user(&admin, &server, "kai@acme.test", "viewer").await;
+    let kai_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        .bind(kai)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let other_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    for (change, expected) in [
+        // A password change in flight (as `POST /api/account/password` does it).
+        (
+            "UPDATE users SET password_hash = $2, sessions_valid_after = NOW() WHERE id = $1",
+            401,
+        ),
+        // A disable in flight.
+        (
+            "UPDATE users SET disabled_at = NOW(), sessions_valid_after = NOW() WHERE id = $1 AND $2 <> ''",
+            403,
+        ),
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(change)
+            .bind(kai)
+            .bind(&other_hash)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // The sign-in reads the committed (old) state, verifies the old
+        // password, then waits on the account row held by `tx`.
+        let login = {
+            let url = server.url("/api/auth/login");
+            tokio::spawn(async move {
+                let resp = reqwest::Client::new()
+                    .post(url)
+                    .header("X-Checkgate-Request", "true")
+                    .json(&json!({ "email": "kai@acme.test", "password": PASSWORD }))
+                    .send()
+                    .await
+                    .unwrap();
+                (resp.status().as_u16(), session_cookie(&resp))
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tx.commit().await.unwrap();
+        let (status, cookie) = login.await.unwrap();
+        assert_eq!(status, expected, "{change}");
+        assert!(
+            cookie.is_none(),
+            "no session for a sign-in that lost the race"
+        );
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM user_sessions WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(kai)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(live, 0);
+        // Reset for the next case: Kai's own password, enabled.
+        sqlx::query("UPDATE users SET disabled_at = NULL, password_hash = $2 WHERE id = $1")
+            .bind(kai)
+            .bind(&kai_hash)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
 }
