@@ -465,6 +465,119 @@ export const accountApi = {
   },
 }
 
+// ---------------------------------------------------------------------------
+// Single sign-on (OpenID Connect)
+// ---------------------------------------------------------------------------
+
+/** A sign-in button: an enabled provider. Public. */
+export interface SsoButton {
+  slug: string
+  name: string
+}
+
+/** A provider as administrators see it. The client secret is never returned. */
+export interface IdentityProvider {
+  id: number
+  slug: string
+  display_name: string
+  preset: string
+  issuer: string
+  client_id: string
+  secret_source: 'db' | 'env'
+  has_client_secret: boolean
+  /** For `secret_source = env`: the variable to set on every server. */
+  secret_env_var: string | null
+  token_auth_method: 'client_secret_basic' | 'client_secret_post'
+  scopes: string[]
+  signing_algs: string[]
+  userinfo: boolean
+  enabled: boolean
+  /** The callback URL to register at the provider; null without CHECKGATE_PUBLIC_URL. */
+  redirect_uri: string | null
+  linked_identities: number
+  updated_at: string
+}
+
+/** Fields an administrator may send. `client_secret` is write-only: omit to keep, "" to remove. */
+export interface IdentityProviderInput {
+  slug?: string
+  display_name?: string
+  issuer?: string
+  client_id?: string
+  client_secret?: string
+  secret_source?: 'db' | 'env'
+  token_auth_method?: 'client_secret_basic' | 'client_secret_post'
+  scopes?: string[]
+  signing_algs?: string[]
+  userinfo?: boolean
+  enabled?: boolean
+}
+
+export interface ProviderCheck {
+  name: string
+  ok: boolean
+  detail: string
+}
+
+export interface LinkedIdentity {
+  id: number
+  provider: string
+  provider_name: string
+  provider_enabled: boolean
+  email_at_link: string | null
+  linked_at: string
+  last_login_at: string | null
+}
+
+export const ssoApi = {
+  /** Enabled providers for the sign-in page (no session needed). */
+  async buttons(): Promise<SsoButton[]> {
+    const res = await fetch(`${baseUrl()}/api/auth/providers`, { credentials: 'same-origin' })
+    return res.ok ? ((await res.json()) as SsoButton[]) : []
+  },
+
+  /** Where the browser goes to sign in with `slug`. */
+  startUrl(slug: string, returnTo = '/'): string {
+    return `${baseUrl()}/api/auth/oidc/${encodeURIComponent(slug)}/start?return_to=${encodeURIComponent(returnTo)}`
+  },
+
+  providers(): Promise<IdentityProvider[]> {
+    return request('/api/identity-providers')
+  },
+
+  create(input: IdentityProviderInput): Promise<IdentityProvider> {
+    return request('/api/identity-providers', { method: 'POST', body: JSON.stringify(input) })
+  },
+
+  update(id: number, input: IdentityProviderInput): Promise<IdentityProvider> {
+    return request(`/api/identity-providers/${id}`, { method: 'PATCH', body: JSON.stringify(input) })
+  },
+
+  remove(id: number): Promise<void> {
+    return request(`/api/identity-providers/${id}`, { method: 'DELETE' })
+  },
+
+  test(id: number): Promise<{ ok: boolean; checks: ProviderCheck[] }> {
+    return request(`/api/identity-providers/${id}/test`, { method: 'POST' })
+  },
+
+  identities(): Promise<LinkedIdentity[]> {
+    return request('/api/account/identities')
+  },
+
+  /** Starts linking; the browser then goes to `authorize_url`. */
+  link(provider: string, password?: string): Promise<{ authorize_url: string }> {
+    return request('/api/account/identities/link', {
+      method: 'POST',
+      body: JSON.stringify(password ? { provider, password } : { provider }),
+    })
+  },
+
+  unlink(id: number): Promise<void> {
+    return request(`/api/account/identities/${id}`, { method: 'DELETE' })
+  },
+}
+
 export interface SdkKeyInfo {
   id: number
   name: string

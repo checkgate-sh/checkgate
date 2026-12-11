@@ -4,6 +4,7 @@ import { KeyRound, Laptop, LogOut, ShieldCheck, UserCircle } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { accountApi, type SessionInfo } from '../api'
 import { PersonalAccessTokensSection, SectionCard } from './Settings'
+import { LinkedIdentitiesSection } from './SingleSignOn'
 
 const inputClass =
   'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
@@ -289,6 +290,7 @@ export default function Account() {
         </p>
       </SectionCard>
       <ChangePasswordSection />
+      <LinkedIdentitiesSection />
       <SessionsSection />
       <PersonalAccessTokensSection />
     </div>

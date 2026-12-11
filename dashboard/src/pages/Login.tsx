@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { Eye, EyeOff, LogIn, Clock } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
+import { SsoButtons, ssoErrorMessage } from './SingleSignOn'
 
 export default function Login() {
   const { login } = useAuth()
@@ -9,7 +10,10 @@ export default function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  const [error, setError] = useState('')
+  // A failed single sign-on comes back as /login?sso_error=<code>.
+  const [error, setError] = useState(
+    () => ssoErrorMessage(new URLSearchParams(window.location.search).get('sso_error')) ?? '',
+  )
   const [attemptsRemaining, setAttemptsRemaining] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [workspaceName, setWorkspaceName] = useState('')
@@ -138,7 +142,7 @@ export default function Login() {
 
           {/* Error banner */}
           {!isLocked && error && (
-            <div className="mb-5 p-3 rounded-lg bg-red-50 border border-red-200 text-red-600 text-sm">
+            <div role="alert" className="mb-5 p-3 rounded-lg bg-red-50 border border-red-200 text-red-600 text-sm">
               <p>{error}</p>
               {attemptsRemaining != null && attemptsRemaining > 0 && (
                 <p className="mt-1 text-xs text-red-500">
@@ -205,6 +209,8 @@ export default function Login() {
               {loading ? 'Signing in…' : isLocked ? `Locked (${formatLockout(lockoutSeconds)})` : 'Sign in'}
             </button>
           </form>
+
+          <SsoButtons />
 
           <p className="mt-6 text-center text-sm text-gray-500">
             No account yet?{' '}

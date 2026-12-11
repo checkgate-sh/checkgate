@@ -14,7 +14,9 @@ vi.mock('./context/AuthContext', () => ({
 vi.mock('./api', () => ({
   api: {
     listFlags: vi.fn(),
-  }
+  },
+  // The login page asks for single sign-on buttons.
+  ssoApi: { buttons: vi.fn().mockResolvedValue([]) },
 }))
 
 vi.mock('./context/EnvironmentContext', () => ({
