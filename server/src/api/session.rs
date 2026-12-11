@@ -8,13 +8,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use axum_extra::extract::cookie::{Cookie, PrivateCookieJar, SameSite};
+use axum_extra::extract::cookie::PrivateCookieJar;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use time::Duration;
 use tracing::{error, info, warn};
 
+use crate::audit_events::{self as audit, Action, Outcome};
 use crate::client_ip::ClientIp;
+use crate::sessions::{self, AuthMethod, ClientInfo, RevokeReason};
 use crate::setup;
 use crate::state::AppState;
 
@@ -139,16 +140,6 @@ async fn count_attempts(
 // Shared types
 // ---------------------------------------------------------------------------
 
-/// Stored encrypted inside the `lg_session` cookie.
-#[derive(Serialize, Deserialize)]
-struct SessionData {
-    user_id: i64,
-    expires_at: i64,
-    email: String,
-    name: String,
-    role: String,
-}
-
 /// Shape returned by `/api/auth/login`, `/api/auth/me`, and `/api/setup/complete`.
 #[derive(Serialize)]
 pub struct UserInfo {
@@ -195,20 +186,144 @@ struct LockoutError {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_session_cookie(value: String, secure: bool) -> Cookie<'static> {
-    Cookie::build(("lg_session", value))
-        .http_only(true)
-        .same_site(SameSite::Strict)
-        .secure(secure)
-        .path("/")
-        .max_age(Duration::days(7))
-        .build()
+fn internal_json() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "Internal error." })),
+    )
 }
 
-fn cookie_secure() -> bool {
-    std::env::var("COOKIE_SECURE")
-        .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
-        .unwrap_or(true)
+/// A sign-in attempt that changed nothing, for the audit log. The attempted
+/// address is recorded as the target (it may name no account).
+///
+/// The typed address is **never** stored: it is attacker-chosen, and people
+/// sometimes type a password into it. The target is the account it names,
+/// if any; otherwise the event records only that no account matched.
+async fn audit_attempt(
+    state: &AppState,
+    client: &ClientInfo,
+    outcome: Outcome,
+    email: &str,
+    reason: &'static str,
+) {
+    let target: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Could not resolve the account of a failed sign-in");
+            None
+        });
+    let actor = audit::Actor {
+        user_id: None,
+        display: None,
+        auth_method: Some(AuthMethod::Password.as_str()),
+        credential_id: None,
+    };
+    audit::record_attempt(
+        &state.db,
+        audit::Event {
+            action: Action::Login,
+            outcome,
+            actor: &actor,
+            client,
+            target_type: Some("user"),
+            target_id: target.map(|id| id.to_string()),
+            details: Some(serde_json::json!({
+                "reason": reason,
+                "account": if target.is_some() { "existing" } else { "unknown" },
+            })),
+        },
+    )
+    .await;
+}
+
+/// Why a sign-in that passed the password check still gets no session.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    Db(sqlx::Error),
+    /// The account was disabled meanwhile.
+    Disabled,
+    /// The account was deleted, or its password changed, meanwhile.
+    Changed,
+}
+
+impl From<sqlx::Error> for StartError {
+    fn from(e: sqlx::Error) -> Self {
+        StartError::Db(e)
+    }
+}
+
+/// Starts a session for `user_id` and records the sign-in, in one
+/// transaction. A session cookie the browser already presented is revoked:
+/// a sign-in always gets a new id, never one set before it (fixation).
+///
+/// The account row is re-read `FOR SHARE` first. The password was checked
+/// before this transaction (Argon2 can wait in a queue), so a password
+/// change or a disable may have committed since: the sign-in is refused
+/// unless the account is still enabled and, for a password sign-in, still
+/// has `verified_hash`. The lock also orders this sign-in against such a
+/// change that has not committed yet: the change waits, and then revokes
+/// the session this transaction creates.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site per sign-in kind; a struct would only rename the arguments"
+)]
+pub(crate) async fn start_session(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    jar: &PrivateCookieJar,
+    user_id: i64,
+    email: &str,
+    method: AuthMethod,
+    action: Action,
+    client: &ClientInfo,
+    verified_hash: Option<&str>,
+) -> Result<sessions::NewSession, StartError> {
+    let current: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT password_hash, disabled_at IS NOT NULL FROM users WHERE id = $1 FOR SHARE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match current {
+        None => return Err(StartError::Changed),
+        Some((_, true)) => return Err(StartError::Disabled),
+        Some((hash, false)) => {
+            if verified_hash.is_some_and(|v| hash.as_deref() != Some(v)) {
+                return Err(StartError::Changed);
+            }
+        }
+    }
+    if let Some(hash) = sessions::presented_hash(&state.sessions, jar) {
+        sessions::revoke_by_hash(conn, &hash, RevokeReason::Replaced).await?;
+    }
+    let session = sessions::create(conn, &state.sessions, user_id, method, client).await?;
+    let actor = audit::Actor {
+        user_id: Some(user_id),
+        display: Some(email.to_string()),
+        auth_method: Some(method.as_str()),
+        credential_id: Some(session.id),
+    };
+    audit::record(
+        conn,
+        audit::Event {
+            action,
+            outcome: Outcome::Success,
+            actor: &actor,
+            client,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            details: None,
+        },
+    )
+    .await?;
+    Ok(session)
+}
+
+/// The browser's cookies after a sign-in: the new session, and no legacy one.
+fn signed_in(state: &AppState, jar: PrivateCookieJar, token: String) -> PrivateCookieJar {
+    state.sessions.clear(jar).add(state.sessions.cookie(token))
 }
 
 /// Runs `f` (an Argon2 hash or verification) on the blocking pool, at most one
@@ -258,9 +373,9 @@ pub(crate) async fn hash_password(password: &str) -> Result<String, StatusCode> 
 /// Dummy Argon2id hash used when no real hash is available, so that the "user
 /// not found" and "wrong password" paths take the same time. Generated with
 /// default Argon2id parameters over an empty input; always fails verification.
-const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(crate) const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-async fn verify_password(password: &str, hash: &str) -> bool {
+pub(crate) async fn verify_password(password: &str, hash: &str) -> bool {
     let (password, hash) = (password.to_owned(), hash.to_owned());
     run_argon2(move || {
         PasswordHash::new(&hash).is_ok_and(|parsed| {
@@ -297,7 +412,11 @@ async fn get_is_setup_complete(state: &AppState) -> bool {
     clippy::arithmetic_side_effects,
     reason = "`oldest` is a timestamp read back from a NOW()-bounded window, so adding 15 minutes cannot approach the year-9999 overflow point"
 )]
-async fn check_lockout(state: &AppState, email: &str, ip: &str) -> Result<Option<i64>, StatusCode> {
+pub(crate) async fn check_lockout(
+    state: &AppState,
+    email: &str,
+    ip: &str,
+) -> Result<Option<i64>, StatusCode> {
     let policy = LoginPolicy::current();
     let counts = count_attempts(state, email, ip).await.map_err(|e| {
         error!(error = %e, "DB error checking login attempts");
@@ -351,7 +470,11 @@ async fn check_lockout(state: &AppState, email: &str, ip: &str) -> Result<Option
 /// window. The row stays as the failure record if the password is wrong (or
 /// the attempt is refused), and is cleared with the client's others on
 /// success.
-async fn reserve_attempt(state: &AppState, email: &str, ip: &str) -> Result<bool, StatusCode> {
+pub(crate) async fn reserve_attempt(
+    state: &AppState,
+    email: &str,
+    ip: &str,
+) -> Result<bool, StatusCode> {
     sqlx::query("INSERT INTO login_attempts (email, ip) VALUES ($1, $2)")
         .bind(email)
         .bind(ip)
@@ -369,7 +492,7 @@ async fn reserve_attempt(state: &AppState, email: &str, ip: &str) -> Result<bool
 }
 
 /// Purges attempt rows older than twice the window.
-async fn prune_attempts(state: &AppState) {
+pub(crate) async fn prune_attempts(state: &AppState) {
     // Best-effort cleanup: delete rows older than the lockout window to keep
     // the table from growing unbounded.
     let _ = sqlx::query(
@@ -385,7 +508,7 @@ async fn prune_attempts(state: &AppState) {
 /// Other clients' failures stay: a successful login elsewhere must not hand
 /// an attacker a fresh allowance, and they still count toward the account
 /// limit until they leave the window.
-async fn clear_attempts(state: &AppState, email: &str, ip: &str) {
+pub(crate) async fn clear_attempts(state: &AppState, email: &str, ip: &str) {
     let _ = sqlx::query("DELETE FROM login_attempts WHERE email = $1 AND ip = $2")
         .bind(email)
         .bind(ip)
@@ -405,9 +528,11 @@ async fn clear_attempts(state: &AppState, email: &str, ip: &str) {
 pub async fn login(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
     jar: PrivateCookieJar,
     Json(req): Json<LoginRequest>,
 ) -> Result<(PrivateCookieJar, Json<UserInfo>), (StatusCode, Json<serde_json::Value>)> {
+    let client = ClientInfo::from_parts(Some(client_ip), &headers);
     let email = req.email.trim().to_lowercase();
     // Failures are counted per client the way the rate limiter counts
     // requests: an IPv6 client usually controls a whole /64, so keying the
@@ -434,6 +559,7 @@ pub async fn login(
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
         );
+        audit_attempt(&state, &client, Outcome::Denied, &email, "locked_out").await;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -459,6 +585,7 @@ pub async fn login(
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
         );
+        audit_attempt(&state, &client, Outcome::Denied, &email, "locked_out").await;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -469,38 +596,42 @@ pub async fn login(
     }
 
     // ── User lookup ───────────────────────────────────────────────────────────
-    let row = sqlx::query("SELECT id, name, role, password_hash FROM users WHERE email = $1")
-        .bind(&email)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "DB error during login user lookup");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": "Internal error." })),
-            )
-        })?;
+    let row = sqlx::query(
+        "SELECT id, name, role, password_hash, disabled_at IS NOT NULL AS disabled \
+         FROM users WHERE email = $1",
+    )
+    .bind(&email)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "DB error during login user lookup");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Internal error." })),
+        )
+    })?;
 
     // ── Credential validation ─────────────────────────────────────────────────
     // Always call verify_password — even when the user doesn't exist or has no
     // password hash — so that "user not found" and "wrong password" take the same
     // time and cannot be distinguished by a timing side-channel.
-    let auth_ok = match &row {
+    let verified_hash: Option<String> = match &row {
         None => {
             verify_password(&req.password, DUMMY_HASH).await;
-            false
+            None
         }
         Some(r) => {
             let hash: Option<String> = r.get("password_hash");
             match hash {
                 None => {
                     verify_password(&req.password, DUMMY_HASH).await;
-                    false
+                    None
                 }
-                Some(h) => verify_password(&req.password, &h).await,
+                Some(h) => verify_password(&req.password, &h).await.then_some(h),
             }
         }
     };
+    let auth_ok = verified_hash.is_some();
 
     if !auth_ok {
         // The reserved row is the failure record, whether or not the user
@@ -529,6 +660,14 @@ pub async fn login(
             remaining_attempts = remaining,
             "Login failed: invalid credentials"
         );
+        audit_attempt(
+            &state,
+            &client,
+            Outcome::Failure,
+            &email,
+            "invalid_credentials",
+        )
+        .await;
 
         if remaining == 0 {
             return Err((
@@ -561,35 +700,70 @@ pub async fn login(
             Json(serde_json::json!({ "error": "Internal error." })),
         ));
     };
+    let user_id: i64 = row.get("id");
     let name: String = row.get("name");
     let role: String = row.get("role");
+
+    // Checked only after the password, so it reveals nothing to someone who
+    // does not know it. The reserved attempt stays as a failure record.
+    if row.get::<bool, _>("disabled") {
+        warn!(user_id, ip = %ip, "Login refused: account disabled");
+        audit_attempt(&state, &client, Outcome::Denied, &email, "account_disabled").await;
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "This account is disabled. Ask a workspace administrator to reactivate it."
+            })),
+        ));
+    }
 
     // Clear failure history on successful login.
     clear_attempts(&state, &email, &ip).await;
 
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin login transaction");
+        internal_json()
+    })?;
+    let session = start_session(
+        &mut tx,
+        &state,
+        &jar,
+        user_id,
+        &email,
+        AuthMethod::Password,
+        Action::Login,
+        &client,
+        verified_hash.as_deref(),
+    )
+    .await
+    .map_err(|e| match e {
+        StartError::Disabled => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "This account is disabled. Ask a workspace administrator to reactivate it."
+            })),
+        ),
+        StartError::Changed => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Incorrect email or password." })),
+        ),
+        StartError::Db(e) => {
+            error!(error = %e, "Failed to create session");
+            internal_json()
+        }
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit login");
+        internal_json()
+    })?;
+
     let workspace_name = get_workspace_name(&state).await;
     let is_setup_complete = get_is_setup_complete(&state).await;
 
-    let session = SessionData {
-        user_id: row.get("id"),
-        expires_at: time::OffsetDateTime::now_utc()
-            .unix_timestamp()
-            .saturating_add(7 * 24 * 60 * 60),
-        email: email.clone(),
-        name: name.clone(),
-        role: role.clone(),
-    };
-    let cookie_value = serde_json::to_string(&session).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "Internal error." })),
-        )
-    })?;
-
-    info!(email = %email, role = %role, ip = %ip, "Session created");
+    info!(user_id, session_id = session.id, role = %role, ip = %ip, "Session created");
 
     Ok((
-        jar.add(build_session_cookie(cookie_value, cookie_secure())),
+        signed_in(&state, jar, session.token),
         Json(UserInfo {
             email,
             name,
@@ -600,10 +774,76 @@ pub async fn login(
     ))
 }
 
-/// Clear the session cookie.
-pub async fn logout(jar: PrivateCookieJar) -> (PrivateCookieJar, StatusCode) {
-    let jar = jar.remove(Cookie::build(("lg_session", "")).path("/"));
-    (jar, StatusCode::NO_CONTENT)
+/// Ends the session server-side (on every instance at its next request) and
+/// clears the cookies. A legacy cookie is converted first, so its row is what
+/// is revoked and the cookie stays refused. `204`, also without a valid
+/// session. The cookies are cleared even when the database cannot record the
+/// revocation; that case answers `503`, so the caller knows the session may
+/// still be valid elsewhere.
+pub async fn logout(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    jar: PrivateCookieJar,
+) -> (PrivateCookieJar, StatusCode) {
+    let client = ClientInfo::from_parts(Some(client_ip), &headers);
+    let status = match end_session(&state, &jar, &client).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            error!(error = %e, "Could not record logout; the session may still be valid");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    };
+    (state.sessions.clear(jar), status)
+}
+
+async fn end_session(
+    state: &AppState,
+    jar: &PrivateCookieJar,
+    client: &ClientInfo,
+) -> Result<(), String> {
+    let claims = crate::auth::resolve_session(state, jar)
+        .await
+        .map_err(|s| format!("session lookup: {s}"))?;
+    let Some(claims) = claims else {
+        return Ok(());
+    };
+    let Some(session_id) = claims.session_id else {
+        return Ok(());
+    };
+    let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
+    let revoked = sessions::revoke_one(&mut tx, claims.user_id, session_id, RevokeReason::Logout)
+        .await
+        .map_err(|e| e.to_string())?;
+    if revoked {
+        let actor = audit::Actor {
+            user_id: Some(claims.user_id),
+            display: Some(claims.email.clone()),
+            auth_method: Some("session"),
+            credential_id: Some(session_id),
+        };
+        audit::record(
+            &mut tx,
+            audit::Event {
+                action: Action::Logout,
+                outcome: Outcome::Success,
+                actor: &actor,
+                client,
+                target_type: Some("session"),
+                target_id: Some(session_id.to_string()),
+                details: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    info!(
+        user_id = claims.user_id,
+        session_id, "Session ended (logout)"
+    );
+    crate::api::account::signal_recheck(state, claims.user_id).await;
+    Ok(())
 }
 
 /// Return the current user from the session cookie.
@@ -611,7 +851,7 @@ pub async fn me(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
 ) -> Result<Json<UserInfo>, StatusCode> {
-    let session = crate::auth::resolve_session(&state.db, &jar)
+    let session = crate::auth::resolve_session(&state, &jar)
         .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
@@ -636,10 +876,12 @@ pub async fn me(
 /// creates the admin; the rest see setup already complete and get 404.
 pub async fn setup_complete(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     jar: PrivateCookieJar,
     headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> Result<(PrivateCookieJar, Json<UserInfo>), StatusCode> {
+    let client = ClientInfo::from_parts(Some(client_ip), &headers);
     // Cheap pre-check so a finished installation answers 404 without a token.
     // Not relied upon: the authoritative check is repeated under the lock.
     if setup::is_setup_complete(&state.db)
@@ -765,6 +1007,24 @@ pub async fn setup_complete(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let user_id: i64 = row.get("id");
+    let session = start_session(
+        &mut db_tx,
+        &state,
+        &jar,
+        user_id,
+        &email,
+        AuthMethod::Setup,
+        Action::Setup,
+        &client,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = ?e, "Failed to create the first session during setup");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
     db_tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit setup transaction");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -773,20 +1033,8 @@ pub async fn setup_complete(
 
     info!(email = %email, workspace = %workspace_name, project = %project_name, "Setup complete — admin user created");
 
-    let session = SessionData {
-        user_id: row.get("id"),
-        expires_at: time::OffsetDateTime::now_utc()
-            .unix_timestamp()
-            .saturating_add(7 * 24 * 60 * 60),
-        email: email.clone(),
-        name: name.clone(),
-        role: "admin".into(),
-    };
-    let cookie_value =
-        serde_json::to_string(&session).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
     Ok((
-        jar.add(build_session_cookie(cookie_value, cookie_secure())),
+        signed_in(&state, jar, session.token),
         Json(UserInfo {
             email,
             name,

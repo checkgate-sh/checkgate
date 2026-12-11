@@ -1,9 +1,12 @@
-use crate::auth::{AuthContext, get_session_claims};
+use crate::audit_events::{self as audit, Action, Outcome};
+use crate::auth::{AuthContext, SessionClaims, get_session_claims};
+use crate::client_ip::ClientIp;
+use crate::sessions::{self, ClientInfo, RevokeReason};
 use crate::state::AppState;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -33,6 +36,10 @@ pub struct UserInfo {
     pub email: String,
     pub role: String,
     pub created_at: String,
+    /// When the account was disabled; `None` while it is active.
+    pub disabled_at: Option<String>,
+    /// Live dashboard sessions.
+    pub active_sessions: i64,
 }
 
 #[derive(Deserialize)]
@@ -56,14 +63,21 @@ pub async fn list_users(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let rows =
-        sqlx::query("SELECT id, name, email, role, created_at FROM users ORDER BY created_at ASC")
-            .fetch_all(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to list users");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
+    let rows = sqlx::query(
+        "SELECT u.id, u.name, u.email, u.role, u.created_at, u.disabled_at, \
+                (SELECT count(*) FROM user_sessions s \
+                  WHERE s.user_id = u.id AND s.revoked_at IS NULL AND s.expires_at > NOW() \
+                    AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
+                    AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after) \
+                ) AS active_sessions \
+         FROM users u ORDER BY u.created_at ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to list users");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let users = rows
         .iter()
@@ -75,6 +89,17 @@ pub async fn list_users(
                 email: row.get("email"),
                 role: row.get("role"),
                 created_at: format_rfc3339(created_at),
+                disabled_at: row
+                    .get::<Option<time::OffsetDateTime>, _>("disabled_at")
+                    .map(format_rfc3339),
+                active_sessions: if row
+                    .get::<Option<time::OffsetDateTime>, _>("disabled_at")
+                    .is_some()
+                {
+                    0
+                } else {
+                    row.get("active_sessions")
+                },
             }
         })
         .collect();
@@ -84,8 +109,13 @@ pub async fn list_users(
 
 pub async fn create_user(
     State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Response, StatusCode> {
+    let claims = get_session_claims(&ctx).ok_or(StatusCode::UNAUTHORIZED)?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
     let name = req.name.trim().to_string();
     let email = req.email.trim().to_lowercase();
     let role = req.role.trim().to_string();
@@ -103,6 +133,10 @@ pub async fn create_user(
 
     let password_hash = hash_password(&req.password).await?;
 
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let row = sqlx::query(
         "INSERT INTO users (name, email, role, password_hash) VALUES ($1, $2, $3, $4) \
          RETURNING id, created_at",
@@ -111,7 +145,7 @@ pub async fn create_user(
     .bind(&email)
     .bind(&role)
     .bind(&password_hash)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         if e.to_string().to_lowercase().contains("unique") {
@@ -139,8 +173,29 @@ pub async fn create_user(
 
     let id: i64 = row.get("id");
     let created_at: time::OffsetDateTime = row.get("created_at");
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::UserCreate,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(json!({ "role": role })),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit user creation");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit user creation");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
-    info!(user_id = id, email = %email, role = %role, "User created");
+    info!(user_id = id, role = %role, "User created");
 
     Ok(Json(UserInfo {
         id,
@@ -148,6 +203,8 @@ pub async fn create_user(
         email,
         role,
         created_at: format_rfc3339(created_at),
+        disabled_at: None,
+        active_sessions: 0,
     })
     .into_response())
 }
@@ -155,13 +212,17 @@ pub async fn create_user(
 pub async fn delete_user(
     State(state): State<AppState>,
     jar: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
+    let claims = get_session_claims(&jar).ok_or(StatusCode::UNAUTHORIZED)?;
     // Prevent self-deletion — the client check can be bypassed via direct API calls.
-    if get_session_claims(&jar).is_some_and(|claims| claims.user_id == id) {
+    if claims.user_id == id {
         warn!(user_id = id, "Rejected self-delete attempt");
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let client = ClientInfo::from_parts(Some(ip), &headers);
 
     // Use a transaction with FOR UPDATE so concurrent admin deletions cannot
     // both pass the "at least one admin remains" check simultaneously.
@@ -170,34 +231,20 @@ pub async fn delete_user(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let user_row = sqlx::query("SELECT role FROM users WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to fetch user for delete");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let user_row = sqlx::query(
+        "SELECT role, disabled_at IS NOT NULL AS disabled FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(lock_error("Failed to fetch user for delete"))?
+    .ok_or(StatusCode::NOT_FOUND)?;
 
     let role: String = user_row.get("role");
+    let disabled: bool = user_row.get("disabled");
 
-    if role == "admin" {
-        // Lock all admin rows to prevent a concurrent delete from racing past this check.
-        let admin_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM (SELECT id FROM users WHERE role = 'admin' FOR UPDATE) AS a",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to count admins");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-        if admin_count <= 1 {
-            let _ = tx.rollback().await;
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
+    if role == "admin" && !disabled && !another_enabled_admin(&mut tx, id).await? {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -208,6 +255,23 @@ pub async fn delete_user(
             error!(error = %e, "Failed to delete user");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::UserDelete,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&jar, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(json!({ "role": role })),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit user deletion");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Transaction commit failed");
@@ -215,6 +279,324 @@ pub async fn delete_user(
     })?;
 
     info!(user_id = id, "User deleted");
+    // Its sessions and tokens were deleted with it; close its streams now.
+    super::account::signal_recheck(&state, id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A database error while locking account rows. Two concurrent removals of
+/// two different admins can deadlock (each holds its target and waits for
+/// the other's); PostgreSQL aborts one, which is answered `409` (try again)
+/// instead of `500`. The last-admin rule holds either way.
+fn lock_error(what: &'static str) -> impl Fn(sqlx::Error) -> StatusCode {
+    move |e| {
+        if e.as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "40P01")
+        {
+            warn!("{what}: deadlock with a concurrent account change; answered 409");
+            return StatusCode::CONFLICT;
+        }
+        error!(error = %e, "{what}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+/// Whether an enabled workspace admin other than `except` exists. Locks the
+/// admin rows, so two concurrent removals (delete or disable) cannot both
+/// pass and leave the workspace without one.
+async fn another_enabled_admin(
+    tx: &mut sqlx::PgTransaction<'_>,
+    except: i64,
+) -> Result<bool, StatusCode> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT id FROM users \
+          WHERE role = 'admin' AND disabled_at IS NULL AND id <> $1 FOR UPDATE) AS a",
+    )
+    .bind(except)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(lock_error("Failed to count admins"))?;
+    Ok(count > 0)
+}
+
+fn admin_claims(ctx: &AuthContext) -> Result<SessionClaims, StatusCode> {
+    get_session_claims(ctx).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// `POST /api/users/{id}/disable`: the account can no longer sign in, and
+/// its sessions, personal access tokens and streams stop working on every
+/// instance. Its sessions are ended (they stay ended after reactivation);
+/// its tokens are suspended, not deleted, and work again after reactivation.
+/// Refused for yourself and for the last enabled workspace admin.
+pub async fn disable_user(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let claims = admin_claims(&ctx)?;
+    if claims.user_id == id {
+        warn!(user_id = id, "Rejected self-disable attempt");
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let row = sqlx::query(
+        "SELECT role, disabled_at IS NOT NULL AS disabled FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(lock_error("Failed to fetch user for disable"))?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    if row.get::<bool, _>("disabled") {
+        return Ok(Json(json!({ "disabled": true, "sessions_ended": 0 })));
+    }
+    if row.get::<String, _>("role") == "admin" && !another_enabled_admin(&mut tx, id).await? {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    sqlx::query("UPDATE users SET disabled_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to disable user");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let ended = sessions::revoke_all(&mut tx, id, RevokeReason::Disabled)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to end sessions of disabled user");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::UserDisable,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(json!({ "sessions_revoked": ended })),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit disable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit disable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    info!(user_id = id, sessions_ended = ended, "User disabled");
+    super::account::signal_recheck(&state, id).await;
+    Ok(Json(json!({ "disabled": true, "sessions_ended": ended })))
+}
+
+/// `POST /api/users/{id}/enable`: reactivates a disabled account. Its
+/// personal access tokens work again; its old sessions stay ended.
+pub async fn enable_user(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let claims = admin_claims(&ctx)?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let result = sqlx::query(
+        "UPDATE users SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to enable user");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if result.rows_affected() == 0 {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to look up user");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        return if exists {
+            Ok(Json(json!({ "disabled": false })))
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        };
+    }
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::UserEnable,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: None,
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit enable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit enable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    info!(user_id = id, "User reactivated");
+    Ok(Json(json!({ "disabled": false })))
+}
+
+/// `GET /api/users/{id}/sessions`: an account's live sessions. Workspace
+/// admins only, like `GET /api/users` (a read: an admin's read-only token may
+/// list them too).
+pub async fn list_user_sessions(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<sessions::SessionInfo>>, StatusCode> {
+    let claims = admin_claims(&ctx)?;
+    if claims.role != "admin" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let current = (claims.user_id == id)
+        .then_some(claims.session_id)
+        .flatten();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to look up user");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !exists {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let list = sessions::list(&state.db, id, current).await.map_err(|e| {
+        error!(error = %e, "Failed to list sessions");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(list))
+}
+
+async fn admin_revoke(
+    state: &AppState,
+    ctx: &AuthContext,
+    client: &ClientInfo,
+    user_id: i64,
+    session_id: Option<i64>,
+) -> Result<u64, StatusCode> {
+    let claims = admin_claims(ctx)?;
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let ended = match session_id {
+        Some(sid) => u64::from(
+            sessions::revoke_one(&mut tx, user_id, sid, RevokeReason::Admin)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to revoke session");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?,
+        ),
+        None => {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                    .bind(user_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        error!(error = %e, "Failed to look up user");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
+            if !exists {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            sessions::revoke_all(&mut tx, user_id, RevokeReason::Admin)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to revoke sessions");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+        }
+    };
+    if session_id.is_some() && ended == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::AdminSessionRevoke,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(ctx, &claims),
+            client,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            details: Some(json!({ "session_id": session_id, "sessions_revoked": ended })),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit session revocation");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit session revocation");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    info!(
+        user_id,
+        ?session_id,
+        sessions_ended = ended,
+        "Sessions ended by an administrator"
+    );
+    super::account::signal_recheck(state, user_id).await;
+    Ok(ended)
+}
+
+/// `DELETE /api/users/{id}/sessions`: signs the account out everywhere.
+pub async fn revoke_user_sessions(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let ended = admin_revoke(&state, &ctx, &client, id, None).await?;
+    Ok(Json(json!({ "sessions_ended": ended })))
+}
+
+/// `DELETE /api/users/{id}/sessions/{session_id}`: ends one session.
+pub async fn revoke_user_session(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path((id, session_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    admin_revoke(&state, &ctx, &client, id, Some(session_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -222,9 +604,12 @@ pub async fn delete_user(
 // Routers
 // ---------------------------------------------------------------------------
 
-/// Read-only — any authenticated user.
+/// Read-only — any authenticated user reaches them; the handlers allow
+/// workspace admins only.
 pub fn read_router() -> Router<AppState> {
-    Router::new().route("/users", get(list_users))
+    Router::new()
+        .route("/users", get(list_users))
+        .route("/users/{id}/sessions", get(list_user_sessions))
 }
 
 /// Write routes — require admin role.
@@ -232,4 +617,11 @@ pub fn write_router() -> Router<AppState> {
     Router::new()
         .route("/users", post(create_user))
         .route("/users/{id}", delete(delete_user))
+        .route("/users/{id}/disable", post(disable_user))
+        .route("/users/{id}/enable", post(enable_user))
+        .route("/users/{id}/sessions", delete(revoke_user_sessions))
+        .route(
+            "/users/{id}/sessions/{session_id}",
+            delete(revoke_user_session),
+        )
 }

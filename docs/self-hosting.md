@@ -207,7 +207,9 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CHECKGATE_MODE` | _(auto)_ | Image only: `all-in-one` or `external`. Unset: external if `DATABASE_URL` or `REDIS_URL` is set. |
-| `SESSION_SECRET` | _(none — required)_ | Secret for encrypting session cookies. A random ≥32-char string. Release builds refuse to start without it. |
+| `SESSION_SECRET` | _(none — required)_ | Secret for encrypting session cookies. At least 32 random bytes; a shorter value stops the server at startup with an error. Release builds refuse to start without it. Changing it signs everybody out once. |
+| `SESSION_MAX_AGE_HOURS` | `168` | Absolute lifetime of a dashboard session (1–720 hours) |
+| `SESSION_IDLE_TIMEOUT_MINUTES` | _(unset: off)_ | End a dashboard session after this long without a request (5–43200 minutes); `0` or unset turns it off |
 | `SETUP_TOKEN` | _(generated)_ | One-time token for the setup wizard, ≥16 chars. Unset: each instance generates one (see [First-run setup](#first-run-setup)). |
 | `SETUP_TOKEN_FILE` | `checkgate-setup-token` (image: `/var/lib/checkgate/setup-token`) | Where a generated setup token is written. |
 | `DATABASE_URL` | _(none — required)_ | PostgreSQL connection string. Set by the image in all-in-one mode; required in external mode and for the bare binary. |
@@ -216,7 +218,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `POSTGRES_USER` | `checkgate` | All-in-one only: username for the bundled PostgreSQL |
 | `POSTGRES_DB` | `checkgate` | All-in-one only: database name for the bundled PostgreSQL |
 | `REDIS_PASSWORD` | _(unset)_ | All-in-one only: password for the bundled Redis |
-| `COOKIE_SECURE` | `true` | Set `false` for local HTTP development. Controls the `Secure` cookie flag. |
+| `COOKIE_SECURE` | `true` | Set `false` for local HTTP development. Controls the `Secure` cookie flag; the session cookie is named `__Host-cg_session` when it is set and `cg_session` when it is not. |
 | `TRUSTED_PROXIES` | _(none)_ | IPs/CIDRs whose forwarding header is believed (see [Rate limits](#rate-limits)) |
 | `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | Header trusted proxies set: `x-forwarded-for`, or `forwarded` (RFC 7239). Only one is ever read. |
 | `RATE_LIMIT_AUTH_PER_MINUTE` | `20` | Per-client login/setup budget; `0` disables |
@@ -245,7 +247,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS` | `10` | Wait for a bootstrap slot before `503` |
 | `PLAYGROUND_MAX_CONCURRENT` | ¼ of `DB_MAX_CONNECTIONS`, 1–4 | Evaluation-playground requests evaluated at once per instance (1–1024), separate from the SDK limits above; further requests get `503` with `Retry-After` immediately (not queued) |
 | `SSE_HEARTBEAT_INTERVAL_SECS` | `15` | Quiet time before a stream gets a `heartbeat` event (1–300). SDKs reconnect after 3 missed intervals; keep it below your proxy's idle timeout |
-| `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, that the credential has not expired and, for a personal access token, that it has not been revoked (1–3600). Removing a member closes their streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
+| `SSE_SESSION_RECHECK_SECS` | `30` | How often a stream opened with a session or personal access token re-checks that its user may still read every project it covers, that the account is not disabled, and that the session or token has not been revoked or expired (1–3600). Removing a member, ending a session, revoking a token, changing a password or disabling an account closes the affected streams at once through Redis; this is the backstop when that signal is lost. SDK-key streams are not rechecked (revoking a key closes them) |
 | `SSE_RESYNC_SPREAD_MS` | `5000` | Window over which resynced streams are closed |
 | `TCP_USER_TIMEOUT_SECS` | `60` | Linux: abort connections whose data stays unacknowledged this long; `0` disables |
 | `REDIS_CHANNEL` | `checkgate_updates` | Redis Pub/Sub channel for change events; also prefixes the ingest-quota keys, so deployments sharing one Redis must use different values |
@@ -262,6 +264,18 @@ from being forged. Release builds refuse to start without it.
 # Generate a secure session secret
 openssl rand -hex 32
 ```
+
+Dashboard sessions are stored in PostgreSQL; the cookie holds only a random
+session id. Signing out, **Sign out everywhere** and password changes (My
+account), and an administrator ending someone's sessions or disabling an
+account (Users), take effect on every instance at the next request, and open
+dashboard streams close at once. A disabled account cannot sign in, and its
+personal access tokens stop working until it is reactivated. Every such
+action, and every sign-in attempt, is recorded in the `audit_events` table.
+
+Mutating API requests authenticated by the session cookie must carry the
+`X-Checkgate-Request` header (the dashboard always sends it). Requests
+authenticated by a personal access token or SDK key do not need it.
 
 SDK keys are managed through the dashboard Settings page. The first key is auto-generated on first boot. Additional keys can be created and revoked without restarting the server.
 
@@ -661,6 +675,38 @@ The server applies any new migrations before accepting traffic. Existing data is
 except as the release notes say: from 0.1.31, impressions and events older than
 `ANALYTICS_RETENTION_DAYS` (default 90) are deleted after the upgrade — set it
 before upgrading if you need them (see [Upgrading to 0.1.31](./operations/upgrading.md)).
+
+### Upgrading to 0.3.0: server-side sessions
+
+- **Sessions.** Existing 0.2.x sessions (`lg_session` cookies) keep working for
+  up to seven days after the upgrade, each as a revocable server-side session,
+  then people sign in again. Their expiry is never extended.
+- **Rolling upgrades.** While 0.2.x instances still serve traffic, they do not
+  honour signing out, ended sessions, disabled accounts or token revocation
+  cascades, and they keep issuing 0.2.x cookies. Replace every old instance
+  before you rely on disabling an account or ending sessions.
+- **Pending change requests.** Requests made before the upgrade (or by a 0.2.x
+  instance during it) record only an email address, which does not prove who
+  made them. Nobody can approve them, and their authors cannot withdraw them;
+  a reviewer can reject them and an administrator can cancel them, and the
+  change can be proposed again. Decide pending requests before upgrading to
+  avoid this.
+- **`SESSION_SECRET` shorter than 32 bytes** now stops the server with an
+  error (it used to crash with a panic).
+
+**Rolling back to 0.2.1.** Stop every 0.3.0 instance, set a **new**
+`SESSION_SECRET` for 0.2.1 (0.2.1 keeps sessions in the cookie only, so a new
+secret is the only way to refuse cookies that 0.3.0 had ended), then run:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -c "SET checkgate.session_secret_rotated = 'yes'" \
+  -f scripts/rollback/v0.3.0-to-v0.2.1.sql
+```
+
+The script keeps disabled accounts unable to sign in or use their tokens
+under 0.2.1, and removes the 0.3.0 migration records. Starting 0.3.0 again
+restores those accounts as they were (still disabled).
 
 ### Upgrading to the release with deployment modes and setup tokens
 

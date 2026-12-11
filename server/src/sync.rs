@@ -71,6 +71,13 @@ pub enum EventKind {
     /// other users' streams are untouched. Instances older than 0.2.1 parse it
     /// as [`EventKind::Other`] and ignore it.
     RevokeMember,
+    /// One of a user's credentials changed (a session or token revoked, the
+    /// password changed, the account disabled): re-check that user's
+    /// session- and token-authenticated streams now, instead of at the next
+    /// periodic recheck ([`SyncEvent::recheck_user_id`]). Streams whose
+    /// credential is still valid stay open. Instances older than 0.3.0 parse
+    /// it as [`EventKind::Other`] and ignore it.
+    RecheckAccess,
     Other,
 }
 
@@ -99,6 +106,8 @@ pub struct SyncEvent {
     pub revision: Option<i64>,
     /// Set for [`EventKind::RevokeMember`] only.
     pub revocation: Option<Revocation>,
+    /// Set for [`EventKind::RecheckAccess`] only.
+    pub recheck_user_id: Option<i64>,
     /// The JSON forwarded verbatim to SDKs as an `update` event.
     pub payload: String,
 }
@@ -118,6 +127,7 @@ impl SyncEvent {
             Some("DELETE") => EventKind::Delete,
             Some("RESYNC") => EventKind::Resync,
             Some("REVOKE_MEMBER") => EventKind::RevokeMember,
+            Some("RECHECK_ACCESS") => EventKind::RecheckAccess,
             _ => EventKind::Other,
         };
         let revocation = match kind {
@@ -136,11 +146,18 @@ impl SyncEvent {
             }
             _ => None,
         };
-        // A malformed revocation routes nowhere.
-        let kind = if kind == EventKind::RevokeMember && revocation.is_none() {
-            EventKind::Other
-        } else {
-            kind
+        let recheck_user_id = match kind {
+            EventKind::RecheckAccess => value
+                .as_ref()
+                .and_then(|v| v.get("user_id"))
+                .and_then(serde_json::Value::as_i64),
+            _ => None,
+        };
+        // A malformed revocation or recheck routes nowhere.
+        let kind = match kind {
+            EventKind::RevokeMember if revocation.is_none() => EventKind::Other,
+            EventKind::RecheckAccess if recheck_user_id.is_none() => EventKind::Other,
+            kind => kind,
         };
         let key = match kind {
             EventKind::Upsert => value
@@ -160,6 +177,7 @@ impl SyncEvent {
                 .and_then(|v| v.get("revision"))
                 .and_then(serde_json::Value::as_i64),
             revocation,
+            recheck_user_id,
             payload,
         }
     }
@@ -182,6 +200,22 @@ impl SyncEvent {
                 project_id,
                 user_id,
             }),
+            recheck_user_id: None,
+        }
+    }
+
+    /// Re-checks `user_id`'s streams on this instance and (published through
+    /// Redis) every other one: see [`EventKind::RecheckAccess`].
+    pub fn recheck_access(user_id: i64) -> Self {
+        SyncEvent {
+            kind: EventKind::RecheckAccess,
+            payload: serde_json::json!({ "type": "RECHECK_ACCESS", "user_id": user_id })
+                .to_string(),
+            env_id: None,
+            key: None,
+            revision: None,
+            revocation: None,
+            recheck_user_id: Some(user_id),
         }
     }
 
@@ -195,6 +229,7 @@ impl SyncEvent {
             key: None,
             revision: None,
             revocation: None,
+            recheck_user_id: None,
         }
     }
 
@@ -205,6 +240,7 @@ impl SyncEvent {
             key: None,
             revision: None,
             revocation: None,
+            recheck_user_id: None,
             payload: RESYNC_MESSAGE.to_string(),
         }
     }
@@ -984,6 +1020,26 @@ mod tests {
         ] {
             let e = SyncEvent::parse(bad.into());
             assert_eq!((e.kind, e.revocation), (EventKind::Other, None), "{bad}");
+        }
+    }
+
+    #[test]
+    fn recheck_round_trips_and_rejects_malformed() {
+        let sent = SyncEvent::recheck_access(42);
+        let got = SyncEvent::parse(sent.payload.clone());
+        assert_eq!(got.kind, EventKind::RecheckAccess);
+        assert_eq!(got.recheck_user_id, Some(42));
+        assert_eq!((got.env_id, got.revocation), (None, None));
+        for bad in [
+            r#"{"type":"RECHECK_ACCESS"}"#,
+            r#"{"type":"RECHECK_ACCESS","user_id":"42"}"#,
+        ] {
+            let e = SyncEvent::parse(bad.into());
+            assert_eq!(
+                (e.kind, e.recheck_user_id),
+                (EventKind::Other, None),
+                "{bad}"
+            );
         }
     }
 

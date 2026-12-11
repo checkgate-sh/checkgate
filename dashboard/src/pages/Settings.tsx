@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
 import { tokensApi, type TokenInfo, type NewTokenResponse, type TokenScope } from '../api'
 
-function SectionCard({ icon: Icon, title, description, children }: {
+export function SectionCard({ icon: Icon, title, description, children }: {
   icon: React.ElementType
   title: string
   description: string

@@ -333,7 +333,8 @@ async fn seed(base: &str) -> Seeded {
         .get_all("set-cookie")
         .iter()
         .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
-        .find(|v| v.starts_with("lg_session="))
+        // `cg_session` (v0.3.0+, COOKIE_SECURE=false) or `lg_session` (v0.2.x).
+        .find(|v| v.starts_with("cg_session=") || v.starts_with("lg_session="))
         .unwrap();
     let session = with_header("cookie", &cookie);
     let token = send(

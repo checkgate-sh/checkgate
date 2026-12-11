@@ -30,6 +30,24 @@ export interface ApiUser {
   name: string
   role: string
   created_at: string
+  /** When the account was disabled; null while it is active. */
+  disabled_at?: string | null
+  /** Live dashboard sessions. */
+  active_sessions?: number
+}
+
+/** A live dashboard session. Never carries the secret in the cookie. */
+export interface SessionInfo {
+  id: number
+  auth_method: 'password' | 'setup' | 'legacy' | 'oidc' | 'break_glass'
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  idle_expires_at: string | null
+  client_ip: string | null
+  user_agent: string | null
+  /** The session of the browser making the request. */
+  current: boolean
 }
 
 function baseUrl(): string {
@@ -401,6 +419,50 @@ export const userApi = {
   remove(id: number): Promise<void> {
     return request(`/api/users/${id}`, { method: 'DELETE' })
   },
+
+  disable(id: number): Promise<{ disabled: boolean; sessions_ended: number }> {
+    return request(`/api/users/${id}/disable`, { method: 'POST' })
+  },
+
+  enable(id: number): Promise<{ disabled: boolean }> {
+    return request(`/api/users/${id}/enable`, { method: 'POST' })
+  },
+
+  sessions(id: number): Promise<SessionInfo[]> {
+    return request(`/api/users/${id}/sessions`)
+  },
+
+  revokeSessions(id: number): Promise<{ sessions_ended: number }> {
+    return request(`/api/users/${id}/sessions`, { method: 'DELETE' })
+  },
+
+  revokeSession(id: number, sessionId: number): Promise<void> {
+    return request(`/api/users/${id}/sessions/${sessionId}`, { method: 'DELETE' })
+  },
+}
+
+/** The signed-in person's own sessions and password (My account). */
+export const accountApi = {
+  sessions(): Promise<SessionInfo[]> {
+    return request('/api/account/sessions')
+  },
+
+  revokeSession(id: number): Promise<void> {
+    return request(`/api/account/sessions/${id}`, { method: 'DELETE' })
+  },
+
+  /** Signs out every session, this browser included. */
+  revokeAll(): Promise<{ sessions_ended: number }> {
+    return request('/api/account/sessions/revoke-all', { method: 'POST' })
+  },
+
+  /** Ends every other session; this browser receives a new session id. */
+  changePassword(currentPassword: string, newPassword: string): Promise<{ other_sessions_ended: number }> {
+    return request('/api/account/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    })
+  },
 }
 
 export interface SdkKeyInfo {
@@ -448,6 +510,8 @@ export type TokenScope = 'read_only' | 'propose' | 'read_write'
 
 export interface TokenInfo {
   id: number
+  /** The token that created this one; revoking it revoked this one too. */
+  parent_token_id?: number | null
   name: string
   prefix: string
   scope: TokenScope

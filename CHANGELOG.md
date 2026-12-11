@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Revocable server-side sessions.** Dashboard sessions are stored in
+  PostgreSQL and the cookie (`__Host-cg_session`, or `cg_session` with
+  `COOKIE_SECURE=false`) holds only a random id. Signing out ends the session
+  on every instance at its next request; a copied cookie stops working.
+  `SESSION_MAX_AGE_HOURS` (default 168) and `SESSION_IDLE_TIMEOUT_MINUTES`
+  (default off) set the lifetimes. Expired sessions are cleaned up hourly.
+- **My account** (dashboard): change your password, see where you are signed
+  in, sign out a single session or everywhere, manage your tokens.
+  `GET /api/account/sessions`, `DELETE /api/account/sessions/{id}`,
+  `POST /api/account/sessions/revoke-all`, `POST /api/account/password`
+  (a dashboard session is required; tokens get `403`).
+- **Disable and reactivate accounts** (Users page;
+  `POST /api/users/{id}/disable`, `POST /api/users/{id}/enable`). A disabled
+  account cannot sign in, its sessions end, and its personal access tokens
+  and streams stop working on every instance; reactivating restores the tokens,
+  never the sessions. Administrators can also list and end a person's
+  sessions (`GET`/`DELETE /api/users/{id}/sessions`,
+  `DELETE /api/users/{id}/sessions/{session_id}`). The last active workspace
+  administrator cannot be disabled or deleted.
+- **Audit events** (`audit_events` table) for sign-in success and failure,
+  logout, session revocation, password changes, account disable/enable,
+  account creation and deletion, and token creation and revocation. A
+  change and its event are committed together. No password, token or session
+  id is ever recorded. The flag audit log and its API are unchanged.
+
 ### Security
 
 - **Access decisions use the account id, not the email address.** Who owns a
@@ -23,7 +50,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   be told apart from the reviewer. A reviewer can reject it, an admin can
   cancel it, and the change can be proposed again.
 
+- **Token families.** A personal access token created by another token
+  records its parent, and revoking a token now revokes every token it
+  created, transitively. A token still cannot create a more capable or
+  longer-lived one. Tokens created before this release have no recorded
+  parent, so revoking one of them revokes only itself.
+- **Password changes** end every other session of the account and give the
+  current browser a new session id; the current password is required and is
+  checked under the sign-in lockout limits.
+- **A sign-in always issues a new session id** and ends the session the
+  browser presented, if any (session fixation).
+- **CSRF:** a mutating request authenticated by the session cookie now always
+  needs the `X-Checkgate-Request` header, even when it also carries an
+  unrelated `Authorization: Bearer` value; so do sign-in and logout.
+- **Sign-in re-checks the account** after the password check: a sign-in
+  that races a password change or a disable gets no session.
+- Failed sign-in audit events record the account by id (or that no account
+  matched), never the typed address.
+- **`SESSION_SECRET` shorter than 32 bytes** stops the server with a clear
+  error instead of a panic.
+- **Change-request ownership is never inferred.** An id filled from an email
+  address (for requests made before this release, or by an older instance
+  during a rolling upgrade) no longer decides anything: such a request cannot
+  be approved by anyone or withdrawn as one's own; reject or cancel it and
+  propose it again. Only ids written from the authenticated account count.
+- Bearer tokens are routed by prefix (`pat_` to tokens, anything else to SDK
+  keys), and a token's `last_used_at` is written at most every five minutes,
+  so a token request costs one database statement instead of three.
+
 ### Database
+
+- Migration `20261212000032_credential_lifecycle` adds `user_sessions`,
+  `users.disabled_at`, `users.sessions_valid_after`,
+  `users.password_changed_at`, `personal_access_tokens.parent_token_id`
+  (`ON DELETE CASCADE`) and `change_requests.requester_id_verified`, and
+  records when sessions moved to the server (`settings.sessions_v2_since`):
+  0.2.x `lg_session` cookies are accepted, each as one revocable session,
+  for seven days after it, then refused. Migration
+  `20261212000033_audit_events` adds `audit_events`. Both are additive.
+  Drain 0.2.x instances before relying on disable, revocation or token
+  cascades: they do not enforce them. To roll back, follow
+  `scripts/rollback/v0.3.0-to-v0.2.1.sql` (it requires a new
+  `SESSION_SECRET` for 0.2.1 and keeps disabled accounts locked out).
 
 - Migration `20261211000031_identity_by_user_id` adds nullable
   `change_requests.requested_by_user_id`, `change_requests.reviewed_by_user_id`
@@ -34,10 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   names the account, with the same rule, on rows written by older instances
   during a rolling upgrade. Until every instance runs this release, older
   instances keep deciding by email. The
-  audit log is not backfilled; older rows keep their `actor_email`. To roll
-  back, stop every new instance and run
-  `DELETE FROM _sqlx_migrations WHERE version = 20261211000031;` before starting
-  0.2.1; starting the new version again re-applies the migration.
+  audit log is not backfilled; older rows keep their `actor_email`. Ids this
+  migration and its trigger fill from an address are display hints only
+  (see Security). Roll back with `scripts/rollback/v0.3.0-to-v0.2.1.sql`;
+  starting the new version again re-applies the migration.
 
 ## [0.2.1] - 2026-12-02
 

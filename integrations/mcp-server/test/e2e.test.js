@@ -59,7 +59,8 @@ function session(base) {
     const set = res.headers.getSetCookie?.() ?? []
     for (const c of set) {
       const pair = c.split(';')[0]
-      if (pair.startsWith('lg_session=')) cookie = pair
+      // v0.3.0+: cg_session (COOKIE_SECURE=false here); v0.2.x: lg_session.
+      if (/^(cg_session|lg_session)=/.test(pair)) cookie = pair
     }
     const text = await res.text()
     return { status: res.status, data: text ? JSON.parse(text) : null }

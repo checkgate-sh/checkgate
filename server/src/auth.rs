@@ -8,11 +8,10 @@ use axum::{
 };
 use axum_extra::extract::cookie::PrivateCookieJar;
 use constant_time_eq::constant_time_eq;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::convert::Infallible;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Full session claims — used by handlers that need the caller's identity/role.
 ///
@@ -20,14 +19,15 @@ use tracing::warn;
 /// decision compares it. `email` is re-read from the account on every request
 /// and is a display/contact attribute only (audit snapshots, webhook and chat
 /// payloads); it never decides access.
-#[derive(Deserialize, Clone)]
+#[derive(Clone)]
 pub(crate) struct SessionClaims {
     pub user_id: i64,
     pub expires_at: i64,
     pub email: String,
-    #[allow(dead_code)]
     pub name: String,
     pub role: String,
+    /// `user_sessions.id` of the dashboard session; `None` for a token.
+    pub session_id: Option<i64>,
 }
 
 impl SessionClaims {
@@ -157,20 +157,31 @@ fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
+/// Every personal access token starts with this (`api::tokens`); SDK keys
+/// that the server generates start with `sk_live_`.
+pub(crate) const PAT_PREFIX: &str = "pat_";
+
+/// `personal_access_tokens.last_used_at` is written at most this often per
+/// token (it used to be written on every request, S-17).
+const PAT_TOUCH_INTERVAL_SECS: i64 = 300;
+
 pub(crate) fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Looks up a bearer token against `personal_access_tokens`. Returns `Ok(None)`
-/// if the token doesn't match any live (non-expired) token — a normal "not a
-/// PAT" outcome, not an error. Returns `Err` only on genuine DB failure.
+/// if the token doesn't match any live (non-expired) token of an enabled
+/// account — a normal "not a PAT" outcome, not an error. Returns `Err` only
+/// on genuine DB failure.
 async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentity>, ()> {
     let hash = hash_token(token);
     let row = sqlx::query(
-        "SELECT pat.id, pat.scope, pat.expires_at, u.id AS user_id, u.email, u.name, u.role \
+        "SELECT pat.id, pat.scope, pat.expires_at, pat.last_used_at, \
+                u.id AS user_id, u.email, u.name, u.role \
          FROM personal_access_tokens pat JOIN users u ON u.id = pat.user_id \
-         WHERE pat.token_hash = $1 AND (pat.expires_at IS NULL OR pat.expires_at > NOW())",
+         WHERE pat.token_hash = $1 AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) \
+           AND u.disabled_at IS NULL",
     )
     .bind(&hash)
     .fetch_optional(db)
@@ -184,11 +195,24 @@ async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentit
     };
 
     let id: i64 = row.get("id");
-    // Best-effort — a failed timestamp update must never block the request.
-    let _ = sqlx::query("UPDATE personal_access_tokens SET last_used_at = NOW() WHERE id = $1")
+    let last_used: Option<time::OffsetDateTime> = row.get("last_used_at");
+    let stale = time::OffsetDateTime::now_utc()
+        .checked_sub(time::Duration::seconds(PAT_TOUCH_INTERVAL_SECS))
+        .is_none_or(|limit| last_used.is_none_or(|t| t < limit));
+    if stale {
+        // Best effort: a failed timestamp update must never block the request.
+        if let Err(e) = sqlx::query(
+            "UPDATE personal_access_tokens SET last_used_at = NOW() \
+             WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - $2 * interval '1 second')",
+        )
         .bind(id)
+        .bind(PAT_TOUCH_INTERVAL_SECS)
         .execute(db)
-        .await;
+        .await
+        {
+            debug!(error = %e, token_id = id, "Could not record token use");
+        }
+    }
 
     Ok(Some(PatIdentity {
         id,
@@ -198,41 +222,20 @@ async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentit
             email: row.get("email"),
             name: row.get("name"),
             role: row.get("role"),
+            session_id: None,
         },
         scope: row.get("scope"),
         expires_at: row.get("expires_at"),
     }))
 }
 
-/// Validate expiry and resolve the account's current identity, including its role.
+/// The valid server-side session behind the request's cookie, with the
+/// account's current identity and role (see [`crate::sessions`]).
 pub(crate) async fn resolve_session(
-    db: &sqlx::PgPool,
+    state: &AppState,
     jar: &PrivateCookieJar,
 ) -> Result<Option<SessionClaims>, StatusCode> {
-    let Some(mut claims) = jar
-        .get("lg_session")
-        .and_then(|c| serde_json::from_str::<SessionClaims>(c.value()).ok())
-    else {
-        return Ok(None);
-    };
-    if claims.expires_at <= time::OffsetDateTime::now_utc().unix_timestamp() {
-        return Ok(None);
-    }
-    let row = sqlx::query("SELECT email, name, role FROM users WHERE id = $1")
-        .bind(claims.user_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Session lookup failed");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    claims.email = row.get("email");
-    claims.name = row.get("name");
-    claims.role = row.get("role");
-    Ok(Some(claims))
+    crate::sessions::resolve(&state.db, &state.sessions, jar).await
 }
 
 /// Per-request identities already validated by require_auth.
@@ -279,6 +282,24 @@ pub(crate) fn pat_id(ctx: &AuthContext) -> Option<i64> {
         return None;
     }
     ctx.pat.as_ref().map(|p| p.id)
+}
+
+/// The credential that authenticated this request, for audit events:
+/// `("session", session id)`, `("pat", token id)` or `("sdk_key", None)`.
+pub(crate) fn credential(ctx: &AuthContext) -> (&'static str, Option<i64>) {
+    if let Some(session) = &ctx.session {
+        return ("session", session.session_id);
+    }
+    if let Some(pat) = &ctx.pat {
+        return ("pat", Some(pat.id));
+    }
+    ("sdk_key", None)
+}
+
+/// The dashboard session behind this request, when a session (not a token)
+/// authenticated it.
+pub(crate) fn session(ctx: &AuthContext) -> Option<&SessionClaims> {
+    ctx.session.as_ref()
 }
 
 /// When the credential behind this request stops being valid, in Unix
@@ -350,10 +371,20 @@ fn sdk_key_route_allowed(method: &Method, path: &str, key_env: Option<&str>) -> 
 
 /// Validates a request using either:
 ///
-/// 1. **Session cookie** (`lg_session`) — set by `POST /api/auth/login`.
-///    Used by the dashboard SPA. The cookie is HttpOnly + encrypted.
+/// 1. **Session cookie** (`__Host-cg_session`, or `cg_session` without
+///    `Secure`; a v0.2.x `lg_session` during the upgrade window) — set by
+///    `POST /api/auth/login`. Used by the dashboard SPA. HttpOnly, encrypted,
+///    and naming a server-side session ([`crate::sessions`]). A session
+///    authenticates a mutating request only with the `X-Checkgate-Request`
+///    header (CSRF, S-11): [`crate::api::csrf_protection`] exempts requests
+///    that carry a bearer token, which holds only when that token is what
+///    authenticated the request.
 ///
-/// 2. **Bearer token** (`Authorization: Bearer <key>`) — for SDK clients.
+/// 2. **Bearer token** (`Authorization: Bearer <key>`) — a personal access
+///    token (`pat_…`) or an SDK key. Routed by prefix (S-17): a `pat_` token
+///    is looked up only among tokens, anything else only among SDK keys, so
+///    a request costs one lookup instead of two. The operator's legacy
+///    `SDK_KEY` (any value) is compared in memory in both cases.
 ///
 /// 3. **`?sdk_key=` query param** — fallback for browser `EventSource` which
 ///    cannot set custom headers. Exposes the key in access/proxy logs; only
@@ -367,24 +398,47 @@ pub async fn require_auth(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let jar = PrivateCookieJar::from_headers(req.headers(), state.session_key.clone());
-    if let Some(claims) = resolve_session(&state.db, &jar).await? {
+    if let Some(claims) = resolve_session(&state, &jar).await? {
+        if is_mutating(req.method()) && !has_csrf_header(req.headers()) {
+            warn!(
+                method = %req.method(),
+                path = %req.uri().path(),
+                "Rejected session-authenticated mutating request without X-Checkgate-Request"
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
         req.extensions_mut().insert(claims);
+        return Ok(next.run(req).await);
+    }
+
+    if let Some(token) = extract_bearer(req.headers()).filter(|t| t.starts_with(PAT_PREFIX))
+        && let Some(pat) = resolve_pat(&state.db, token)
+            .await
+            .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        req.extensions_mut().insert(pat);
         return Ok(next.run(req).await);
     }
 
     let query = req.uri().query().unwrap_or("");
     if let Some(key) = extract_sdk_key(req.headers(), query) {
-        // Database validation makes creation and revocation effective on every replica.
-        let row = sqlx::query(
-            "SELECT id, name, value, environment_id::text FROM sdk_keys WHERE value = $1",
-        )
-        .bind(key)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "SDK key lookup failed");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?;
+        // Database validation makes creation and revocation effective on every
+        // replica. Generated SDK keys never start with `pat_`, so such a value
+        // can only be the operator's `SDK_KEY`.
+        let row = if key.starts_with(PAT_PREFIX) {
+            None
+        } else {
+            sqlx::query(
+                "SELECT id, name, value, environment_id::text FROM sdk_keys WHERE value = $1",
+            )
+            .bind(key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "SDK key lookup failed");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?
+        };
         let entry = row
             .map(|row| SdkKeyEntry {
                 id: row.get("id"),
@@ -424,14 +478,6 @@ pub async fn require_auth(
             return Ok(next.run(req).await);
         }
     }
-    if let Some(token) = extract_bearer(req.headers())
-        && let Some(pat) = resolve_pat(&state.db, token)
-            .await
-            .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        req.extensions_mut().insert(pat);
-        return Ok(next.run(req).await);
-    }
 
     warn!(
         method = %req.method(),
@@ -440,6 +486,20 @@ pub async fn require_auth(
     );
 
     Err(StatusCode::UNAUTHORIZED)
+}
+
+pub(crate) fn is_mutating(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+pub(crate) fn has_csrf_header(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("X-Checkgate-Request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.is_empty())
 }
 
 /// Role checks consume only identities validated by require_auth.
@@ -623,6 +683,7 @@ mod tests {
                 email: "agent-owner@acme.test".into(),
                 name: "Owner".into(),
                 role: "admin".into(),
+                session_id: None,
             },
             scope: scope.into(),
             expires_at: None,

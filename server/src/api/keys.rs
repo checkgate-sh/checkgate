@@ -150,7 +150,9 @@ pub async fn get_setup_key(
     jar: PrivateCookieJar,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<NewKeyResponse>, StatusCode> {
-    if jar.get("lg_session").is_some() {
+    if jar.get(state.sessions.cookie_name()).is_some()
+        || jar.get(crate::sessions::LEGACY_COOKIE).is_some()
+    {
         return Err(StatusCode::NOT_FOUND);
     }
 

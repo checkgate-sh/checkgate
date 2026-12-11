@@ -204,11 +204,16 @@ fn random_connection_id() -> String {
 /// - **Member removal** publishes an [`EventKind::RevokeMember`] through Redis
 ///   (`api::projects::remove_member`); every instance closes that user's
 ///   streams covering the project, and no one else's.
+/// - **Credential changes** (a session or token revoked, the password
+///   changed, the account disabled or deleted) publish an
+///   [`EventKind::RecheckAccess`] for the user: every instance re-checks that
+///   user's streams at once, and closes those whose credential ended.
 /// - **Backstop:** Redis Pub/Sub is at-most-once, so every
 ///   `SSE_SESSION_RECHECK_SECS` (default 30, jittered) the stream re-reads the
 ///   user's role and memberships and closes if any project it covers is no
-///   longer readable, if its session or token has expired, or if its
-///   personal access token has been revoked. A lost signal
+///   longer readable, if the account is disabled, if its session was revoked
+///   or expired (absolute or idle), or if its personal access token has been
+///   revoked or expired. A lost signal
 ///   therefore leaves access open for at most that interval. A database error
 ///   keeps the stream (it grants nothing new) and is retried next interval.
 ///
@@ -224,6 +229,9 @@ struct StreamScope {
     /// The personal access token the stream was opened with, if any: the
     /// recheck also closes the stream once the token is revoked.
     token_id: Option<i64>,
+    /// The dashboard session the stream was opened with, if any: the recheck
+    /// also closes the stream once the session ends.
+    session_id: Option<i64>,
 }
 
 impl StreamScope {
@@ -245,22 +253,29 @@ impl StreamScope {
                 "SELECT u.role, (SELECT count(*) FROM project_members pm \
                    WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)), \
                  ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
-                   WHERE t.id = $3 AND t.user_id = u.id)) \
-                 FROM users u WHERE u.id = $1",
+                   WHERE t.id = $3 AND t.user_id = u.id \
+                     AND (t.expires_at IS NULL OR t.expires_at > NOW()))) \
+                 AND ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM user_sessions s \
+                   WHERE s.id = $4 AND s.user_id = u.id AND s.revoked_at IS NULL \
+                     AND s.expires_at > NOW() \
+                     AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
+                     AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after))) \
+                 FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL",
             )
             .bind(self.user_id)
             .bind(&projects)
             .bind(self.token_id)
+            .bind(self.session_id)
             .fetch_optional(db),
         )
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
-        let Some((role, members, token_valid)) = row else {
-            return Ok(false); // the user was deleted
+        let Some((role, members, credential_valid)) = row else {
+            return Ok(false); // the user was deleted or disabled
         };
-        if !token_valid {
-            return Ok(false); // the personal access token was revoked
+        if !credential_valid {
+            return Ok(false); // the session or token ended
         }
         if role == "admin" {
             return Ok(true);
@@ -362,6 +377,7 @@ pub async fn sse_handler(
             projects: rows.iter().map(|(_, project)| project.clone()).collect(),
             expires_at: token_expires_at,
             token_id: crate::auth::pat_id(&ctx),
+            session_id: crate::auth::session(&ctx).and_then(|c| c.session_id),
         });
         rows.into_iter().map(|(env, _)| env).collect()
     } else {
@@ -556,6 +572,20 @@ pub async fn sse_handler(
                             info!(user_id = ?event.revocation.as_ref().map(|r| r.user_id), "Member removed — closing their stream");
                             Step::End(DisconnectReason::access_revoked)
                         }
+                        EventKind::RecheckAccess => match scope.as_ref() {
+                            Some(s) if event.recheck_user_id == Some(s.user_id) => {
+                                match s.still_authorized(&db).await {
+                                    Ok(false) => {
+                                        info!(user_id = s.user_id, "Credential ended — closing the stream");
+                                        Step::End(DisconnectReason::access_revoked)
+                                    }
+                                    // Still valid, or could not tell: the
+                                    // periodic recheck decides next.
+                                    Ok(true) | Err(()) => Step::Wait,
+                                }
+                            }
+                            _ => Step::Wait,
+                        },
                         EventKind::Upsert | EventKind::Delete
                             if event.env_id.as_ref().is_some_and(|e| allowed_envs.contains(e)) =>
                         {

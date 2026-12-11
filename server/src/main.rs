@@ -12,6 +12,7 @@
 
 mod analytics_retention;
 mod api;
+mod audit_events;
 mod auth;
 mod client_ip;
 mod ingest_quota;
@@ -23,6 +24,7 @@ mod notify;
 mod process_metrics;
 mod rate_limit;
 mod scheduler;
+mod sessions;
 mod setup;
 mod state;
 mod stream;
@@ -114,6 +116,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Invalid ingest quota setting");
         e
     })?;
+    // ── Session key ───────────────────────────────────────────────────────────
+    //
+    // Checked before any dependency is touched. `cookie::Key::derive_from`
+    // panics on fewer than 32 bytes, so a short secret is refused here with a
+    // message instead (S-10). With server-side sessions the key protects only
+    // an opaque session id: rotating it signs everybody out once.
+
+    const DEV_SESSION_KEY: &str = "INSECURE_DEFAULT_DEV_KEY_CHANGE_IN_PRODUCTION_CHECKGATE";
+
+    let session_key = match std::env::var("SESSION_SECRET") {
+        Ok(ref s) if s.len() >= 32 => {
+            info!("SESSION_SECRET configured — session cookies are cryptographically secure");
+            Key::derive_from(s.as_bytes())
+        }
+        Ok(ref s) if !s.is_empty() => {
+            error!(
+                length = s.len(),
+                "SESSION_SECRET is too short: it must be at least 32 bytes. \
+                 Generate one with `openssl rand -base64 48`"
+            );
+            return Err("SESSION_SECRET must be at least 32 bytes".into());
+        }
+        _ => {
+            if cfg!(not(debug_assertions)) {
+                error!(
+                    "SESSION_SECRET is not set. \
+                     Refusing to start with the insecure dev key in a release build. \
+                     Set SESSION_SECRET to a cryptographically random string of ≥32 characters."
+                );
+                std::process::exit(1);
+            }
+            warn!(
+                "SESSION_SECRET not set — using insecure dev key; \
+                 set SESSION_SECRET to a random ≥32-char string in production"
+            );
+            Key::derive_from(DEV_SESSION_KEY.as_bytes())
+        }
+    };
+    let mut session_config = sessions::SessionConfig::from_env().map_err(|e| {
+        error!(error = %e, "Invalid session setting");
+        e
+    })?;
+    if !session_config.cookie_secure {
+        warn!(
+            "COOKIE_SECURE=false — the session cookie is sent over plain HTTP and named \
+             `cg_session` (browsers refuse `__Host-` cookies without Secure)"
+        );
+    }
+
     // A peer that stops reading leaves the SSE stream unpolled (its socket is
     // full), so no application timer can fire for it; the kernel can. With
     // TCP_USER_TIMEOUT, a connection whose sent data stays unacknowledged —
@@ -165,6 +216,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     info!("Migrations complete — schema ready");
+
+    session_config.load_legacy_cutoff(&db).await.map_err(|e| {
+        error!(error = %e, "Failed to read the legacy session cutoff");
+        e
+    })?;
+    match session_config.legacy_until {
+        Some(until) if until > time::OffsetDateTime::now_utc() => info!(
+            accepted_until = %until,
+            "Sessions from v0.2.x (lg_session) are accepted, each as a revocable session, until this time"
+        ),
+        _ => info!("Sessions from v0.2.x (lg_session) are no longer accepted"),
+    }
 
     // ── First-run setup token ─────────────────────────────────────────────────
 
@@ -279,38 +342,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let sdk_keys = Arc::new(RwLock::new(sdk_keys_data));
 
-    // ── Session key ───────────────────────────────────────────────────────────
-
-    const DEV_SESSION_KEY: &str = "INSECURE_DEFAULT_DEV_KEY_CHANGE_IN_PRODUCTION_CHECKGATE";
-
-    let session_key = match std::env::var("SESSION_SECRET") {
-        Ok(ref s) if s.len() >= 32 => {
-            info!("SESSION_SECRET configured — session cookies are cryptographically secure");
-            Key::derive_from(s.as_bytes())
-        }
-        Ok(ref s) if !s.is_empty() => {
-            warn!(
-                "SESSION_SECRET is shorter than 32 chars; consider a longer secret for production"
-            );
-            Key::derive_from(s.as_bytes())
-        }
-        _ => {
-            if cfg!(not(debug_assertions)) {
-                error!(
-                    "SESSION_SECRET is not set. \
-                     Refusing to start with the insecure dev key in a release build. \
-                     Set SESSION_SECRET to a cryptographically random string of ≥32 characters."
-                );
-                std::process::exit(1);
-            }
-            warn!(
-                "SESSION_SECRET not set — using insecure dev key; \
-                 set SESSION_SECRET to a random ≥32-char string in production"
-            );
-            Key::derive_from(DEV_SESSION_KEY.as_bytes())
-        }
-    };
-
     // ── Client identity & rate limits ─────────────────────────────────────────
 
     let trusted_proxies = client_ip::TrustedProxies::from_env().map_err(|e| {
@@ -403,6 +434,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         flag_tx,
         sdk_keys,
         session_key,
+        sessions: Arc::new(session_config),
         connected_clients: Arc::new(DashMap::new()),
         webhook_client,
         setup_token,
@@ -496,6 +528,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Spawn scheduled-change executor (checks every 60 s, multi-instance safe).
     let scheduler = tokio::spawn(scheduler::run(app_state.clone(), shutdown.clone()));
+    // Expired session cleanup (hourly, one instance at a time cluster-wide).
+    let session_cleanup = tokio::spawn(sessions::run_cleanup(db.clone(), shutdown.clone()));
     // Analytics retention (multi-instance safe: one pass at a time cluster-wide).
     let retention = tokio::spawn(analytics_retention::run(
         db.clone(),
@@ -685,6 +719,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("reconciler", reconciler),
         ("scheduler", scheduler),
         ("analytics retention", retention),
+        ("session cleanup", session_cleanup),
     ] {
         // Each was cancelled above and stops at its next await point.
         if tokio::time::timeout(Duration::from_secs(2), task)

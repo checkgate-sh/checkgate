@@ -62,7 +62,8 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match (method, segments.as_slice()) {
         (_, ["health", ..]) => RouteClass::Exempt,
-        (&Method::POST, ["api", "auth", "login"]) | (_, ["api", "setup", ..]) => RouteClass::Auth,
+        (&Method::POST, ["api", "auth", "login"] | ["api", "account", "password"])
+        | (_, ["api", "setup", ..]) => RouteClass::Auth,
         (_, ["stream"]) => RouteClass::SseConnect,
         (_, ["flags", "snapshot"]) => RouteClass::Sdk,
         (&Method::POST, ["api", "environments", _, "impressions" | "events"]) => RouteClass::Ingest,
@@ -315,6 +316,7 @@ mod tests {
         let cases = [
             (Method::GET, "/health", RouteClass::Exempt),
             (Method::POST, "/api/auth/login", RouteClass::Auth),
+            (Method::POST, "/api/account/password", RouteClass::Auth),
             (Method::GET, "/api/auth/me", RouteClass::Api),
             (Method::POST, "/api/auth/logout", RouteClass::Api),
             (Method::GET, "/api/setup/key", RouteClass::Auth),

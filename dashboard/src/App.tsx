@@ -13,6 +13,7 @@ import Scheduled from './pages/Scheduled'
 import SdkHealth from './pages/SdkHealth'
 import Segments from './pages/Segments'
 import Users from './pages/Users'
+import Account from './pages/Account'
 import Settings from './pages/Settings'
 import Environments from './pages/Environments'
 import EnvironmentDiff from './pages/EnvironmentDiff'
@@ -117,6 +118,7 @@ export default function App() {
                     <Route path="/projects/:projectId" element={<ProjectSettings />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/settings" element={<Settings />} />
+                    <Route path="/account" element={<Account />} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
                 </Layout>
