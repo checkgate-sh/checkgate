@@ -1,0 +1,121 @@
+# Requiring single sign-on
+
+By default people may sign in with a password or with single sign-on. You can
+**require** single sign-on for the whole workspace: then only your identity
+provider lets people in, except **emergency administrators**, who keep their
+password for when the provider is unavailable.
+
+## Before you turn it on
+
+Settings → **Require single sign-on** lists anything still missing.
+Checkgate refuses to turn it on until:
+
+1. An enabled provider is **verified**: an administrator completed a
+   [test sign-in](./#test-sign-in) since its last change to issuer, client,
+   identity or tenant settings.
+2. At least one **emergency administrator** can sign in: an enabled
+   administrator with a password and emergency access (Users → lifebuoy icon).
+3. **You** can sign in afterwards: your account is linked to a verified
+   provider, or you are an emergency administrator.
+
+It also tells you how many people have no linked sign-in yet. Send them an
+**invite** (Users → link icon) before or after turning it on.
+
+## What changes when it is on
+
+- **Password sign-in** is refused for everyone except emergency
+  administrators ("This workspace requires single sign-on").
+- **Open password sessions end** on every server at their next request,
+  except those of emergency administrators. Single sign-on sessions continue.
+  If that includes your own session, you are signed out and sign in with
+  single sign-on.
+- **Sessions from before 0.3.0** (`lg_session` cookies) are no longer
+  accepted for accounts without emergency access.
+- **Passwords** cannot be changed or used to confirm anything, except by
+  emergency administrators.
+- **Unlinking** the last sign-in method is refused.
+- **Personal access tokens** get lifetime limits (below).
+
+Turning it off restores password sign-in; tokens are no longer limited.
+
+## Personal access tokens
+
+While single sign-on is required:
+
+- New tokens must expire within the **maximum** (90 days by default, 1–90).
+  A token requested without an expiry gets the maximum.
+- Tokens that existed before get the maximum counted **from when enforcement
+  was turned on**: a token that never expired now expires after 90 days
+  (renew it before then).
+- A token unused for the **inactivity limit** (30 days by default) stops
+  working.
+- A token created by another token can never outlive it.
+- Expired and inactive tokens fail closed (HTTP 401).
+
+::: warning Turning someone off at the provider is not immediate
+Checkgate does not hear from your provider when someone leaves. Their tokens
+keep working until they expire or go unused for the inactivity limit, and an
+open session lasts until it expires (8 hours by default). **Disable the
+account in Checkgate** (Users) to stop all of its sessions and tokens at once.
+Checkgate does not offer SCIM deprovisioning.
+:::
+
+## Emergency administrators
+
+An emergency administrator may sign in with a password while single sign-on
+is required. Give emergency access to one or two administrators, keep their
+passwords in your break-glass process, and use those accounts only when
+needed. Checkgate refuses to remove emergency access from, disable, or delete
+the **last** usable emergency administrator while single sign-on is required.
+It also refuses to turn off or delete the last verified provider, or change
+what decides identity on it, while enforcement is on.
+
+## Sensitive changes need a recent sign-in
+
+Changing the policy, emergency access, invites, or provider settings needs a
+dashboard session (personal access tokens cannot) with a password sign-in or
+a confirmation in the last **15 minutes**. The dashboard asks you to confirm
+with your password (emergency administrators) or at your provider.
+
+## Provider outages and recovery
+
+- **The provider is down:** people already signed in keep working until their
+  session expires. Emergency administrators sign in with their password and
+  can turn enforcement off if the outage lasts. Flag evaluation and SDKs are
+  never affected.
+- **Checkgate cannot reach the provider for more than 48 hours:** cached keys
+  expire and sign-in with that provider fails until it is reachable (see
+  [Outages](./#outages)).
+- **Every emergency account is lost:** the server operator sets
+  `CHECKGATE_SSO_RECOVERY=admin-password` on one server and restarts it. On
+  that server, workspace administrators may sign in with their password for
+  **one-hour** sessions. The server logs a warning at startup, and the start
+  and every such sign-in are audited. Restore an emergency administrator, then
+  remove the variable.
+- **Someone's identity changed at the provider** (for example the account was
+  recreated): send them an invite. Redeeming it replaces the account's old
+  identity at that provider and ends that identity's sessions.
+
+## Invites
+
+An invite is a single-use link, valid for 24 hours, shown once. Whoever opens
+it signs in at a provider, and that identity is linked to the invited account
+and signed in. The code stays in the link's fragment, so it never reaches
+server logs. Creating an invite is audited with the administrator who created
+it, and so is its use. An invite is as powerful as the account it is for:
+send it only to that person, through a channel you trust.
+
+## Multiple servers
+
+The policy is one row in PostgreSQL. Turning enforcement on, changing
+emergency access, disabling or deleting accounts, password sign-ins and
+legacy-session conversions all lock that row first, so they are consistent
+across every server.
+
+## Rollback
+
+0.2.1 cannot require single sign-on. While enforcement is on, the rollback
+script (`scripts/rollback/v0.3.0-to-v0.2.1.sql`) refuses to run until you also
+confirm `SET checkgate.sso_enforcement_dropped = 'yes'`. It keeps the token
+limits: each token's maximum age is written into its expiry (which 0.2.1
+enforces), and tokens already refused as unused get an expiry in the past.
