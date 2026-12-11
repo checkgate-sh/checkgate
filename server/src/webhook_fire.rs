@@ -261,7 +261,7 @@ pub(crate) fn refused_destination(url: &str) -> bool {
     refused_destination_under(url, EgressPolicy::current())
 }
 
-fn refused_destination_under(url: &str, policy: EgressPolicy) -> bool {
+pub(crate) fn refused_destination_under(url: &str, policy: EgressPolicy) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -293,7 +293,7 @@ async fn resolve_allowed(
     resolve_allowed_under(host, EgressPolicy::current()).await
 }
 
-async fn resolve_allowed_under(
+pub(crate) async fn resolve_allowed_under(
     host: String,
     policy: EgressPolicy,
 ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {

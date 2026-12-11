@@ -75,6 +75,9 @@ pub struct AppState {
     pub connected_clients: Arc<DashMap<String, ConnectedClient>>,
     /// Shared HTTP client for outbound webhook delivery.
     pub webhook_client: reqwest::Client,
+    /// OpenID Connect: settings, the provider HTTP client (built on first
+    /// use) and the metadata and key cache.
+    pub(crate) identity: Arc<crate::identity::Identity>,
     /// Operator-configured `SETUP_TOKEN`; `None` means per-instance generated
     /// tokens, verified by hash against `settings` (see `crate::setup`).
     pub setup_token: Option<Arc<str>>,

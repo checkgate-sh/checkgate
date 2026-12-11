@@ -56,6 +56,11 @@ const USER_AGENT_MAX: usize = 256;
 pub(crate) enum AuthMethod {
     Password,
     Setup,
+    /// OpenID Connect sign-in through `identity_providers.id` (M1b). Its
+    /// absolute lifetime is `SSO_SESSION_MAX_AGE_MINUTES` (decision D-05).
+    Oidc {
+        provider_id: i64,
+    },
 }
 
 impl AuthMethod {
@@ -63,6 +68,14 @@ impl AuthMethod {
         match self {
             AuthMethod::Password => "password",
             AuthMethod::Setup => "setup",
+            AuthMethod::Oidc { .. } => "oidc",
+        }
+    }
+
+    fn provider_id(self) -> Option<i64> {
+        match self {
+            AuthMethod::Oidc { provider_id } => Some(provider_id),
+            AuthMethod::Password | AuthMethod::Setup => None,
         }
     }
 }
@@ -80,6 +93,10 @@ pub(crate) enum RevokeReason {
     Disabled,
     /// Replaced by a new session at sign-in.
     Replaced,
+    /// The SSO identity it was signed in with was unlinked.
+    IdentityUnlinked,
+    /// Its identity provider was disabled or deleted.
+    ProviderRemoved,
 }
 
 impl RevokeReason {
@@ -92,6 +109,8 @@ impl RevokeReason {
             RevokeReason::Admin => "admin",
             RevokeReason::Disabled => "disabled",
             RevokeReason::Replaced => "replaced",
+            RevokeReason::IdentityUnlinked => "identity_unlinked",
+            RevokeReason::ProviderRemoved => "provider_removed",
         }
     }
 }
@@ -101,6 +120,11 @@ impl RevokeReason {
 pub struct SessionConfig {
     /// Absolute lifetime (`SESSION_MAX_AGE_HOURS`, default 168 = 7 days).
     pub max_age: Duration,
+    /// Absolute lifetime of single sign-on sessions
+    /// (`SSO_SESSION_MAX_AGE_MINUTES`, default 480 = 8 hours; decision D-05).
+    /// Identity providers do not tell Checkgate when they disable someone, so
+    /// this bounds how long such a person keeps an open dashboard session.
+    pub sso_max_age: Duration,
     /// Optional idle limit (`SESSION_IDLE_TIMEOUT_MINUTES`; unset or 0 = off,
     /// the v0.2.1 behaviour).
     pub idle_timeout: Option<Duration>,
@@ -141,10 +165,22 @@ impl SessionConfig {
                 }
             },
         };
+        let sso_minutes = match lookup("SSO_SESSION_MAX_AGE_MINUTES") {
+            None => 480,
+            Some(v) => match v.trim().parse::<u64>() {
+                Ok(n) if (15..=10_080).contains(&n) => n,
+                _ => {
+                    return Err(format!(
+                        "SSO_SESSION_MAX_AGE_MINUTES must be an integer from 15 to 10080, got {v:?}"
+                    ));
+                }
+            },
+        };
         let cookie_secure = lookup("COOKIE_SECURE")
             .is_none_or(|v| !v.eq_ignore_ascii_case("false") && v.trim() != "0");
         Ok(Self {
             max_age: Duration::from_secs(hours.saturating_mul(3600)),
+            sso_max_age: Duration::from_secs(sso_minutes.saturating_mul(60)),
             idle_timeout: idle.map(|m| Duration::from_secs(m.saturating_mul(60))),
             cookie_secure,
             legacy_until: None,
@@ -176,6 +212,16 @@ impl SessionConfig {
         i64::try_from(self.max_age.as_secs()).unwrap_or(i64::MAX)
     }
 
+    /// Absolute lifetime of a new session of this kind, in seconds.
+    fn lifetime_secs(&self, method: AuthMethod) -> i64 {
+        match method {
+            AuthMethod::Oidc { .. } => {
+                i64::try_from(self.sso_max_age.as_secs()).unwrap_or(i64::MAX)
+            }
+            AuthMethod::Password | AuthMethod::Setup => self.max_age_secs(),
+        }
+    }
+
     fn idle_secs(&self) -> Option<i64> {
         self.idle_timeout
             .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -183,12 +229,18 @@ impl SessionConfig {
 
     /// The `Set-Cookie` carrying a new session id.
     pub(crate) fn cookie(&self, token: String) -> Cookie<'static> {
+        self.cookie_for(AuthMethod::Password, token)
+    }
+
+    /// The `Set-Cookie` for a new session of kind `method` (its `Max-Age`
+    /// matches the session's lifetime).
+    pub(crate) fn cookie_for(&self, method: AuthMethod, token: String) -> Cookie<'static> {
         Cookie::build((self.cookie_name(), token))
             .http_only(true)
             .same_site(SameSite::Strict)
             .secure(self.cookie_secure)
             .path("/")
-            .max_age(time::Duration::seconds(self.max_age_secs()))
+            .max_age(time::Duration::seconds(self.lifetime_secs(method)))
             .build()
     }
 
@@ -424,19 +476,22 @@ pub(crate) async fn create(
     let (token, hash) = new_token();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO user_sessions \
-             (token_hash, user_id, auth_method, expires_at, idle_expires_at, client_ip, user_agent) \
+             (token_hash, user_id, auth_method, expires_at, idle_expires_at, client_ip, user_agent, \
+              provider_id) \
          VALUES ($1, $2, $3, NOW() + $4 * interval '1 second', \
-                 CASE WHEN $5::bigint IS NULL THEN NULL ELSE NOW() + $5 * interval '1 second' END, \
-                 $6::inet, $7) \
+                 CASE WHEN $5::bigint IS NULL THEN NULL \
+                      ELSE LEAST(NOW() + $4 * interval '1 second', NOW() + $5 * interval '1 second') END, \
+                 $6::inet, $7, $8) \
          RETURNING id",
     )
     .bind(&hash)
     .bind(user_id)
     .bind(method.as_str())
-    .bind(cfg.max_age_secs())
+    .bind(cfg.lifetime_secs(method))
     .bind(cfg.idle_secs())
     .bind(client.ip_text())
     .bind(client.user_agent.as_deref())
+    .bind(method.provider_id())
     .fetch_one(&mut *conn)
     .await?;
     Ok(NewSession { id, token })
@@ -592,8 +647,17 @@ pub(crate) async fn run_cleanup(db: PgPool, cancel: CancellationToken) {
             _ = tick.tick() => {}
         }
         match cleanup_once(&db, &cancel).await {
-            Ok(Some(0) | None) => {}
-            Ok(Some(n)) => info!(deleted = n, "Expired sessions cleaned up"),
+            Ok(None) => {}
+            Ok(Some(n)) => {
+                if n > 0 {
+                    info!(deleted = n, "Expired sessions cleaned up");
+                }
+                // Same instance and hour: completed sign-in transactions
+                // older than a day (a transaction lives ten minutes).
+                if let Err(e) = crate::identity::cleanup_consumed(&db).await {
+                    warn!(error = %e, "Cleanup of completed sign-in transactions failed");
+                }
+            }
             Err(e) => warn!(error = %e, "Session cleanup failed; retrying next hour"),
         }
     }
@@ -659,6 +723,7 @@ mod tests {
     fn config_defaults_and_validation() {
         let c = SessionConfig::from_lookup(|_| None).unwrap();
         assert_eq!(c.max_age, Duration::from_secs(7 * 24 * 3600));
+        assert_eq!(c.sso_max_age, Duration::from_secs(8 * 3600));
         assert_eq!(c.idle_timeout, None);
         assert!(c.cookie_secure);
         assert_eq!(c.cookie_name(), "__Host-cg_session");
@@ -682,6 +747,12 @@ mod tests {
             None
         );
         assert_eq!(
+            with("SSO_SESSION_MAX_AGE_MINUTES", "15")
+                .unwrap()
+                .sso_max_age,
+            Duration::from_secs(900)
+        );
+        assert_eq!(
             with("SESSION_MAX_AGE_HOURS", "8").unwrap().max_age,
             Duration::from_secs(8 * 3600)
         );
@@ -692,6 +763,9 @@ mod tests {
             ("SESSION_IDLE_TIMEOUT_MINUTES", "4"),
             ("SESSION_IDLE_TIMEOUT_MINUTES", "-1"),
             ("SESSION_IDLE_TIMEOUT_MINUTES", "43201"),
+            ("SSO_SESSION_MAX_AGE_MINUTES", "14"),
+            ("SSO_SESSION_MAX_AGE_MINUTES", "10081"),
+            ("SSO_SESSION_MAX_AGE_MINUTES", "8h"),
         ] {
             assert!(with(k, v).is_err(), "{k}={v}");
         }

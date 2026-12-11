@@ -50,6 +50,22 @@ pub(crate) enum Action {
     TokenCreate,
     /// `details.descendants_revoked`.
     TokenRevoke,
+    /// Single sign-on (OpenID Connect). `details`: `provider` (slug) and, on
+    /// failure, `reason` (a stable code). Never a token, code or claim set.
+    SsoLogin,
+    /// An external identity was linked to the account. `details.provider`.
+    SsoLink,
+    /// An external identity was unlinked. `details`: provider,
+    /// sessions_revoked.
+    SsoUnlink,
+    /// Identity provider configuration. `details`: slug and the changed
+    /// field names; never the client secret.
+    IdpCreate,
+    IdpUpdate,
+    /// `details.sessions_revoked`, `details.identities_removed`.
+    IdpDelete,
+    /// A connection test. `details.result`: per-check reason codes.
+    IdpTest,
 }
 
 impl Action {
@@ -68,6 +84,13 @@ impl Action {
             Action::UserEnable => "admin.user.enable",
             Action::TokenCreate => "token.create",
             Action::TokenRevoke => "token.revoke",
+            Action::SsoLogin => "auth.sso.login",
+            Action::SsoLink => "auth.sso.link",
+            Action::SsoUnlink => "auth.sso.unlink",
+            Action::IdpCreate => "admin.idp.create",
+            Action::IdpUpdate => "admin.idp.update",
+            Action::IdpDelete => "admin.idp.delete",
+            Action::IdpTest => "admin.idp.test",
         }
     }
 }
@@ -202,6 +225,13 @@ mod tests {
             Action::UserEnable,
             Action::TokenCreate,
             Action::TokenRevoke,
+            Action::SsoLogin,
+            Action::SsoLink,
+            Action::SsoUnlink,
+            Action::IdpCreate,
+            Action::IdpUpdate,
+            Action::IdpDelete,
+            Action::IdpTest,
         ];
         let mut names: Vec<&str> = all.iter().map(|a| a.as_str()).collect();
         names.sort_unstable();
