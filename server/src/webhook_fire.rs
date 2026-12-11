@@ -162,7 +162,7 @@ impl EgressPolicy {
 /// IPv4-compatible, 6to4 and well-known NAT64 forms), plus the local-use
 /// NAT64 prefix `64:ff9b:1::/48` and deprecated site-local `fec0::/10`, which
 /// can lead anywhere on the local network.
-fn private_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn private_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => {
@@ -178,7 +178,12 @@ fn private_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4() {
                 return private_ip(IpAddr::V4(v4));
             }
-            // Well-known NAT64 64:ff9b::/96 and 6to4 2002:AABB:CCDD::/48.
+            // Local-use NAT64 64:ff9b:1::/48 (RFC 8215) is translator-defined:
+            // private whatever IPv4 address it carries.
+            if matches!(v6.segments(), [0x64, 0xff9b, 1, ..]) {
+                return true;
+            }
+            // Well-known NAT64 64:ff9b::/96, SIIT and 6to4 2002:AABB:CCDD::/48.
             if let Some(v4) = embedded_ipv4(v6) {
                 return private_ip(IpAddr::V4(v4));
             }
@@ -207,8 +212,10 @@ fn refused_ip_under(ip: std::net::IpAddr, policy: EgressPolicy) -> bool {
 }
 
 /// Also refuses the IPv6 forms that embed a refused IPv4 address:
-/// IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, 6to4
-/// `2002:AABB:CCDD::/48` and well-known NAT64 `64:ff9b::/96` (#113). These
+/// IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, SIIT
+/// `::ffff:0:a.b.c.d`, 6to4 `2002:AABB:CCDD::/48`, well-known NAT64
+/// `64:ff9b::/96` (#113) and local-use NAT64 `64:ff9b:1::/48` in either
+/// layout (M1b L-8), and Teredo `2001::/32` entirely. These
 /// are the same unwrappings [`private_ip`] applies, so `169.254.169.254` is
 /// refused in every spelling whatever `WEBHOOK_ALLOW_PRIVATE_TARGETS` says.
 pub(crate) fn always_refused_ip(ip: std::net::IpAddr) -> bool {
@@ -216,7 +223,11 @@ pub(crate) fn always_refused_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local() || matches!(v4.octets(), [0, ..]),
         IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_unicast_link_local() || v6 == AWS_METADATA_V6 {
+            if v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6 == AWS_METADATA_V6
+                || teredo(v6)
+            {
                 return true;
             }
             // `::1` is loopback, not the IPv4-compatible form of 0.0.0.1.
@@ -226,6 +237,12 @@ pub(crate) fn always_refused_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4() {
                 return always_refused_ip(IpAddr::V4(v4));
             }
+            // Either layout carrying a link-local (metadata) address. Zero
+            // octets are not checked here: they are ordinary padding in
+            // one layout or the other.
+            if let Some(candidates) = local_use_nat64_candidates(v6) {
+                return candidates.iter().any(std::net::Ipv4Addr::is_link_local);
+            }
             match embedded_ipv4(v6) {
                 Some(v4) => always_refused_ip(IpAddr::V4(v4)),
                 None => false,
@@ -234,8 +251,10 @@ pub(crate) fn always_refused_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// The IPv4 address carried by a 6to4 (`2002::/16`) or well-known NAT64
-/// (`64:ff9b::/96`) address.
+/// The IPv4 address carried by a 6to4 (`2002::/16`), well-known NAT64
+/// (`64:ff9b::/96`) or SIIT IPv4-translated (`::ffff:0:a.b.c.d`, RFC 7915)
+/// address. Local-use NAT64 is ambiguous: see
+/// [`local_use_nat64_candidates`].
 fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     let v4 = |hi: u16, lo: u16| {
         let [a, b] = hi.to_be_bytes();
@@ -243,9 +262,42 @@ fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         std::net::Ipv4Addr::new(a, b, c, d)
     };
     match v6.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => Some(v4(hi, lo)),
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0, 0, 0, 0, 0xffff, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => Some(v4(hi, lo)),
         _ => None,
     }
+}
+
+/// Local-use NAT64 (`64:ff9b:1::/48`, RFC 8215) may use any RFC 6052 prefix
+/// length inside the /48 (48, 56, 64 or 96 bits), so where the IPv4 address
+/// sits is up to the translator: every layout is a candidate (review F10).
+/// RFC 6052 §2.2 skips bits 64–71 (the "u" octet) in the shorter layouts.
+fn local_use_nat64_candidates(v6: std::net::Ipv6Addr) -> Option<[std::net::Ipv4Addr; 4]> {
+    if !matches!(v6.segments(), [0x64, 0xff9b, 1, ..]) {
+        return None;
+    }
+    let x = u128::from(v6);
+    let v4 = |bits: u128| {
+        std::net::Ipv4Addr::from(u32::try_from(bits & 0xffff_ffff).unwrap_or_default())
+    };
+    Some([
+        // /96: the last 32 bits.
+        v4(x),
+        // /64: bits 72–103.
+        v4(x >> 24),
+        // /56: a in bits 56–63, b.c.d in bits 72–95.
+        v4((((x >> 64) & 0xff) << 24) | ((x >> 32) & 0xff_ffff)),
+        // /48: a.b in bits 48–63, c.d in bits 72–87.
+        v4((((x >> 64) & 0xffff) << 16) | ((x >> 40) & 0xffff)),
+    ])
+}
+
+/// Teredo (`2001::/32`, RFC 4380): the client address inside is obfuscated
+/// and the packets go through third-party relays. Never a legitimate
+/// webhook or identity provider destination, so always refused.
+fn teredo(v6: std::net::Ipv6Addr) -> bool {
+    matches!(v6.segments(), [0x2001, 0, ..])
 }
 
 /// Whether `url` names a refused address literally. Hostnames are checked
@@ -657,6 +709,85 @@ mod tests {
             assert!(refused_destination_under("http://169.254.169.254/", policy));
             assert!(refused_destination_under("https://[fe80::1]/", policy));
         }
+    }
+
+    /// M1b L-8: SIIT, local-use NAT64 and Teredo forms.
+    #[test]
+    fn translation_forms_are_unwrapped_or_refused() {
+        let allow = EgressPolicy {
+            allow_private: true,
+        };
+        let refuse = EgressPolicy {
+            allow_private: false,
+        };
+        for (form, url) in [
+            ("SIIT link-local", "https://[::ffff:0:a9fe:a9fe]/"),
+            ("SIIT unspecified", "https://[::ffff:0:0:7]/"),
+            (
+                "local-use NAT64 /48 layout",
+                "https://[64:ff9b:1:a9fe:a9:fe00::]/",
+            ),
+            (
+                "local-use NAT64 /96 layout",
+                "https://[64:ff9b:1::a9fe:a9fe]/",
+            ),
+            (
+                "local-use NAT64 /64 layout",
+                "https://[64:ff9b:1:0:a9:fea9:fe00:0]/",
+            ),
+            (
+                "local-use NAT64 /56 layout",
+                "https://[64:ff9b:1:a9:fe:a9fe::]/",
+            ),
+            ("Teredo", "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/"),
+            ("Teredo, bare", "https://[2001::1]/"),
+        ] {
+            for policy in [allow, refuse] {
+                assert!(
+                    refused_destination_under(url, policy),
+                    "{form} under {policy:?}"
+                );
+            }
+        }
+        // SIIT of a private address: private, refused only when private
+        // targets are.
+        assert!(!refused_destination_under(
+            "https://[::ffff:0:a00:1]/",
+            allow
+        ));
+        assert!(refused_destination_under(
+            "https://[::ffff:0:a00:1]/",
+            refuse
+        ));
+        // SIIT and local-use NAT64 of a public address stay as before.
+        assert!(!refused_destination_under(
+            "https://[::ffff:0:808:808]/",
+            refuse
+        ));
+        assert!(!refused_destination_under(
+            "https://[64:ff9b:1:808:8:800::]/",
+            allow
+        ));
+        assert!(refused_destination_under(
+            "https://[64:ff9b:1:808:8:800::]/",
+            refuse
+        ));
+        // 2001:db8::/32 and other 2001:: space are not Teredo.
+        assert!(!refused_destination_under("https://[2001:db8::1]/", refuse));
+        assert!(!refused_destination_under(
+            "https://[2001:4860::8888]/",
+            refuse
+        ));
+        let v6: std::net::Ipv6Addr = "64:ff9b:1:a9fe:a9:fe00::".parse().unwrap();
+        assert_eq!(
+            local_use_nat64_candidates(v6).map(|c| c[3]),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        // Local-use NAT64 of a public address: allowed by default, as before.
+        assert!(!refused_destination_under(
+            "https://[64:ff9b:1::808:808]/",
+            allow
+        ));
     }
 
     /// #113: the always-refused set unwraps the same embedded IPv4 forms as

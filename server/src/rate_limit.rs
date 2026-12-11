@@ -67,7 +67,10 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
             &Method::POST,
             ["api", "auth", "login"]
             | ["api", "account", "password"]
-            | ["api", "account", "identities", "link"],
+            | ["api", "account", "identities", "link"]
+            // M2: password re-authentication and invite redemption.
+            | ["api", "account", "reauthenticate"]
+            | ["api", "auth", "sso-invite", "start"],
         )
         | (_, ["api", "setup", ..] | ["api", "auth", "oidc", _, "callback"]) => RouteClass::Auth,
         (_, ["stream"]) => RouteClass::SseConnect,

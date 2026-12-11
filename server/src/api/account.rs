@@ -207,6 +207,32 @@ pub async fn change_password(
     let client = ClientInfo::from_parts(Some(ip), &headers);
     let internal = |_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error.");
 
+    // While single sign-on is required, a password is a way in only for
+    // emergency administrators. Changing it here would also mint a fresh
+    // password session that outlives the SSO session it replaces (M2
+    // review F1), so it is refused for everyone else.
+    let policy = crate::identity::policy::current(&state.db)
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error."))?;
+    if policy.required() {
+        let emergency: bool =
+            sqlx::query_scalar("SELECT emergency_access FROM users WHERE id = $1")
+                .bind(claims.user_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error."))?
+                .unwrap_or(false);
+        if !emergency {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "This workspace requires single sign-on, so passwords are not used. Manage your sign-in at your identity provider.",
+                    "code": "sso_required",
+                })),
+            ));
+        }
+    }
+
     let len = req.new_password.chars().count();
     if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&len) {
         return Err(fail(
@@ -379,5 +405,13 @@ pub fn router() -> Router<AppState> {
         .route(
             "/account/identities/{id}",
             delete(crate::identity::account::unlink),
+        )
+        .route(
+            "/account/reauthenticate",
+            post(crate::identity::policy::reauthenticate_password),
+        )
+        .route(
+            "/account/reauthenticate/sso",
+            post(crate::identity::policy::reauthenticate_sso),
         )
 }

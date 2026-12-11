@@ -193,6 +193,20 @@ fn internal_json() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// What failed-sign-in log lines say about the typed address (S-13): a
+/// short SHA-256 prefix, never the text. People sometimes type a password
+/// into the address field, and the text is attacker-controlled (log
+/// forging). The prefix still lets an operator correlate repeated attempts
+/// with `printf %s "$email" | sha256sum`.
+pub(crate) fn login_hint(email: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(email.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// A sign-in attempt that changed nothing, for the audit log. The attempted
 /// address is recorded as the target (it may name no account).
 ///
@@ -255,8 +269,9 @@ impl From<sqlx::Error> for StartError {
 }
 
 /// Starts a session for `user_id` and records the sign-in, in one
-/// transaction. A session cookie the browser already presented is revoked:
-/// a sign-in always gets a new id, never one set before it (fixation).
+/// transaction. The session the browser already had (`replaces`, the hash
+/// its cookie names) is revoked: a sign-in always gets a new id, never one
+/// set before it (fixation).
 ///
 /// The account row is re-read `FOR SHARE` first. The password was checked
 /// before this transaction (Argon2 can wait in a queue), so a password
@@ -272,7 +287,7 @@ impl From<sqlx::Error> for StartError {
 pub(crate) async fn start_session(
     conn: &mut sqlx::PgConnection,
     state: &AppState,
-    jar: &PrivateCookieJar,
+    replaces: Option<&[u8]>,
     user_id: i64,
     email: &str,
     method: AuthMethod,
@@ -296,8 +311,8 @@ pub(crate) async fn start_session(
             }
         }
     }
-    if let Some(hash) = sessions::presented_hash(&state.sessions, jar) {
-        sessions::revoke_by_hash(conn, &hash, RevokeReason::Replaced).await?;
+    if let Some(hash) = replaces {
+        sessions::revoke_by_hash(conn, hash, RevokeReason::Replaced).await?;
     }
     let session = sessions::create(conn, &state.sessions, user_id, method, client).await?;
     let actor = audit::Actor {
@@ -555,7 +570,7 @@ pub async fn login(
 
     if let Some(retry_after) = lockout {
         warn!(
-            email = %email,
+            account = %login_hint(&email),
             ip = %ip,
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
@@ -581,7 +596,7 @@ pub async fn login(
             .flatten()
             .unwrap_or(LOCKOUT_MINUTES * 60);
         warn!(
-            email = %email,
+            account = %login_hint(&email),
             ip = %ip,
             retry_after_seconds = retry_after,
             "Login blocked: account locked out"
@@ -655,7 +670,7 @@ pub async fn login(
         };
 
         warn!(
-            email = %email,
+            account = %login_hint(&email),
             ip = %ip,
             failures = failures,
             remaining_attempts = remaining,
@@ -695,7 +710,7 @@ pub async fn login(
     // change to the matching above degrades to a 500 instead of panicking the
     // request handler.
     let Some(row) = row else {
-        error!(email = %email, "auth_ok with no user row — unreachable");
+        error!(account = %login_hint(&email), "auth_ok with no user row — unreachable");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "Internal error." })),
@@ -725,17 +740,49 @@ pub async fn login(
         error!(error = %e, "Failed to begin login transaction");
         internal_json()
     })?;
+    // Single sign-on enforcement (M2), decided under a share lock on the
+    // policy row: a concurrent "require SSO" waits for this sign-in and then
+    // revokes the session it creates, or commits first and is seen here.
+    let password_rule = crate::identity::policy::password_sign_in(&mut tx, &state, user_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to read the sign-in policy");
+            internal_json()
+        })?;
+    let (details, method) = match password_rule {
+        crate::identity::policy::PasswordRule::Allowed => (None, AuthMethod::Password),
+        crate::identity::policy::PasswordRule::Recovery => (
+            Some(serde_json::json!({ "recovery_override": true })),
+            AuthMethod::BreakGlass,
+        ),
+        crate::identity::policy::PasswordRule::SsoRequired => {
+            drop(tx);
+            warn!(
+                user_id,
+                "Password sign-in refused: single sign-on is required"
+            );
+            audit_attempt(&state, &client, Outcome::Denied, &email, "sso_required").await;
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "This workspace requires single sign-on. Use your organization's sign-in button.",
+                    "code": "sso_required"
+                })),
+            ));
+        }
+    };
+    let replaces = sessions::presented_hash(&state.sessions, &jar);
     let session = start_session(
         &mut tx,
         &state,
-        &jar,
+        replaces.as_deref(),
         user_id,
         &email,
-        AuthMethod::Password,
+        method,
         Action::Login,
         &client,
         verified_hash.as_deref(),
-        None,
+        details,
     )
     .await
     .map_err(|e| match e {
@@ -765,7 +812,10 @@ pub async fn login(
     info!(user_id, session_id = session.id, role = %role, ip = %ip, "Session created");
 
     Ok((
-        signed_in(&state, jar, session.token),
+        state
+            .sessions
+            .clear(jar)
+            .add(state.sessions.cookie_for(method, session.token)),
         Json(UserInfo {
             email,
             name,
@@ -1010,10 +1060,11 @@ pub async fn setup_complete(
     })?;
 
     let user_id: i64 = row.get("id");
+    let replaces = sessions::presented_hash(&state.sessions, &jar);
     let session = start_session(
         &mut db_tx,
         &state,
-        &jar,
+        replaces.as_deref(),
         user_id,
         &email,
         AuthMethod::Setup,
@@ -1034,7 +1085,7 @@ pub async fn setup_complete(
     })?;
     setup::remove_token_file();
 
-    info!(email = %email, workspace = %workspace_name, project = %project_name, "Setup complete — admin user created");
+    info!(account = %login_hint(&email), workspace = %workspace_name, project = %project_name, "Setup complete — admin user created");
 
     Ok((
         signed_in(&state, jar, session.token),
@@ -1056,9 +1107,20 @@ pub async fn setup_complete(
 pub async fn workspace_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     let workspace_name = get_workspace_name(&state).await;
     let is_setup_complete = get_is_setup_complete(&state).await;
-    Json(
-        serde_json::json!({ "workspace_name": workspace_name, "is_setup_complete": is_setup_complete }),
-    )
+    // The sign-in page leads with the provider buttons when single sign-on
+    // is required (M2); token forms show the lifetime limit. Unknown (the
+    // database cannot be asked) reads as not required: the server still
+    // enforces it.
+    let policy = crate::identity::policy::current(&state.db).await.ok();
+    let sso_required = policy
+        .as_ref()
+        .is_some_and(crate::identity::policy::Policy::required);
+    Json(serde_json::json!({
+        "workspace_name": workspace_name,
+        "is_setup_complete": is_setup_complete,
+        "sso_required": sso_required,
+        "pat_max_days": policy.filter(crate::identity::policy::Policy::required).map(|p| p.pat_max_days),
+    }))
 }
 
 // ---------------------------------------------------------------------------

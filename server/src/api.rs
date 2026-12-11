@@ -26,7 +26,7 @@ use axum::{
     http::{HeaderValue, Request, StatusCode, header},
     middleware::Next,
     response::Response,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use tracing::warn;
 
@@ -148,6 +148,15 @@ pub fn read_router() -> Router<AppState> {
         .merge(change_requests::read_router())
         .merge(playground::read_router())
         .route("/identity-providers", get(crate::identity::admin::list))
+        .route(
+            "/identity-providers/presets",
+            get(crate::identity::admin::presets_list),
+        )
+        .route(
+            "/identity-providers/test-result",
+            get(crate::identity::policy::test_result),
+        )
+        .route("/sso/policy", get(crate::identity::policy::get_policy))
 }
 
 /// Self-service write routes — any authenticated user, no elevated role
@@ -188,6 +197,19 @@ pub fn admin_write_router() -> Router<AppState> {
             "/identity-providers/{id}/test",
             post(crate::identity::admin::test),
         )
+        .route(
+            "/identity-providers/{id}/test-sign-in",
+            post(crate::identity::policy::start_test),
+        )
+        .route("/sso/policy", put(crate::identity::policy::put_policy))
+        .route(
+            "/users/{id}/emergency-access",
+            put(crate::identity::policy::set_emergency),
+        )
+        .route(
+            "/users/{id}/sso-invites",
+            post(crate::identity::policy::create_invite),
+        )
 }
 
 /// Segment write routes — require editor or admin role.
@@ -218,6 +240,10 @@ pub fn auth_router() -> Router<AppState> {
         .route(
             "/oidc/{slug}/callback",
             get(crate::identity::flow::callback),
+        )
+        .route(
+            "/sso-invite/start",
+            post(crate::identity::policy::start_invite),
         )
 }
 

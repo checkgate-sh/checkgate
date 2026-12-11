@@ -403,8 +403,11 @@ pub(crate) enum TokenError {
     NotYetValid,
     Nonce,
     Subject,
-    /// Linking: `auth_time` missing or older than the transaction.
+    /// Linking: `auth_time` older than the transaction (or in the future).
     AuthenticationNotFresh,
+    /// Linking: the provider sent no `auth_time` (Entra ID: the optional
+    /// claim is not configured for the app).
+    AuthTimeMissing,
     /// The crypto provider is not installed (never expected).
     Provider,
 }
@@ -428,6 +431,7 @@ impl TokenError {
             TokenError::Nonce => "token_nonce",
             TokenError::Subject => "token_subject",
             TokenError::AuthenticationNotFresh => "token_auth_time",
+            TokenError::AuthTimeMissing => "token_auth_time_missing",
             TokenError::Provider => "token_provider",
         }
     }
@@ -486,7 +490,9 @@ pub(crate) fn select_key<'a>(
 
 /// What a valid ID token must say.
 pub(crate) struct Expected<'a> {
-    pub issuer: &'a str,
+    /// The provider's issuer, then any alias its preset documents (Google's
+    /// scheme-less form). `iss` must equal one of them exactly.
+    pub issuers: &'a [String],
     pub client_id: &'a str,
     pub nonce: &'a str,
     /// Unix seconds when the sign-in transaction started.
@@ -512,6 +518,10 @@ struct RawClaims {
     email: Option<String>,
     name: Option<String>,
     preferred_username: Option<String>,
+    /// Every other claim (bounded by [`MAX_TOKEN_LEN`]), for the preset rules
+    /// (`tid`, `oid`, `hd`) and group or role claims.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The claims Checkgate keeps from a valid ID token.
@@ -521,6 +531,10 @@ pub(crate) struct IdClaims {
     /// Display only. Never used to find, match or link an account.
     pub email: Option<String>,
     pub name: Option<String>,
+    /// The token's other claims, read by [`super::presets::derive`] only.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    /// `auth_time`, when the provider sent it (Unix seconds).
+    pub auth_time: Option<i64>,
 }
 
 fn seconds(n: &serde_json::Number) -> Option<i64> {
@@ -560,7 +574,7 @@ pub(crate) fn verify(
     validation.validate_nbf = true;
     validation.validate_aud = true;
     validation.set_audience(&[expected.client_id]);
-    validation.set_issuer(&[expected.issuer]);
+    validation.set_issuer(expected.issuers);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     let data =
         jsonwebtoken::decode::<RawClaims>(token, &key.key, &validation).map_err(|e| {
@@ -581,7 +595,7 @@ pub(crate) fn verify(
     let c = data.claims;
 
     // Checked again here, strictly, whatever the library accepted.
-    if c.iss != expected.issuer {
+    if !expected.issuers.contains(&c.iss) {
         return Err(TokenError::Issuer);
     }
     let single_audience = match &c.aud {
@@ -628,7 +642,7 @@ pub(crate) fn verify(
             .auth_time
             .as_ref()
             .and_then(seconds)
-            .ok_or(TokenError::AuthenticationNotFresh)?;
+            .ok_or(TokenError::AuthTimeMissing)?;
         if at < after.saturating_sub(skew) || at > now.saturating_add(skew) {
             return Err(TokenError::AuthenticationNotFresh);
         }
@@ -650,6 +664,8 @@ pub(crate) fn verify(
             .as_deref()
             .or(c.preferred_username.as_deref())
             .and_then(|n| display_text(n, 200)),
+        extra: c.extra,
+        auth_time: c.auth_time.as_ref().and_then(seconds),
     })
 }
 
@@ -768,7 +784,7 @@ mod tests {
 
     fn expected() -> Expected<'static> {
         Expected {
-            issuer: ISS,
+            issuers: Box::leak(vec![ISS.to_string()].into_boxed_slice()),
             client_id: CLIENT,
             nonce: NONCE,
             transaction_started: now() - 5,
@@ -957,6 +973,40 @@ mod tests {
     }
 
     #[test]
+    fn issuer_aliases_are_exact_and_extra_claims_are_kept() {
+        let key = TestKey::es256();
+        let keys = parse_jwks(json!({ "keys": [key.jwk("k1")] }).to_string().as_bytes()).unwrap();
+        let bare = ISS.trim_start_matches("https://").to_string();
+        let aliases = vec![ISS.to_string(), bare.clone()];
+        let run = |c: &serde_json::Value, issuers: &[String]| {
+            let t = token(&key, "k1", c);
+            let (alg, kid) = header_of(&t, &all()).unwrap();
+            verify(
+                &t,
+                alg,
+                select_key(&keys, alg, kid.as_deref()).unwrap(),
+                &Expected {
+                    issuers,
+                    ..expected()
+                },
+            )
+        };
+        let mut c = claims();
+        c["iss"] = json!(bare);
+        c["tid"] = json!("t");
+        c["groups"] = json!(["a"]);
+        // Only accepted where the preset lists the alias (Google).
+        assert_eq!(run(&c, &[ISS.to_string()]).unwrap_err(), TokenError::Issuer);
+        let ok = run(&c, &aliases).unwrap();
+        assert_eq!(ok.extra.get("tid"), Some(&json!("t")));
+        assert_eq!(ok.extra.get("groups"), Some(&json!(["a"])));
+        // Registered claims are not duplicated into `extra`.
+        assert!(ok.extra.get("sub").is_none() && ok.extra.get("nonce").is_none());
+        c["iss"] = json!(format!("{bare}/"));
+        assert_eq!(run(&c, &aliases).unwrap_err(), TokenError::Issuer);
+    }
+
+    #[test]
     fn linking_requires_a_fresh_authentication() {
         let key = TestKey::es256();
         let keys = parse_jwks(json!({ "keys": [key.jwk("k1")] }).to_string().as_bytes()).unwrap();
@@ -975,11 +1025,7 @@ mod tests {
             )
         };
         let mut c = claims();
-        assert_eq!(
-            run(&c).unwrap_err(),
-            TokenError::AuthenticationNotFresh,
-            "missing"
-        );
+        assert_eq!(run(&c).unwrap_err(), TokenError::AuthTimeMissing, "missing");
         c["auth_time"] = json!(now() - 3600);
         assert_eq!(
             run(&c).unwrap_err(),

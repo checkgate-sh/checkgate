@@ -182,6 +182,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              for local development and tests only"
         );
     }
+    if identity_config.sso_recovery {
+        warn!(
+            "CHECKGATE_SSO_RECOVERY=admin-password — workspace administrators may sign in with \
+             their password even if single sign-on is required. Every such sign-in is audited. \
+             Remove the variable once access is restored."
+        );
+    }
+    let sso_recovery = identity_config.sso_recovery;
     info!(
         public_url = identity_config.public_url.as_ref().map(|u| u.as_str()),
         secret_key = identity_config.secret_key.is_some(),
@@ -244,6 +252,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     info!("Migrations complete — schema ready");
+    if sso_recovery {
+        identity::policy::record_recovery_override(&db).await;
+    }
 
     session_config.load_legacy_cutoff(&db).await.map_err(|e| {
         error!(error = %e, "Failed to read the legacy session cutoff");
@@ -470,7 +481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: Arc::new(session_config),
         connected_clients: Arc::new(DashMap::new()),
         webhook_client,
-        identity: Arc::new(identity::Identity::new(identity_config)),
+        identity: Arc::new(identity::Identity::new(identity_config, max_conns)),
         setup_token,
         sync: sync::SyncState::new(sync_config),
         metrics: Arc::clone(&metrics),

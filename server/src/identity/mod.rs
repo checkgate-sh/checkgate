@@ -1,6 +1,8 @@
 //! OpenID Connect sign-in (v0.3.0 M1b, issue #106): one generic engine for
 //! every provider. Provider presets (Kanidm, Keycloak, Entra ID, Okta,
-//! Google Workspace) are configuration on top of it, not separate engines.
+//! Google Workspace; M2) are configuration on top of it, not separate
+//! engines. M2 adds workspace-wide enforcement and emergency access
+//! ([`policy`]).
 //!
 //! Modules:
 //! - [`config`]: environment settings;
@@ -11,7 +13,10 @@
 //! - [`providers`]: provider rows;
 //! - [`flow`]: sign-in and linking;
 //! - [`admin`]: provider management API;
-//! - [`account`]: linked identities in My account.
+//! - [`account`]: linked identities in My account;
+//! - [`presets`]: per-provider issuer, algorithm and claim rules (M2);
+//! - [`policy`]: SSO enforcement, emergency access, link invites,
+//!   re-authentication (M2).
 //!
 //! The SDK evaluation, snapshot, stream and ingest paths never call into this
 //! module, and with no provider configured it makes no outbound request and
@@ -24,6 +29,8 @@ pub(crate) mod discovery;
 pub(crate) mod flow;
 pub(crate) mod http;
 pub(crate) mod jose;
+pub(crate) mod policy;
+pub(crate) mod presets;
 pub(crate) mod providers;
 pub(crate) mod secrets;
 
@@ -41,6 +48,11 @@ const TEST_INTERVAL: Duration = Duration::from_secs(6);
 /// Sign-in completions in flight per provider and instance: a slow or
 /// unreachable provider cannot take every outbound slot from the others.
 pub(crate) const PER_PROVIDER_CONCURRENT: usize = 8;
+/// A whole SSO callback (provider requests and database work) ends within
+/// this (gate G9: a queued sign-in fails within 10 s, end to end).
+pub(crate) const CALLBACK_DEADLINE: Duration = Duration::from_secs(10);
+/// Per-provider slot entries kept (bounded like the cache, M1b L-9).
+const MAX_SLOT_ENTRIES: usize = discovery::MAX_ENTRIES;
 
 pub(crate) struct Identity {
     pub cfg: Arc<IdentityConfig>,
@@ -48,18 +60,31 @@ pub(crate) struct Identity {
     pub cache: ProviderCache,
     last_test: Mutex<HashMap<i64, Instant>>,
     provider_slots: Mutex<HashMap<i64, Arc<tokio::sync::Semaphore>>>,
+    /// Database admission for sign-in completions: a burst of SSO callbacks
+    /// takes at most a quarter of the pool (at least 2 connections), so SDK
+    /// snapshots and the dashboard keep theirs (M1b burst: snapshot p99
+    /// 17 → 85 ms with a 10-connection pool).
+    db_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Identity {
-    pub(crate) fn new(cfg: IdentityConfig) -> Self {
+    pub(crate) fn new(cfg: IdentityConfig, db_pool_size: u32) -> Self {
         let cfg = Arc::new(cfg);
+        let db_slots = usize::try_from(db_pool_size / 4).unwrap_or(2).max(2);
         Self {
             http: IdpHttp::new(Arc::clone(&cfg)),
             cfg,
             cache: ProviderCache::default(),
             last_test: Mutex::new(HashMap::new()),
             provider_slots: Mutex::new(HashMap::new()),
+            db_slots: Arc::new(tokio::sync::Semaphore::new(db_slots)),
         }
+    }
+
+    /// A database admission slot for the rest of a sign-in completion. Waits
+    /// as long as the caller's deadline allows.
+    pub(crate) async fn db_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.db_slots).acquire_owned().await.ok()
     }
 
     /// One of the provider's completion slots, waiting at most
@@ -74,6 +99,11 @@ impl Identity {
                     .provider_slots
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                if slots.len() >= MAX_SLOT_ENTRIES && !slots.contains_key(&provider_id) {
+                    // Drop idle entries (every permit available) of
+                    // providers that may no longer exist.
+                    slots.retain(|_, sem| sem.available_permits() < PER_PROVIDER_CONCURRENT);
+                }
                 Arc::clone(slots.entry(provider_id).or_insert_with(|| {
                     Arc::new(tokio::sync::Semaphore::new(PER_PROVIDER_CONCURRENT))
                 }))

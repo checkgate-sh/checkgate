@@ -66,6 +66,25 @@ pub(crate) enum Action {
     IdpDelete,
     /// A connection test. `details.result`: per-check reason codes.
     IdpTest,
+    /// An administrator completed a test sign-in through a provider (M2).
+    /// `details`: provider, claim states; never a claim value.
+    IdpTestSignIn,
+    /// The person proved their identity again in this session (password,
+    /// or the provider with `prompt=login`). `details.method`.
+    Reauthenticate,
+    /// Workspace single sign-on policy changed. `details`: mode, token
+    /// limits, sessions_revoked.
+    SsoPolicyUpdate,
+    /// Emergency (break-glass) access granted or removed. `details.enabled`.
+    EmergencyAccess,
+    /// An administrator created a single-use link invite for an account.
+    SsoInviteCreate,
+    /// A link invite was used: identity linked and signed in.
+    SsoInviteRedeem,
+    /// The operator's recovery override (`CHECKGATE_SSO_RECOVERY`) is active
+    /// on an instance (recorded at startup), or let an administrator sign in
+    /// with a password while single sign-on is required.
+    SsoRecoveryOverride,
 }
 
 impl Action {
@@ -91,6 +110,13 @@ impl Action {
             Action::IdpUpdate => "admin.idp.update",
             Action::IdpDelete => "admin.idp.delete",
             Action::IdpTest => "admin.idp.test",
+            Action::IdpTestSignIn => "admin.idp.test_sign_in",
+            Action::Reauthenticate => "auth.reauthenticate",
+            Action::SsoPolicyUpdate => "admin.sso.policy.update",
+            Action::EmergencyAccess => "admin.user.emergency_access",
+            Action::SsoInviteCreate => "admin.sso.invite.create",
+            Action::SsoInviteRedeem => "auth.sso.invite.redeem",
+            Action::SsoRecoveryOverride => "auth.sso.recovery_override",
         }
     }
 }

@@ -39,6 +39,16 @@ pub(crate) struct IdentityConfig {
     /// `OIDC_CLOCK_SKEW_SECS` (default 0, at most 120): tolerance applied to
     /// `exp`, `iat` and `nbf`.
     pub clock_skew: Duration,
+    /// `OIDC_PRIVATE_ENDPOINT_ISSUERS`: issuers (exact, comma-separated) whose
+    /// discovery document may point Checkgate at private-network endpoints
+    /// even though the issuer itself is public (M1b L-7). Without an entry, a
+    /// public issuer's token, key and userinfo endpoints must be public too.
+    pub private_endpoint_issuers: Vec<String>,
+    /// `CHECKGATE_SSO_RECOVERY=admin-password`: the operator's recovery
+    /// override. While set, workspace administrators may sign in with their
+    /// password although single sign-on is required. Every such sign-in is
+    /// audited, and the server logs a warning at startup.
+    pub sso_recovery: bool,
 }
 
 impl std::fmt::Debug for IdentityConfig {
@@ -57,6 +67,8 @@ impl std::fmt::Debug for IdentityConfig {
             .field("extra_ca", &self.extra_ca_pem.is_some())
             .field("https_proxy", &self.https_proxy.is_some())
             .field("clock_skew", &self.clock_skew)
+            .field("private_endpoint_issuers", &self.private_endpoint_issuers)
+            .field("sso_recovery", &self.sso_recovery)
             .finish()
     }
 }
@@ -166,6 +178,34 @@ impl IdentityConfig {
             },
         };
 
+        let mut private_endpoint_issuers = Vec::new();
+        if let Some(list) = lookup("OIDC_PRIVATE_ENDPOINT_ISSUERS") {
+            for raw in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let url = reqwest::Url::parse(raw).map_err(|_| {
+                    format!("OIDC_PRIVATE_ENDPOINT_ISSUERS: {raw:?} is not an issuer URL")
+                })?;
+                if url.host_str().is_none() || !matches!(url.scheme(), "https" | "http") {
+                    return Err(format!(
+                        "OIDC_PRIVATE_ENDPOINT_ISSUERS: {raw:?} is not an issuer URL"
+                    ));
+                }
+                if private_endpoint_issuers.len() >= 20 {
+                    return Err("OIDC_PRIVATE_ENDPOINT_ISSUERS lists more than 20 issuers".into());
+                }
+                private_endpoint_issuers.push(raw.to_string());
+            }
+        }
+
+        let sso_recovery = match lookup("CHECKGATE_SSO_RECOVERY").as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some("admin-password") => true,
+            Some(other) => {
+                return Err(format!(
+                    "CHECKGATE_SSO_RECOVERY must be admin-password (or unset), got {other:?}"
+                ));
+            }
+        };
+
         Ok(Self {
             public_url,
             secret_key,
@@ -174,7 +214,27 @@ impl IdentityConfig {
             extra_ca_pem,
             https_proxy,
             clock_skew: Duration::from_secs(clock_skew),
+            private_endpoint_issuers,
+            sso_recovery,
         })
+    }
+}
+
+#[cfg(test)]
+impl IdentityConfig {
+    /// A configuration for unit tests.
+    pub(crate) fn for_tests(allow_private: bool, allow_insecure_http: bool) -> Self {
+        Self {
+            public_url: None,
+            secret_key: None,
+            allow_private,
+            allow_insecure_http,
+            extra_ca_pem: None,
+            https_proxy: None,
+            clock_skew: Duration::ZERO,
+            private_endpoint_issuers: Vec::new(),
+            sso_recovery: false,
+        }
     }
 }
 
@@ -303,5 +363,25 @@ mod tests {
         assert!(cfg(&[("OIDC_ALLOW_PRIVATE_ISSUERS", "no")]).is_err());
         assert!(cfg(&[("OIDC_HTTPS_PROXY", "socks5://p:1080")]).is_err());
         assert!(cfg(&[("OIDC_EXTRA_CA_FILE", "/nonexistent")]).is_err());
+    }
+
+    #[test]
+    fn recovery_and_private_endpoint_exceptions_parse_strictly() {
+        assert!(!cfg(&[]).unwrap().sso_recovery);
+        assert!(
+            cfg(&[("CHECKGATE_SSO_RECOVERY", "admin-password")])
+                .unwrap()
+                .sso_recovery
+        );
+        for bad in ["true", "1", "yes", "password"] {
+            assert!(cfg(&[("CHECKGATE_SSO_RECOVERY", bad)]).is_err(), "{bad}");
+        }
+        let c = cfg(&[(
+            "OIDC_PRIVATE_ENDPOINT_ISSUERS",
+            "https://idp.example.com/realms/a, https://idm.example.com/oauth2/openid/cg",
+        )])
+        .unwrap();
+        assert_eq!(c.private_endpoint_issuers.len(), 2);
+        assert!(cfg(&[("OIDC_PRIVATE_ENDPOINT_ISSUERS", "not a url")]).is_err());
     }
 }

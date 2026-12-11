@@ -61,7 +61,14 @@ pub(crate) enum AuthMethod {
     Oidc {
         provider_id: i64,
     },
+    /// A password sign-in allowed only by the operator's recovery override
+    /// (`CHECKGATE_SSO_RECOVERY`) while single sign-on is required. Lasts at
+    /// most one hour, so removing the override ends such access soon.
+    BreakGlass,
 }
+
+/// Absolute lifetime of a [`AuthMethod::BreakGlass`] session.
+const BREAK_GLASS_MAX_SECS: i64 = 3600;
 
 impl AuthMethod {
     pub(crate) fn as_str(self) -> &'static str {
@@ -69,13 +76,14 @@ impl AuthMethod {
             AuthMethod::Password => "password",
             AuthMethod::Setup => "setup",
             AuthMethod::Oidc { .. } => "oidc",
+            AuthMethod::BreakGlass => "break_glass",
         }
     }
 
     fn provider_id(self) -> Option<i64> {
         match self {
             AuthMethod::Oidc { provider_id } => Some(provider_id),
-            AuthMethod::Password | AuthMethod::Setup => None,
+            AuthMethod::Password | AuthMethod::Setup | AuthMethod::BreakGlass => None,
         }
     }
 }
@@ -97,6 +105,8 @@ pub(crate) enum RevokeReason {
     IdentityUnlinked,
     /// Its identity provider was disabled or deleted.
     ProviderRemoved,
+    /// Single sign-on became required and this was not an SSO session.
+    SsoEnforced,
 }
 
 impl RevokeReason {
@@ -111,6 +121,7 @@ impl RevokeReason {
             RevokeReason::Replaced => "replaced",
             RevokeReason::IdentityUnlinked => "identity_unlinked",
             RevokeReason::ProviderRemoved => "provider_removed",
+            RevokeReason::SsoEnforced => "sso_enforced",
         }
     }
 }
@@ -219,6 +230,10 @@ impl SessionConfig {
                 i64::try_from(self.sso_max_age.as_secs()).unwrap_or(i64::MAX)
             }
             AuthMethod::Password | AuthMethod::Setup => self.max_age_secs(),
+            AuthMethod::BreakGlass => self
+                .max_age_secs()
+                .min(i64::try_from(self.sso_max_age.as_secs()).unwrap_or(i64::MAX))
+                .min(BREAK_GLASS_MAX_SECS),
         }
     }
 
@@ -241,6 +256,28 @@ impl SessionConfig {
             .secure(self.cookie_secure)
             .path("/")
             .max_age(time::Duration::seconds(self.lifetime_secs(method)))
+            .build()
+    }
+
+    /// The `Set-Cookie` for a session that ends at `expires_at` (a rotated
+    /// session keeps its predecessor's expiry).
+    pub(crate) fn cookie_until(
+        &self,
+        token: String,
+        expires_at: OffsetDateTime,
+    ) -> Cookie<'static> {
+        let left = time::Duration::seconds(
+            expires_at
+                .unix_timestamp()
+                .saturating_sub(OffsetDateTime::now_utc().unix_timestamp())
+                .max(0),
+        );
+        Cookie::build((self.cookie_name(), token))
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(self.cookie_secure)
+            .path("/")
+            .max_age(left)
             .build()
     }
 
@@ -433,8 +470,23 @@ async fn resolve_legacy(
     }
     // First use (on any instance): one row per cookie. A row that exists
     // already (revoked, idle or concurrently created) is left untouched, and
-    // the lookup below decides.
+    // the lookup below decides. While single sign-on is required, a legacy
+    // (password) cookie of an account without emergency access is never
+    // converted (M2): enforcement revoked the rows that existed, and this
+    // keeps cookies not converted yet from becoming sessions.
     let issued = legacy.expires_at.saturating_sub(LEGACY_LIFETIME_SECS);
+    let unavailable = |e: sqlx::Error| {
+        warn!(error = %e, "Legacy session conversion failed");
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    // Under the policy row's share lock, like a password sign-in: turning
+    // single sign-on on waits for this conversion and then revokes it, or
+    // commits first and is seen here (M2 review F6).
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    sqlx::query("SELECT 1 FROM sso_policy FOR SHARE")
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
     sqlx::query(
         "INSERT INTO user_sessions \
              (token_hash, user_id, auth_method, created_at, last_seen_at, expires_at, idle_expires_at) \
@@ -442,6 +494,8 @@ async fn resolve_legacy(
                 CASE WHEN $5::bigint IS NULL THEN NULL \
                      ELSE LEAST(to_timestamp($4), NOW() + $5 * interval '1 second') END \
            FROM users u WHERE u.id = $2 AND u.disabled_at IS NULL \
+             AND (u.emergency_access \
+                  OR NOT EXISTS (SELECT 1 FROM sso_policy WHERE mode = 'required')) \
          ON CONFLICT (token_hash) DO NOTHING",
     )
     .bind(&hash)
@@ -449,12 +503,10 @@ async fn resolve_legacy(
     .bind(issued)
     .bind(legacy.expires_at)
     .bind(cfg.idle_secs())
-    .execute(db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        warn!(error = %e, "Legacy session conversion failed");
-        StatusCode::SERVICE_UNAVAILABLE
-    })?;
+    .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
     lookup(db, cfg, &hash).await
 }
 
@@ -495,6 +547,40 @@ pub(crate) async fn create(
     .fetch_one(&mut *conn)
     .await?;
     Ok(NewSession { id, token })
+}
+
+/// Replaces the live session `old_id` of `user_id` with a new id of the same
+/// kind, provider, start time and expiry (rotation after a privilege change
+/// such as linking an identity: only the id changes, so it never looks like
+/// a fresh sign-in). `None` when that session is no longer live.
+pub(crate) async fn rotate(
+    conn: &mut PgConnection,
+    user_id: i64,
+    old_id: i64,
+    client: &ClientInfo,
+) -> Result<Option<(NewSession, OffsetDateTime)>, sqlx::Error> {
+    let (token, hash) = new_token();
+    let row: Option<(i64, OffsetDateTime)> = sqlx::query_as(
+        "WITH old AS ( \
+             UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = 'replaced' \
+              WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > NOW() \
+              RETURNING auth_method, provider_id, created_at, expires_at, idle_expires_at, \
+                        reauthenticated_at) \
+         INSERT INTO user_sessions \
+             (token_hash, user_id, auth_method, created_at, expires_at, idle_expires_at, \
+              client_ip, user_agent, provider_id, reauthenticated_at) \
+         SELECT $3, $2, auth_method, created_at, expires_at, idle_expires_at, $4::inet, $5, \
+                provider_id, reauthenticated_at FROM old \
+         RETURNING id, expires_at",
+    )
+    .bind(old_id)
+    .bind(user_id)
+    .bind(&hash)
+    .bind(client.ip_text())
+    .bind(client.user_agent.as_deref())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(id, expires_at)| (NewSession { id, token }, expires_at)))
 }
 
 /// Revokes the live session whose cookie hash is `hash`. Returns its id and

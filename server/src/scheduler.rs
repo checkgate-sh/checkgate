@@ -178,6 +178,7 @@ mod tests {
                     |_| Err(String::new()),
                 )
                 .unwrap(),
+                10,
             )),
             setup_token: None,
             sync: crate::sync::SyncState::new(crate::sync::SyncConfig::from_env().unwrap()),
