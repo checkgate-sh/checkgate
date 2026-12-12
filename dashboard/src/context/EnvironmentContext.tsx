@@ -20,6 +20,8 @@ export interface Environment {
   is_default: boolean
   created_at: string
   require_approval: boolean
+  /** Flag and segment changes need the protected-environment permission (v0.3.0). */
+  protected?: boolean
 }
 
 interface EnvironmentContextValue {

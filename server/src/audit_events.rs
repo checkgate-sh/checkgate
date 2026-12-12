@@ -85,6 +85,32 @@ pub(crate) enum Action {
     /// on an instance (recorded at startup), or let an administrator sign in
     /// with a password while single sign-on is required.
     SsoRecoveryOverride,
+    /// A workspace role changed (M3). `details`: before, after,
+    /// sessions_revoked (none: the next request sees the new role).
+    UserRoleUpdate,
+    /// Custom roles (M3). `details`: name, permissions (after; and before
+    /// for an update).
+    RoleCreate,
+    RoleUpdate,
+    RoleDelete,
+    /// Project membership (M3). `target_id` = the member's user id;
+    /// `details`: role before / after (role id and name).
+    MemberAdd,
+    MemberUpdate,
+    MemberRemove,
+    /// An environment's approval or protection setting changed (M3, S-07).
+    /// `details`: setting, before, after.
+    EnvPolicyUpdate,
+    /// Project administration, delegated to project roles in M3 (review
+    /// F2). `details`: names; for deletes, what went with it.
+    ProjectRename,
+    ProjectDelete,
+    EnvCreate,
+    EnvDelete,
+    EnvDefault,
+    /// `details`: name, environment id; never the key value.
+    SdkKeyCreate,
+    SdkKeyRevoke,
 }
 
 impl Action {
@@ -117,6 +143,21 @@ impl Action {
             Action::SsoInviteCreate => "admin.sso.invite.create",
             Action::SsoInviteRedeem => "auth.sso.invite.redeem",
             Action::SsoRecoveryOverride => "auth.sso.recovery_override",
+            Action::UserRoleUpdate => "admin.user.role.update",
+            Action::RoleCreate => "admin.role.create",
+            Action::RoleUpdate => "admin.role.update",
+            Action::RoleDelete => "admin.role.delete",
+            Action::MemberAdd => "project.member.add",
+            Action::MemberUpdate => "project.member.update",
+            Action::MemberRemove => "project.member.remove",
+            Action::EnvPolicyUpdate => "env.policy.update",
+            Action::ProjectRename => "project.rename",
+            Action::ProjectDelete => "project.delete",
+            Action::EnvCreate => "env.create",
+            Action::EnvDelete => "env.delete",
+            Action::EnvDefault => "env.default",
+            Action::SdkKeyCreate => "sdk_key.create",
+            Action::SdkKeyRevoke => "sdk_key.revoke",
         }
     }
 }
@@ -177,8 +218,25 @@ pub(crate) struct Event<'a> {
 /// sign-in address is attacker-chosen).
 const TEXT_MAX: usize = 320;
 
+/// The project and environment an event belongs to, for per-project
+/// filtering (`audit_events.project_id`, `environment_id`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place<'a> {
+    pub project_id: Option<&'a str>,
+    pub environment_id: Option<&'a str>,
+}
+
 /// Writes `event` on `conn`. Inside a transaction, it commits with it.
 pub(crate) async fn record(conn: &mut PgConnection, event: Event<'_>) -> Result<(), sqlx::Error> {
+    record_at(conn, event, Place::default()).await
+}
+
+/// [`record`] for an event that belongs to a project (and environment).
+pub(crate) async fn record_at(
+    conn: &mut PgConnection,
+    event: Event<'_>,
+    place: Place<'_>,
+) -> Result<(), sqlx::Error> {
     let actor_type = if event.actor.user_id.is_some() {
         "user"
     } else {
@@ -186,8 +244,9 @@ pub(crate) async fn record(conn: &mut PgConnection, event: Event<'_>) -> Result<
     };
     sqlx::query(
         "INSERT INTO audit_events (actor_type, actor_id, actor_display, auth_method, credential_id, \
-             client_ip, user_agent, action, outcome, target_type, target_id, details) \
-         VALUES ($1, $2, $3, $4, $5, $6::inet, $7, $8, $9, $10, $11, $12)",
+             client_ip, user_agent, action, outcome, target_type, target_id, details, \
+             project_id, environment_id) \
+         VALUES ($1, $2, $3, $4, $5, $6::inet, $7, $8, $9, $10, $11, $12, $13::uuid, $14::uuid)",
     )
     .bind(actor_type)
     .bind(event.actor.user_id)
@@ -212,9 +271,43 @@ pub(crate) async fn record(conn: &mut PgConnection, event: Event<'_>) -> Result<
             .map(|t| crate::sessions::truncate(t, TEXT_MAX)),
     )
     .bind(event.details)
+    .bind(place.project_id)
+    .bind(place.environment_id)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Records a successful change by an authenticated caller, on `conn` (the
+/// change's transaction).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site shape for every delegated change"
+)]
+pub(crate) async fn record_change(
+    conn: &mut PgConnection,
+    ctx: &AuthContext,
+    claims: &SessionClaims,
+    client: &ClientInfo,
+    action: Action,
+    target: (&'static str, String),
+    details: Value,
+    place: Place<'_>,
+) -> Result<(), sqlx::Error> {
+    record_at(
+        conn,
+        Event {
+            action,
+            outcome: Outcome::Success,
+            actor: &Actor::from_ctx(ctx, claims),
+            client,
+            target_type: Some(target.0),
+            target_id: Some(target.1),
+            details: Some(details),
+        },
+        place,
+    )
+    .await
 }
 
 /// Writes an event that records no change (a failed or refused attempt) on
@@ -258,15 +351,31 @@ mod tests {
             Action::IdpUpdate,
             Action::IdpDelete,
             Action::IdpTest,
+            Action::UserRoleUpdate,
+            Action::RoleCreate,
+            Action::RoleUpdate,
+            Action::RoleDelete,
+            Action::MemberAdd,
+            Action::MemberUpdate,
+            Action::MemberRemove,
+            Action::EnvPolicyUpdate,
+            Action::ProjectRename,
+            Action::ProjectDelete,
+            Action::EnvCreate,
+            Action::EnvDelete,
+            Action::EnvDefault,
+            Action::SdkKeyCreate,
+            Action::SdkKeyRevoke,
         ];
         let mut names: Vec<&str> = all.iter().map(|a| a.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), all.len());
-        assert!(
-            names.iter().all(|n| n.starts_with("auth.")
-                || n.starts_with("admin.")
-                || n.starts_with("token."))
-        );
+        assert!(names.iter().all(|n| n.starts_with("auth.")
+            || n.starts_with("admin.")
+            || n.starts_with("token.")
+            || n.starts_with("project.")
+            || n.starts_with("env.")
+            || n.starts_with("sdk_key.")));
     }
 }

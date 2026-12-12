@@ -1,5 +1,10 @@
-use crate::auth::{AuthContext, get_session_claims};
+use crate::audit_events::{self as audit, Action};
+use crate::auth::{AuthContext, SessionClaims};
+use crate::authz::{self, Permission};
+use crate::client_ip::ClientIp;
+use crate::sessions::ClientInfo;
 use crate::state::{AppState, SdkKeyEntry};
+use axum::http::HeaderMap;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -76,67 +81,6 @@ fn prefix_of(key: &str) -> String {
 // Access helpers (project-level)
 // ---------------------------------------------------------------------------
 
-async fn can_access_project(
-    db: &sqlx::PgPool,
-    jar: &AuthContext,
-    project_id: &str,
-) -> Result<(), StatusCode> {
-    let Some(claims) = get_session_claims(jar) else {
-        return Err(StatusCode::FORBIDDEN); // SDK keys are confined to the SDK routes
-    };
-    if claims.role == "admin" {
-        return Ok(());
-    }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_members pm \
-         WHERE pm.project_id = $1::uuid AND pm.user_id = $2)",
-    )
-    .bind(project_id)
-    .bind(claims.user_id)
-    .fetch_one(db)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "DB error checking project membership");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    if exists {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
-    }
-}
-
-async fn can_admin_project(
-    db: &sqlx::PgPool,
-    jar: &AuthContext,
-    project_id: &str,
-) -> Result<(), StatusCode> {
-    let Some(claims) = get_session_claims(jar) else {
-        return Err(StatusCode::FORBIDDEN); // SDK keys are confined to the SDK routes
-    };
-    if claims.role == "admin" {
-        return Ok(());
-    }
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT pm.role FROM project_members pm \
-         WHERE pm.project_id = $1::uuid AND pm.user_id = $2",
-    )
-    .bind(project_id)
-    .bind(claims.user_id)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "DB error checking project admin");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    match role.as_deref() {
-        Some("admin") => Ok(()),
-        _ => Err(StatusCode::FORBIDDEN),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Public setup route — no auth required
 // ---------------------------------------------------------------------------
@@ -199,7 +143,7 @@ pub async fn list_keys(
     jar: AuthContext,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<SdkKeyInfo>>, StatusCode> {
-    can_access_project(&state.db, &jar, &project_id).await?;
+    authz::project_access(&state.db, &jar, &project_id, Permission::ProjectRead).await?;
 
     let rows = sqlx::query(
         "SELECT k.id, k.name, k.value, k.created_at, k.environment_id::text, e.name AS env_name \
@@ -238,10 +182,14 @@ pub async fn list_keys(
 pub async fn create_key(
     State(state): State<AppState>,
     jar: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Path(project_id): Path<String>,
     Json(req): Json<CreateKeyRequest>,
 ) -> Result<Json<NewKeyResponse>, StatusCode> {
-    can_admin_project(&state.db, &jar, &project_id).await?;
+    let (claims, _) =
+        authz::project_access(&state.db, &jar, &project_id, Permission::SdkKeyManage).await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
 
     let name = req.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
@@ -266,6 +214,11 @@ pub async fn create_key(
     let value = generate_sdk_key();
     let prefix = prefix_of(&value);
 
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    require_locked(&mut tx, &claims, &project_id).await?;
     let row = sqlx::query(
         "INSERT INTO sdk_keys (name, value, environment_id) VALUES ($1, $2, $3::uuid) \
          RETURNING id, created_at",
@@ -273,7 +226,7 @@ pub async fn create_key(
     .bind(&name)
     .bind(&value)
     .bind(&req.environment_id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to create SDK key");
@@ -281,6 +234,18 @@ pub async fn create_key(
     })?;
 
     let id: i64 = row.get("id");
+    audit_key(
+        &mut tx,
+        (&jar, &claims, &client),
+        Action::SdkKeyCreate,
+        (&project_id, &req.environment_id, id),
+        serde_json::json!({ "name": name, "prefix": prefix }),
+    )
+    .await?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit SDK key");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let created_at: time::OffsetDateTime = row.get("created_at");
 
     // Update in-memory cache.
@@ -304,12 +269,62 @@ pub async fn create_key(
     }))
 }
 
+/// `sdk_key.manage`, read again inside the transaction under lock.
+async fn require_locked(
+    tx: &mut sqlx::PgTransaction<'_>,
+    claims: &SessionClaims,
+    project_id: &str,
+) -> Result<(), StatusCode> {
+    let permissions = authz::project_permissions_locked(tx, claims.user_id, project_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Permission re-check failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if permissions.contains(Permission::SdkKeyManage) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+async fn audit_key(
+    tx: &mut sqlx::PgTransaction<'_>,
+    who: (&AuthContext, &SessionClaims, &ClientInfo),
+    action: Action,
+    (project_id, env_id, key_id): (&str, &str, i64),
+    details: serde_json::Value,
+) -> Result<(), StatusCode> {
+    audit::record_change(
+        tx,
+        who.0,
+        who.1,
+        who.2,
+        action,
+        ("sdk_key", key_id.to_string()),
+        details,
+        audit::Place {
+            project_id: Some(project_id),
+            environment_id: Some(env_id),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit SDK key change");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
 pub async fn revoke_key(
     State(state): State<AppState>,
     jar: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Path((project_id, key_id)): Path<(String, i64)>,
 ) -> Result<StatusCode, StatusCode> {
-    can_admin_project(&state.db, &jar, &project_id).await?;
+    let (claims, _) =
+        authz::project_access(&state.db, &jar, &project_id, Permission::SdkKeyManage).await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
 
     let mut tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin revoke transaction");
@@ -366,6 +381,15 @@ pub async fn revoke_key(
         let _ = tx.rollback().await;
         return Err(StatusCode::NOT_FOUND);
     };
+    require_locked(&mut tx, &claims, &project_id).await?;
+    audit_key(
+        &mut tx,
+        (&jar, &claims, &client),
+        Action::SdkKeyRevoke,
+        (&project_id, &env_id, key_id),
+        serde_json::json!({}),
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit revoke transaction");

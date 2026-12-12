@@ -317,6 +317,25 @@ export default function Users() {
 
   const isAdmin = session?.user.role === 'admin'
 
+  /** Workspace role. Members get what their project roles give them; admin is everything. */
+  async function changeRole(user: ApiUser, role: string) {
+    const text = role === 'admin'
+      ? `Make ${user.name} a workspace administrator? They get every permission in every project.`
+      : user.role === 'admin'
+        ? `Remove workspace administrator from ${user.name}? They keep only their project roles.`
+        : null
+    if (text && !confirm(text)) return
+    setError('')
+    try {
+      await run(async () => {
+        await userApi.setRole(user.id, role)
+        await load()
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change the role.')
+    }
+  }
+
   async function toggleEmergency(user: ApiUser) {
     const enable = !user.emergency_access
     const text = enable
@@ -505,7 +524,20 @@ export default function Users() {
                   </div>
                 </td>
                 <td className="px-5 py-3.5">
-                  <RoleBadge role={user.role} />
+                  {isAdmin && user.email !== session?.user.email ? (
+                    <select
+                      aria-label={`Workspace role of ${user.name}`}
+                      value={user.role === 'admin' ? 'admin' : user.role}
+                      onChange={e => void changeRole(user, e.target.value)}
+                      className="text-xs bg-white border border-gray-200 rounded-lg px-2 py-1 text-gray-700"
+                    >
+                      <option value="admin">Admin</option>
+                      <option value="editor">Member (editor)</option>
+                      <option value="viewer">Member (viewer)</option>
+                    </select>
+                  ) : (
+                    <RoleBadge role={user.role} />
+                  )}
                 </td>
                 <td className="px-5 py-3.5">
                   <StatusBadge user={user} />

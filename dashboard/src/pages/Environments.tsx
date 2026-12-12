@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Globe, GitCompare, Plus, Trash2, Star, AlertCircle, X, ShieldCheck, Shield } from 'lucide-react'
+import { Globe, GitCompare, Plus, Trash2, Star, AlertCircle, X, ShieldCheck, Shield, Lock, Unlock } from 'lucide-react'
 import { useEnvironment, type Environment } from '../context/EnvironmentContext'
 import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
+import { projectsApi } from '../api'
+import { can, P } from '../permissions'
 
 // ---------------------------------------------------------------------------
 // Color picker options
@@ -148,14 +150,16 @@ function CreateEnvironmentForm({ onDone }: { onDone: () => void }) {
 // Environment row
 // ---------------------------------------------------------------------------
 
-function EnvRow({ env, onDelete, onSetDefault, onToggleApproval }: {
+function EnvRow({ env, onDelete, onSetDefault, onToggleApproval, onToggleProtected }: {
   env: Environment
   onDelete: (id: string) => void
   onSetDefault: (id: string) => void
   onToggleApproval: (id: string, next: boolean) => void
+  onToggleProtected: (id: string, next: boolean) => void
 }) {
   const { session } = useAuth()
-  const isAdmin = session?.user.role === 'admin'
+  const { activeProject } = useProject()
+  const isAdmin = can(session?.user.role, activeProject, P.environmentManage)
 
   return (
     <div className="flex items-center gap-4 p-4 rounded-xl bg-white border border-gray-100 shadow-sm">
@@ -176,6 +180,11 @@ function EnvRow({ env, onDelete, onSetDefault, onToggleApproval }: {
               <ShieldCheck className="w-2.5 h-2.5" /> approval required
             </span>
           )}
+          {env.protected && (
+            <span className="flex items-center gap-1 px-1.5 py-0.5 bg-gray-900 text-white text-[10px] font-bold rounded uppercase tracking-wide">
+              <Lock className="w-2.5 h-2.5" /> protected
+            </span>
+          )}
         </div>
         <p className="text-xs text-gray-400 font-mono">{env.slug}</p>
       </div>
@@ -183,6 +192,18 @@ function EnvRow({ env, onDelete, onSetDefault, onToggleApproval }: {
       {/* Actions */}
       {isAdmin && (
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => onToggleProtected(env.id, !env.protected)}
+            title={env.protected
+              ? 'Remove protection (anyone who may change flags could change them here)'
+              : 'Protect: flag and segment changes here need the "protected environments" permission'}
+            aria-label={env.protected ? `Remove protection from ${env.name}` : `Protect ${env.name}`}
+            className={`p-1.5 rounded-lg transition-colors ${
+              env.protected ? 'text-gray-900 hover:bg-gray-100' : 'text-gray-300 hover:text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            {env.protected ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+          </button>
           <button
             onClick={() => onToggleApproval(env.id, !env.require_approval)}
             title={env.require_approval ? 'Disable approval requirement' : 'Require approval for flag changes'}
@@ -225,7 +246,7 @@ export default function Environments() {
   const { environments, reload } = useEnvironment()
   const { session } = useAuth()
   const { activeProject } = useProject()
-  const isAdmin = session?.user.role === 'admin'
+  const isAdmin = can(session?.user.role, activeProject, P.environmentManage)
   const [showCreate, setShowCreate] = useState(false)
   const [deleteError, setDeleteError] = useState('')
 
@@ -261,6 +282,7 @@ export default function Environments() {
 
   async function handleToggleApproval(id: string, next: boolean) {
     if (!activeProject) return
+    setDeleteError('')
     const res = await fetch(`/api/projects/${activeProject.id}/environments/${id}/require-approval`, {
       method: 'POST',
       credentials: 'same-origin',
@@ -268,6 +290,21 @@ export default function Environments() {
       body: JSON.stringify({ require_approval: next }),
     })
     if (res.ok) await reload()
+    else if (res.status === 403) setDeleteError('Turning approval off, or changing it in a protected environment, needs the permissions it guards (approve changes; protected environments).')
+  }
+
+  async function handleToggleProtected(id: string, next: boolean) {
+    if (!activeProject) return
+    if (!next && !confirm('Remove protection? Anyone who may change flags could then change them in this environment.')) return
+    setDeleteError('')
+    try {
+      await projectsApi.setProtected(activeProject.id, id, next)
+      await reload()
+    } catch (err) {
+      setDeleteError(err instanceof Error && 'status' in err && (err as { status: number }).status === 403
+        ? 'Removing protection needs the "protected environments" permission.'
+        : 'Could not change protection.')
+    }
   }
 
   return (
@@ -320,6 +357,7 @@ export default function Environments() {
               onDelete={id => void handleDelete(id)}
               onSetDefault={id => void handleSetDefault(id)}
               onToggleApproval={(id, next) => void handleToggleApproval(id, next)}
+              onToggleProtected={(id, next) => void handleToggleProtected(id, next)}
             />
           ))}
 

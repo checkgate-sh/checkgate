@@ -31,7 +31,8 @@ pub(crate) async fn execute_due(state: &AppState) {
             }
         };
         let row = match sqlx::query(
-            "SELECT id::text, environment_id::text, flag_key, patch FROM scheduled_changes \
+            "SELECT id::text, environment_id::text, flag_key, patch, created_by_user_id \
+             FROM scheduled_changes \
              WHERE executed_at IS NULL AND scheduled_at <= NOW() \
                AND (last_attempt_at IS NULL OR last_attempt_at <= NOW() - INTERVAL '60 seconds') \
              ORDER BY scheduled_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
@@ -50,6 +51,7 @@ pub(crate) async fn execute_due(state: &AppState) {
         let env_id: String = row.get("environment_id");
         let key: String = row.get("flag_key");
         let patch: serde_json::Value = row.get("patch");
+        let created_by: Option<i64> = row.get("created_by_user_id");
         // A savepoint lets us undo a failed flag write while retaining the job claim
         // until its failure/backoff metadata commits. Other workers cannot retry it early.
         if let Err(e) = sqlx::query("SAVEPOINT flag_patch").execute(&mut *tx).await {
@@ -57,8 +59,28 @@ pub(crate) async fn execute_due(state: &AppState) {
             return;
         }
         let result = async {
-            if crate::api::flags::lock_environment(&mut tx, &env_id).await? {
+            let env = crate::api::flags::lock_environment_state(&mut tx, &env_id).await?;
+            if env.require_approval {
                 return Err(axum::http::StatusCode::CONFLICT);
+            }
+            // The change runs with the permissions its author has now, in the
+            // environment as it is now: a revoked author or a since-protected
+            // environment holds it (retried, `last_error` = 403). Changes
+            // scheduled before 0.3.0 have no recorded author: they run as
+            // before, except in a protected environment.
+            let needed = crate::authz::flag_write_permission(env.protected);
+            let allowed = match created_by {
+                Some(user_id) => crate::authz::env_permissions_locked(&mut tx, user_id, &env_id)
+                    .await
+                    .map_err(|e| {
+                        error!(error = %e, "Scheduler: permission check failed");
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    })?
+                    .contains(needed),
+                None => !env.protected,
+            };
+            if !allowed {
+                return Err(axum::http::StatusCode::FORBIDDEN);
             }
             let applied =
                 crate::api::flags::apply_patch_in_tx(&mut tx, &env_id, &key, patch).await?;

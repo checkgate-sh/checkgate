@@ -230,10 +230,12 @@ export function ClaimPreview({ preview, onClose }: { preview: SignInPreview; onC
  * provider), then calls `onConfirmed`. Shown when the server answers
  * "reauthentication_required".
  */
-export function ConfirmIdentity({ onConfirmed, onCancel, returnTo }: {
+export function ConfirmIdentity({ onConfirmed, onCancel, returnTo, subject = 'Single sign-on settings' }: {
   onConfirmed: () => void
   onCancel: () => void
   returnTo: string
+  /** What needs the recent sign-in, for the explanation line. */
+  subject?: string
 }) {
   const [password, setPassword] = useState('')
   const [buttons, setButtons] = useState<SsoButton[]>([])
@@ -252,7 +254,7 @@ export function ConfirmIdentity({ onConfirmed, onCancel, returnTo }: {
   return (
     <div role="dialog" aria-labelledby="confirm-identity-title" className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 space-y-3">
       <p id="confirm-identity-title" className="text-sm font-semibold text-gray-900">Confirm it is you</p>
-      <p className="text-xs text-gray-600">Single sign-on settings need a sign-in from the last 15 minutes.</p>
+      <p className="text-xs text-gray-600">{subject} need a sign-in from the last 15 minutes.</p>
       <form
         className="flex flex-wrap items-end gap-2"
         onSubmit={e => {
@@ -298,7 +300,7 @@ export function ConfirmIdentity({ onConfirmed, onCancel, returnTo }: {
 }
 
 /** Runs `action`; if the server asks for a recent sign-in, shows the confirmation first. */
-export function useConfirmed() {
+export function useConfirmed(returnTo = '/settings/sso', subject?: string) {
   const [pending, setPending] = useState<(() => Promise<void>) | null>(null)
   const run = useCallback(async (action: () => Promise<void>) => {
     try {
@@ -313,7 +315,8 @@ export function useConfirmed() {
   }, [])
   const prompt = pending ? (
     <ConfirmIdentity
-      returnTo="/settings/sso"
+      returnTo={returnTo}
+      subject={subject}
       onCancel={() => setPending(null)}
       onConfirmed={() => {
         const action = pending

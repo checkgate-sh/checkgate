@@ -302,19 +302,19 @@ tokens** for CI/CD. See the [Governance guide](/guide/governance) for the full p
 
 ## Users and Roles
 
-Checkgate has three roles:
+- A **workspace admin** has every permission in every project, and manages users, roles, projects, single sign-on, webhooks and chat alerts.
+- Everyone else is a workspace **member** with no access of their own. They are given access per project on **Members & keys**. Each membership has a role, independent of any other project:
 
-| Role | Access |
+| Project role | Access |
 |------|--------|
-| `admin` | Full access: create/edit/delete flags, manage environments, users, projects, and SDK keys |
-| `editor` | Can create and edit flags; cannot manage users, projects, or SDK keys |
-| `viewer` | Read-only access to flags and impressions |
+| `viewer` | Read flags, segments, experiments, analytics and the audit log |
+| `editor` | Viewer, plus change flags (protected environments included), segments and experiments, and approve change requests |
+| `admin` (Project admin) | Editor, plus manage the project's members, environments and SDK keys |
+| Custom | Any set of project permissions, defined by a workspace admin |
 
-### Workspace Admin vs Project Member
-
-- A **workspace admin** has full access to all projects, environments, and users.
-- Other users are granted access per-project via the **Members** tab in Project Settings. Each project membership has its own role (`admin`, `editor`, or `viewer`) that is independent of any other project.
 - Removing a user from a project revokes their access to that project's flags and environments; it does not delete their account.
+
+See [Roles and permissions](/guide/roles-and-permissions) for every permission, protected environments and the rules against privilege escalation.
 
 Users authenticate with **email and password** through the dashboard login page. The first admin account is created during the setup wizard. Additional users are managed from the **Users** page (workspace admin only).
 

@@ -1,6 +1,6 @@
 import { Routes, Route, Navigate, useParams } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
-import { ProjectProvider } from './context/ProjectContext'
+import { ProjectProvider, useProject } from './context/ProjectContext'
 import { EnvironmentProvider } from './context/EnvironmentContext'
 import Layout from './components/Layout'
 import Login from './pages/Login'
@@ -24,6 +24,7 @@ import Exposure from './pages/Exposure'
 import Experiments from './pages/Experiments'
 import Projects from './pages/Projects'
 import ProjectSettings from './pages/ProjectSettings'
+import Roles from './pages/Roles'
 import Webhooks from './pages/Webhooks'
 import Integrations from './pages/Integrations'
 
@@ -66,6 +67,13 @@ function SetupOnly({ children }: { readonly children: React.ReactNode }) {
   if (setupLoading) return null
   if (isSetupComplete) return <Navigate to="/login" replace />
   return <>{children}</>
+}
+
+/** The settings of the project picked in the switcher (members, SDK keys). */
+function ActiveProjectSettings() {
+  const { activeProject } = useProject()
+  if (!activeProject) return null
+  return <Navigate to={`/projects/${activeProject.id}`} replace />
 }
 
 export default function App() {
@@ -121,6 +129,8 @@ export default function App() {
                     <Route path="/projects" element={<Projects />} />
                     <Route path="/projects/:projectId" element={<ProjectSettings />} />
                     <Route path="/users" element={<Users />} />
+                    <Route path="/roles" element={<Roles />} />
+                    <Route path="/project-settings" element={<ActiveProjectSettings />} />
                     <Route path="/settings" element={<Settings />} />
                     <Route path="/settings/sso" element={<Settings />} />
                     <Route path="/account" element={<Account />} />

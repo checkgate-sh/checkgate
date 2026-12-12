@@ -173,12 +173,16 @@ pub(crate) async fn password_sign_in(
     Ok(match account {
         // Deleted meanwhile: start_session refuses it.
         None => PasswordRule::Allowed,
-        Some((true, role)) if role == "admin" => PasswordRule::Allowed,
-        Some((_, role)) if role == "admin" && state.identity.cfg.sso_recovery => {
+        Some((true, role)) if is_admin_role(&role) => PasswordRule::Allowed,
+        Some((_, role)) if is_admin_role(&role) && state.identity.cfg.sso_recovery => {
             PasswordRule::Recovery
         }
         Some(_) => PasswordRule::SsoRequired,
     })
+}
+
+fn is_admin_role(stored: &str) -> bool {
+    crate::authz::WorkspaceRole::from_stored(stored) == crate::authz::WorkspaceRole::Admin
 }
 
 /// SQL: an emergency administrator who can actually sign in with a password.
@@ -241,17 +245,44 @@ pub(crate) async fn require_recent_admin(
     state: &AppState,
     ctx: &AuthContext,
 ) -> Result<(SessionClaims, i64), ApiError> {
+    require_recent_admin_for(state, ctx, "single sign-on settings").await
+}
+
+/// [`require_recent_admin`] for another sensitive change; `subject` names it
+/// in the messages ("roles", "workspace roles", …).
+pub(crate) async fn require_recent_admin_for(
+    state: &AppState,
+    ctx: &AuthContext,
+    subject: &str,
+) -> Result<(SessionClaims, i64), ApiError> {
+    require_recent_session(state, ctx, subject, true).await
+}
+
+/// A dashboard session (not a token) with a password sign-in or a
+/// re-authentication in the last [`RECENT_ADMIN_SECS`]; with `admin_only`,
+/// of a workspace administrator.
+pub(crate) async fn require_recent_session(
+    state: &AppState,
+    ctx: &AuthContext,
+    subject: &str,
+    admin_only: bool,
+) -> Result<(SessionClaims, i64), ApiError> {
+    let mut chars = subject.chars();
+    let capitalized: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
     let (claims, session_id) = session_of(ctx).map_err(|_| {
         fail_code(
             StatusCode::FORBIDDEN,
-            "Single sign-on settings can only be changed from the dashboard, not with a token.",
+            &format!("{capitalized} can only be changed from the dashboard, not with a token."),
             "session_required",
         )
     })?;
-    if claims.role != "admin" {
+    if admin_only && !crate::authz::is_workspace_admin(&claims) {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "Only workspace administrators can change single sign-on settings.",
+            &format!("Only workspace administrators can change {subject}."),
         ));
     }
     let recent: bool = sqlx::query_scalar(
@@ -269,7 +300,7 @@ pub(crate) async fn require_recent_admin(
     if !recent {
         return Err(fail_code(
             StatusCode::FORBIDDEN,
-            "Confirm it is you before changing single sign-on settings.",
+            &format!("Confirm it is you before changing {subject}."),
             "reauthentication_required",
         ));
     }
@@ -419,7 +450,7 @@ pub async fn get_policy(
     ctx: AuthContext,
 ) -> Result<Json<PolicyView>, ApiError> {
     let claims = crate::auth::get_session_claims(&ctx)
-        .filter(|c| c.role == "admin")
+        .filter(crate::authz::is_workspace_admin)
         .ok_or_else(|| {
             fail(
                 StatusCode::FORBIDDEN,
@@ -611,7 +642,7 @@ pub async fn set_emergency(
     if input.enabled == current {
         return Ok(Json(serde_json::json!({ "emergency_access": current })));
     }
-    if input.enabled && (role != "admin" || !enabled || !has_password) {
+    if input.enabled && (!is_admin_role(&role) || !enabled || !has_password) {
         return Err(fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Emergency access is for enabled workspace administrators with a password.",
@@ -1013,7 +1044,7 @@ pub async fn start_test(
             "A test sign-in runs from the dashboard, not with a token.",
         )
     })?;
-    if claims.role != "admin" {
+    if !crate::authz::is_workspace_admin(&claims) {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Only workspace administrators can test sign-in providers.",
@@ -1066,7 +1097,7 @@ pub async fn test_result(
     jar: PrivateCookieJar,
 ) -> Result<(PrivateCookieJar, Json<flow::Preview>), ApiError> {
     let (claims, _) = session_of(&ctx).map_err(|s| fail(s, "Sign in to the dashboard first."))?;
-    if claims.role != "admin" {
+    if !crate::authz::is_workspace_admin(&claims) {
         return Err(fail(StatusCode::FORBIDDEN, "Administrators only."));
     }
     let preview: Option<flow::Preview> = jar

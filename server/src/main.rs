@@ -14,6 +14,7 @@ mod analytics_retention;
 mod api;
 mod audit_events;
 mod auth;
+mod authz;
 mod client_ip;
 mod identity;
 mod ingest_quota;
@@ -566,7 +567,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Protected write: additionally requires admin role.
     //
     // Layer execution order for a write request (outermost → innermost):
-    //   cors → client_ip → rate_limit → csrf → require_auth → require_editor/require_admin → handler
+    //   cors → client_ip → rate_limit → csrf → require_auth → require_project_write /
+    //   require_project_admin_write / require_admin → handler (permission check, crate::authz)
 
     let auth_routes = api::auth_router();
     let setup_routes = api::setup_router();
@@ -583,17 +585,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown.clone(),
     ));
 
-    // Flag write routes: editors and admins can create/edit/delete flags.
+    // Project write routes (flags, change requests, segments, schedules,
+    // experiments): each handler checks the permission it needs.
     let editor_write_api = api::editor_write_router()
         .merge(api::segment_write_router())
         .merge(api::scheduled_write_router())
         .merge(api::experiment_write_router())
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
-            auth::require_editor,
+            auth::require_project_write,
         ));
 
-    // Admin-only write routes: environments, SDK keys, users, webhooks.
+    // Project administration (members, environments, SDK keys, projects):
+    // workspace admins and holders of the delegated project permissions.
+    let project_admin_write_api = api::project_admin_write_router().layer(
+        middleware::from_fn_with_state(app_state.clone(), auth::require_project_admin_write),
+    );
+
+    // Workspace-admin write routes: users, roles, single sign-on, webhooks.
     let admin_write_api = api::admin_write_router()
         .merge(api::webhook_write_router())
         .layer(middleware::from_fn_with_state(
@@ -608,6 +617,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_routes = api::read_router()
         .merge(api::self_service_router())
         .merge(editor_write_api)
+        .merge(project_admin_write_api)
         .merge(admin_write_api)
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT));
 

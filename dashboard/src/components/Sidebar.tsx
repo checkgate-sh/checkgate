@@ -23,11 +23,14 @@ import {
   PanelLeftOpen,
   ChevronRight,
   MessageSquare,
+  FolderCog,
+  KeyRound,
 } from 'lucide-react'
 import { useState, useRef, useEffect } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useEnvironment, type Environment } from '../context/EnvironmentContext'
 import { useProject } from '../context/ProjectContext'
+import { can, P } from '../permissions'
 import type { Project } from '../types'
 
 interface NavItem {
@@ -36,6 +39,8 @@ interface NavItem {
   label: string
   end?: boolean
   adminOnly?: boolean
+  /** Shown when the active project grants any of these (or to workspace admins). */
+  anyPermission?: string[]
 }
 
 interface NavGroup {
@@ -80,7 +85,13 @@ const NAV_GROUPS: NavGroup[] = [
     id: 'project',
     label: 'Project',
     items: [
-      { to: '/environments', icon: Globe, label: 'Environments', adminOnly: true },
+      { to: '/environments', icon: Globe, label: 'Environments', anyPermission: [P.environmentManage] },
+      {
+        to: '/project-settings',
+        icon: FolderCog,
+        label: 'Members & keys',
+        anyPermission: [P.membersManage, P.sdkKeyManage, P.projectManage],
+      },
     ],
   },
   {
@@ -89,6 +100,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/projects', icon: FolderKanban, label: 'Projects', adminOnly: true },
       { to: '/users', icon: Users, label: 'Users', adminOnly: true },
+      { to: '/roles', icon: KeyRound, label: 'Roles', adminOnly: true },
       { to: '/sdk-health', icon: Wifi, label: 'SDK Health' },
       { to: '/settings', icon: Settings, label: 'Settings', adminOnly: true },
     ],
@@ -276,7 +288,12 @@ export default function Sidebar() {
   })
 
   const groups = NAV_GROUPS
-    .map(g => ({ ...g, items: g.items.filter(i => !i.adminOnly || isAdmin) }))
+    .map(g => ({
+      ...g,
+      items: g.items.filter(i =>
+        (!i.adminOnly || isAdmin)
+        && (!i.anyPermission || i.anyPermission.some(p => can(session?.user.role, activeProject, p)))),
+    }))
     .filter(g => g.items.length > 0)
 
   /** Context name shown beside the scope label, so the header names what it applies to. */

@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Key, Users, Settings, Plus, Trash2, Copy, Check, AlertCircle, X, ChevronDown } from 'lucide-react'
-import { projectsApi, keysApi, userApi, type ProjectSummary, type ProjectMemberInfo, type SdkKeyInfo, type NewKeyResponse } from '../api'
+import { projectsApi, keysApi, rolesApi, type ProjectSummary, type ProjectMemberInfo, type RoleInfo, type SdkKeyInfo, type NewKeyResponse } from '../api'
 import { useProject } from '../context/ProjectContext'
 import { useEnvironment } from '../context/EnvironmentContext'
+import { useAuth } from '../context/AuthContext'
+import { can, P } from '../permissions'
 
 type Tab = 'members' | 'keys' | 'settings'
 
@@ -189,10 +191,12 @@ function SdkKeysTab({ projectId }: { projectId: string }) {
 function MembersTab({ projectId }: { projectId: string }) {
   const [members, setMembers] = useState<ProjectMemberInfo[]>([])
   const [allUsers, setAllUsers] = useState<{ id: number; name: string; email: string }[]>([])
+  const [roles, setRoles] = useState<RoleInfo[]>([])
   const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [showAddForm, setShowAddForm] = useState(false)
   const [addUserId, setAddUserId] = useState<number | ''>('')
-  const [addRole, setAddRole] = useState('viewer')
+  const [addRole, setAddRole] = useState<number | ''>('')
   const [adding, setAdding] = useState(false)
   const [updatingId, setUpdatingId] = useState<number | null>(null)
   const [removingId, setRemovingId] = useState<number | null>(null)
@@ -200,12 +204,16 @@ function MembersTab({ projectId }: { projectId: string }) {
   const load = useCallback(async () => {
     setLoadError('')
     try {
-      const [m, u] = await Promise.all([
+      const [m, u, r] = await Promise.all([
         projectsApi.listMembers(projectId),
-        userApi.list(),
+        // Project admins cannot list workspace users: candidates only.
+        projectsApi.memberCandidates(projectId).catch(() => []),
+        rolesApi.list(),
       ])
       setMembers(m)
-      setAllUsers(u.map(u => ({ id: u.id, name: u.name, email: u.email })))
+      setAllUsers(u)
+      setRoles(r)
+      setAddRole(prev => prev === '' ? (r.find(x => x.key === 'viewer')?.id ?? '') : prev)
     } catch {
       setLoadError('Failed to load members.')
     }
@@ -216,25 +224,34 @@ function MembersTab({ projectId }: { projectId: string }) {
   const memberIds = new Set(members.map(m => m.user_id))
   const availableUsers = allUsers.filter(u => !memberIds.has(u.id))
 
+  function explain(err: unknown) {
+    setActionError(err instanceof Error ? err.message : 'That did not work.')
+  }
+
   async function handleAdd() {
-    if (addUserId === '') return
+    if (addUserId === '' || addRole === '') return
     setAdding(true)
+    setActionError('')
     try {
       await projectsApi.addMember(projectId, addUserId, addRole)
       setShowAddForm(false)
       setAddUserId('')
-      setAddRole('viewer')
       await load()
+    } catch (err) {
+      explain(err)
     } finally {
       setAdding(false)
     }
   }
 
-  async function handleRoleChange(userId: number, role: string) {
+  async function handleRoleChange(userId: number, roleId: number) {
     setUpdatingId(userId)
+    setActionError('')
     try {
-      await projectsApi.updateMemberRole(projectId, userId, role)
+      await projectsApi.updateMemberRole(projectId, userId, roleId)
       await load()
+    } catch (err) {
+      explain(err)
     } finally {
       setUpdatingId(null)
     }
@@ -243,17 +260,28 @@ function MembersTab({ projectId }: { projectId: string }) {
   async function handleRemove(userId: number) {
     if (!confirm('Remove this member from the project?')) return
     setRemovingId(userId)
+    setActionError('')
     try {
       await projectsApi.removeMember(projectId, userId)
       await load()
+    } catch (err) {
+      explain(err)
     } finally {
       setRemovingId(null)
     }
   }
 
+  const roleOptions = roles.map(r => (
+    <option key={r.id} value={r.id}>{r.name}{r.builtin ? '' : ' (custom)'}</option>
+  ))
+
   return (
     <div>
       {loadError && <p className="text-rose-400 text-sm mb-4">{loadError}</p>}
+      <div aria-live="polite">{actionError && <p role="alert" className="text-rose-600 text-sm mb-4">{actionError}</p>}</div>
+      <p className="text-xs text-gray-500 mb-3">
+        You can give or take away only roles whose permissions you have yourself, and you cannot change your own membership.
+      </p>
 
       <div className="space-y-2 mb-4">
         {members.map(m => (
@@ -267,14 +295,13 @@ function MembersTab({ projectId }: { projectId: string }) {
             </div>
             <div className="relative shrink-0">
               <select
-                value={m.role}
-                onChange={e => void handleRoleChange(m.user_id, e.target.value)}
+                aria-label={`Role of ${m.name}`}
+                value={m.role_id}
+                onChange={e => void handleRoleChange(m.user_id, Number(e.target.value))}
                 disabled={updatingId === m.user_id}
                 className="appearance-none text-xs bg-white border border-gray-200 rounded-lg px-2.5 py-1.5 pr-6 text-gray-700 focus:outline-none focus:ring-2 focus:ring-brand-500/20 disabled:opacity-50"
               >
-                <option value="admin">Admin</option>
-                <option value="editor">Editor</option>
-                <option value="viewer">Viewer</option>
+                {roleOptions}
               </select>
               <ChevronDown className="absolute right-1.5 top-1/2 -translate-y-1/2 w-3 h-3 text-gray-400 pointer-events-none" />
             </div>
@@ -309,13 +336,12 @@ function MembersTab({ projectId }: { projectId: string }) {
           </div>
           <div className="relative">
             <select
+              aria-label="Role"
               value={addRole}
-              onChange={e => setAddRole(e.target.value)}
+              onChange={e => setAddRole(Number(e.target.value))}
               className="appearance-none bg-white border border-gray-100 rounded-xl px-3 py-2.5 pr-7 text-sm text-gray-700 focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
             >
-              <option value="admin">Admin</option>
-              <option value="editor">Editor</option>
-              <option value="viewer">Viewer</option>
+              {roleOptions}
             </select>
             <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400 pointer-events-none" />
           </div>
@@ -444,6 +470,7 @@ export default function ProjectSettings() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
   const { reload: reloadContext } = useProject()
+  const { session } = useAuth()
   const [searchParams] = useSearchParams()
   const [project, setProject] = useState<ProjectSummary | null>(null)
   const [loading, setLoading] = useState(true)
@@ -493,7 +520,7 @@ export default function ProjectSettings() {
 
       {/* Tab bar */}
       <div className="flex gap-1 mb-6 p-1 bg-gray-100 rounded-xl w-fit">
-        {TABS.map(({ id, label, icon: Icon }) => (
+        {TABS.filter(t => t.id !== 'settings' || can(session?.user.role, project, P.projectManage)).map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             onClick={() => setTab(id)}

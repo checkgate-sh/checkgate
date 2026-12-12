@@ -10,24 +10,20 @@ evaluation. Checkgate layers governance on top of flags without slowing down the
 
 ## Roles & access control
 
-Three roles gate every action — `admin`, `editor`, and `viewer` — applied both at the workspace
-level and per project. See [Core Concepts → Users and Roles](/guide/concepts#users-and-roles) for
-the full matrix. In short: editors manage flags; only admins manage users, environments, SDK
-keys, and webhooks; viewers are read-only.
+Workspace administrators can do everything. Everyone else gets permissions per project through a **role**:
 
-## Audit log
+- **Viewer** reads.
+- **Editor** changes flags, segments and experiments and approves changes.
+- **Project admin** also manages members, environments and SDK keys.
+- **Custom roles** hold any set of project permissions.
 
-Every flag mutation is recorded — **who** changed **what**, **when**, and the **before/after**
-state. The **Audit Log** page is a searchable history covering create, update, delete, promote,
-archive, and unarchive actions, filterable by flag key. It's the first place to look during an
-incident ("what changed right before this broke?"). See the
-[API reference](/api-reference#audit-log).
+Environments can be **protected**, so that changing them takes an extra permission. Webhooks and chat alerts stay with workspace administrators. See [Roles and permissions](/guide/roles-and-permissions) for the full list and the rules that stop privilege escalation.
 
 ## Change requests (approvals)
 
 Each environment has a **`require_approval`** toggle. When it's on, a flag `PATCH` is **not**
-applied immediately — it's captured as a pending **change request** that a *different* editor or
-admin must review (self-approval is blocked). Since 0.2.0 the same goes for **creating** a flag
+applied immediately — it's captured as a pending **change request** that a *different* person
+with the `change.approve` permission must review (self-approval is blocked). Since 0.2.0 the same goes for **creating** a flag
 that would serve anything: an enabled flag, or a disabled one with its own off value, becomes a
 pending `create` request, and nothing reaches SDKs until it is approved.
 

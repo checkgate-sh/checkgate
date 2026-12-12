@@ -431,6 +431,11 @@ export const userApi = {
     return request('/api/users')
   },
 
+  /** Workspace role: admin, or editor / viewer (member). Needs a recent sign-in. */
+  setRole(id: number, role: string): Promise<{ id: number; role: string }> {
+    return request(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify({ role }) })
+  },
+
   create(data: { name: string; email: string; role: string; password: string }): Promise<ApiUser> {
     return request('/api/users', {
       method: 'POST',
@@ -859,7 +864,67 @@ export interface ProjectMemberInfo {
   user_id: number
   name: string
   email: string
+  /** Built-in key (viewer, editor, admin) or "custom". */
   role: string
+  role_id: number
+  role_name: string
+}
+
+export interface MemberCandidate {
+  id: number
+  name: string
+  email: string
+}
+
+export interface PermissionInfo {
+  id: string
+  scope: 'workspace' | 'project'
+  grantable: boolean
+  description: string
+}
+
+export interface RoleInfo {
+  id: number
+  key: string | null
+  builtin: boolean
+  name: string
+  description: string
+  permissions: string[]
+  /** Memberships using it (workspace administrators only). */
+  assignments?: number
+  updated_at: string
+}
+
+export interface RoleAssignment {
+  project_id: string
+  project_name: string
+  user_id: number
+  email: string
+  name: string
+}
+
+export const rolesApi = {
+  permissions(): Promise<PermissionInfo[]> {
+    return request('/api/permissions')
+  },
+  list(): Promise<RoleInfo[]> {
+    return request('/api/roles')
+  },
+  assignments(id: number): Promise<RoleAssignment[]> {
+    return request(`/api/roles/${id}/assignments`)
+  },
+  create(data: { name: string; description: string; permissions: string[] }): Promise<RoleInfo> {
+    return request('/api/roles', { method: 'POST', body: JSON.stringify(data) })
+  },
+  update(id: number, data: { name?: string; description?: string; permissions?: string[] }): Promise<RoleInfo> {
+    return request(`/api/roles/${id}`, { method: 'PATCH', body: JSON.stringify(data) })
+  },
+  duplicate(id: number, name?: string): Promise<RoleInfo> {
+    return request(`/api/roles/${id}/duplicate`, { method: 'POST', body: JSON.stringify({ name: name ?? null }) })
+  },
+  delete(id: number): Promise<void> {
+    return request(`/api/roles/${id}`, { method: 'DELETE' })
+  },
 }
 
 export const projectsApi = {
@@ -886,17 +951,28 @@ export const projectsApi = {
     return request(`/api/projects/${projectId}/members`)
   },
 
-  addMember(projectId: string, userId: number, role: string): Promise<ProjectMemberInfo> {
+  memberCandidates(projectId: string): Promise<MemberCandidate[]> {
+    return request(`/api/projects/${projectId}/member-candidates`)
+  },
+
+  addMember(projectId: string, userId: number, roleId: number): Promise<ProjectMemberInfo> {
     return request(`/api/projects/${projectId}/members`, {
       method: 'POST',
-      body: JSON.stringify({ user_id: userId, role }),
+      body: JSON.stringify({ user_id: userId, role_id: roleId }),
     })
   },
 
-  updateMemberRole(projectId: string, userId: number, role: string): Promise<ProjectMemberInfo> {
+  updateMemberRole(projectId: string, userId: number, roleId: number): Promise<void> {
     return request(`/api/projects/${projectId}/members/${userId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ role }),
+      body: JSON.stringify({ role_id: roleId }),
+    })
+  },
+
+  setProtected(projectId: string, envId: string, value: boolean): Promise<unknown> {
+    return request(`/api/projects/${projectId}/environments/${envId}/protected`, {
+      method: 'POST',
+      body: JSON.stringify({ protected: value }),
     })
   },
 

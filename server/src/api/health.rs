@@ -94,7 +94,7 @@ async fn visible_environments(
     // Sessions and PATs (either scope — this is a read) carry a user; SDK keys
     // never reach these routes (`sdk_key_route_allowed`), but refuse them anyway.
     let claims = get_session_claims(ctx).ok_or(StatusCode::FORBIDDEN)?;
-    if claims.role == "admin" {
+    if crate::authz::is_workspace_admin(&claims) {
         return Ok((true, None));
     }
     let envs: Vec<String> = sqlx::query_scalar(

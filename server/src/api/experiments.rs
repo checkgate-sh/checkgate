@@ -11,6 +11,7 @@ use sqlx::Row;
 use tracing::{error, info};
 
 use super::flags::check_env_access;
+use crate::authz::{self, Permission};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -206,8 +207,7 @@ async fn create_experiment(
     Path(env_id): Path<String>,
     Json(body): Json<CreateExperimentBody>,
 ) -> Result<Json<Experiment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
     if !is_valid_key(&body.key)
         || !is_valid_key(&body.flag_key)
@@ -254,8 +254,7 @@ async fn patch_experiment(
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<PatchExperimentBody>,
 ) -> Result<Json<Experiment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
     if let Some(ref g) = body.goal_event_key
         && !is_valid_key(g)
@@ -302,8 +301,7 @@ async fn delete_experiment(
     jar: AuthContext,
     Path((env_id, key)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
     let result =
         sqlx::query("DELETE FROM experiments WHERE environment_id = $1::uuid AND key = $2")

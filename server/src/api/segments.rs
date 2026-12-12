@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use tracing::{error, info, warn};
 
 use super::flags::check_env_access;
+use crate::authz::{self, EnvAccess, Permission};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -291,20 +292,35 @@ async fn get_segment(
     }))
 }
 
+/// Segment writes need [`Permission::SegmentWrite`], and in a protected
+/// environment also [`Permission::FlagWriteProtected`]: a segment change
+/// re-targets the flags that use it, so it is a flag change there. Checked
+/// again under the environment lock.
+async fn segment_write_access(
+    db: &sqlx::PgPool,
+    jar: &AuthContext,
+    env_id: &str,
+) -> Result<EnvAccess, StatusCode> {
+    let access = authz::env_access(db, jar, env_id, Permission::SegmentWrite).await?;
+    access.require_protected_write(access.protected)?;
+    Ok(access)
+}
+
 async fn create_segment(
     State(state): State<AppState>,
     jar: AuthContext,
     Path(env_id): Path<String>,
     Json(body): Json<CreateSegmentBody>,
 ) -> Result<Json<Segment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    let access = segment_write_access(&state.db, &jar, &env_id).await?;
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await? {
+    let env = super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await?;
+    access.require_protected_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -369,14 +385,15 @@ async fn patch_segment(
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<PatchSegmentBody>,
 ) -> Result<Json<Segment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    let access = segment_write_access(&state.db, &jar, &env_id).await?;
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await? {
+    let env = super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await?;
+    access.require_protected_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -450,14 +467,15 @@ async fn delete_segment(
     jar: AuthContext,
     Path((env_id, key)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    let access = segment_write_access(&state.db, &jar, &env_id).await?;
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await? {
+    let env = super::flags::lock_environment_for_segment_write(&mut tx, &env_id).await?;
+    access.require_protected_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
