@@ -248,6 +248,8 @@ export interface Project {
   environment_count?: number
   member_count?: number
   created_at: string
+  /** The signed-in person's project permissions here (v0.3.0). */
+  permissions?: string[]
 }
 
 export interface ProjectMember {
