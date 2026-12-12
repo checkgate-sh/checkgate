@@ -241,8 +241,9 @@ async fn rollback_keeps_disabled_accounts_out() {
             .fetch_one(&mut *conn)
             .await
             .unwrap();
-    // 031–036 (035: single sign-on enforcement, M2; 036: roles, M3).
-    assert_eq!(still_applied, 6);
+    // 031–037 (035: single sign-on enforcement, M2; 036: roles, M3; 037:
+    // groups and provisioning, M4).
+    assert_eq!(still_applied, 7);
     sqlx::raw_sql("SET checkgate.session_secret_rotated = 'yes'")
         .execute(&mut *conn)
         .await
