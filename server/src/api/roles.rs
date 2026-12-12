@@ -91,7 +91,7 @@ pub struct RoleInfo {
     pub name: String,
     pub description: String,
     pub permissions: Vec<&'static str>,
-    /// How many memberships use it (workspace admins only).
+    /// How many memberships and group grants use it (workspace admins only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignments: Option<i64>,
     pub updated_at: String,
@@ -101,9 +101,13 @@ pub struct RoleInfo {
 pub struct Assignment {
     pub project_id: String,
     pub project_name: String,
-    pub user_id: i64,
-    pub email: String,
-    pub name: String,
+    /// A person's direct membership (`None` for a group's).
+    pub user_id: Option<i64>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    /// A group's role in the project (M4).
+    pub group_id: Option<i64>,
+    pub group_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -208,7 +212,8 @@ fn row_to_role(row: &sqlx::postgres::PgRow, with_assignments: bool) -> RoleInfo 
 
 const ROLE_COLUMNS: &str = "r.id, r.builtin_key, r.name, r.description, r.permissions, \
      r.updated_at::text AS updated_at, \
-     (SELECT count(*) FROM project_members pm WHERE pm.role_id = r.id) AS assignments";
+     (SELECT count(*) FROM project_members pm WHERE pm.role_id = r.id) \
+       + (SELECT count(*) FROM group_project_roles gpr WHERE gpr.role_id = r.id) AS assignments";
 
 // ---------------------------------------------------------------------------
 // Reads
@@ -270,13 +275,22 @@ async fn list_assignments(
     if !exists {
         return Err(StatusCode::NOT_FOUND);
     }
+    // People with the role directly, then groups with it (M4): one row per
+    // assignment, so the count matches `assignments`.
     let rows = sqlx::query(
-        "SELECT p.id::text AS project_id, p.name AS project_name, u.id AS user_id, u.email, u.name \
+        "SELECT p.id::text AS project_id, p.name AS project_name, u.id AS user_id, u.email, \
+                u.name, NULL::bigint AS group_id, NULL::text AS group_name \
          FROM project_members pm \
          JOIN projects p ON p.id = pm.project_id \
          JOIN users u ON u.id = pm.user_id \
          WHERE pm.role_id = $1 \
-         ORDER BY p.name, u.name",
+         UNION ALL \
+         SELECT p.id::text, p.name, NULL, NULL, NULL, g.id, g.name \
+         FROM group_project_roles gpr \
+         JOIN projects p ON p.id = gpr.project_id \
+         JOIN groups g ON g.id = gpr.group_id \
+         WHERE gpr.role_id = $1 \
+         ORDER BY 2, 7 NULLS FIRST, 5",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -293,6 +307,8 @@ async fn list_assignments(
                 user_id: r.get("user_id"),
                 email: r.get("email"),
                 name: r.get("name"),
+                group_id: r.get("group_id"),
+                group_name: r.get("group_name"),
             })
             .collect(),
     ))

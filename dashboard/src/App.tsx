@@ -25,6 +25,7 @@ import Experiments from './pages/Experiments'
 import Projects from './pages/Projects'
 import ProjectSettings from './pages/ProjectSettings'
 import Roles from './pages/Roles'
+import Groups from './pages/Groups'
 import Webhooks from './pages/Webhooks'
 import Integrations from './pages/Integrations'
 
@@ -130,6 +131,7 @@ export default function App() {
                     <Route path="/projects/:projectId" element={<ProjectSettings />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/roles" element={<Roles />} />
+                    <Route path="/groups" element={<Groups />} />
                     <Route path="/project-settings" element={<ActiveProjectSettings />} />
                     <Route path="/settings" element={<Settings />} />
                     <Route path="/settings/sso" element={<Settings />} />

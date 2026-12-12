@@ -208,10 +208,16 @@ fn random_connection_id() -> String {
 ///   changed, the account disabled or deleted) publish an
 ///   [`EventKind::RecheckAccess`] for the user: every instance re-checks that
 ///   user's streams at once, and closes those whose credential ended.
+/// - **Group changes** (M4: someone removed from a group, a group's project
+///   role changed or removed, a group deleted, a provider mapping removed, a
+///   sign-in that dropped external groups) publish one
+///   [`EventKind::RecheckAccess`] for up to 500 affected users: their streams
+///   are re-checked against effective grants (direct and group). An external
+///   membership that expires is caught by the periodic recheck.
 /// - **Backstop:** Redis Pub/Sub is at-most-once, so every
 ///   `SSE_SESSION_RECHECK_SECS` (default 30, jittered) the stream re-reads the
-///   user's role and memberships and closes if any project it covers is no
-///   longer readable, if the account is disabled, if its session was revoked
+///   user's role and effective grants (direct memberships and unexpired
+///   group grants) and closes if any project it covers is no longer readable, if the account is disabled, if its session was revoked
 ///   or expired (absolute or idle), or if its personal access token has been
 ///   revoked or expired. A lost signal
 ///   therefore leaves access open for at most that interval. A database error
@@ -250,9 +256,10 @@ impl StreamScope {
         let row: Option<(String, i64, bool)> = tokio::time::timeout(
             Duration::from_secs(2),
             sqlx::query_as(concat!(
-                "SELECT u.role, (SELECT count(*) FROM project_members pm \
-                   JOIN roles r ON r.id = pm.role_id \
-                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2) AND ",
+                "SELECT u.role, (SELECT count(DISTINCT g.project_id) FROM ",
+                crate::authz::effective_grants_sql!(),
+                " g JOIN roles r ON r.id = g.role_id \
+                   WHERE g.user_id = u.id AND g.project_id::text = ANY($2) AND ",
                 crate::authz::role_reads_project_sql!(),
                 "), \
                  ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
@@ -366,8 +373,10 @@ pub async fn sse_handler(
     } else if let Some(claims) = &claims {
         let rows: Vec<(String, String)> = sqlx::query_as(concat!(
             "SELECT e.id::text, e.project_id::text FROM environments e WHERE $2 = 'admin' OR EXISTS( \
-             SELECT 1 FROM project_members pm JOIN roles r ON r.id = pm.role_id \
-             WHERE pm.project_id = e.project_id AND pm.user_id = $1 AND ",
+             SELECT 1 FROM ",
+            crate::authz::effective_grants_sql!(),
+            " g JOIN roles r ON r.id = g.role_id \
+             WHERE g.project_id = e.project_id AND g.user_id = $1 AND ",
             crate::authz::role_reads_project_sql!(),
             ")"
         )).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
@@ -579,7 +588,7 @@ pub async fn sse_handler(
                             Step::End(DisconnectReason::access_revoked)
                         }
                         EventKind::RecheckAccess => match scope.as_ref() {
-                            Some(s) if event.recheck_user_id == Some(s.user_id) => {
+                            Some(s) if event.recheck_user_ids.contains(&s.user_id) => {
                                 match s.still_authorized(&db).await {
                                     Ok(false) => {
                                         info!(user_id = s.user_id, "Credential ended — closing the stream");

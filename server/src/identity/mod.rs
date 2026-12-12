@@ -27,6 +27,7 @@ pub(crate) mod admin;
 pub(crate) mod config;
 pub(crate) mod discovery;
 pub(crate) mod flow;
+pub(crate) mod groups;
 pub(crate) mod http;
 pub(crate) mod jose;
 pub(crate) mod policy;

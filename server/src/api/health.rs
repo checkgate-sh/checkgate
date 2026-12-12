@@ -98,10 +98,12 @@ async fn visible_environments(
         return Ok((true, None));
     }
     let envs: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT e.id::text FROM environments e \
-         JOIN project_members pm ON pm.project_id = e.project_id \
-         JOIN roles r ON r.id = pm.role_id \
-         WHERE pm.user_id = $1 AND ",
+        "SELECT DISTINCT e.id::text FROM environments e \
+         JOIN ",
+        crate::authz::effective_grants_sql!(),
+        " g ON g.project_id = e.project_id \
+         JOIN roles r ON r.id = g.role_id \
+         WHERE g.user_id = $1 AND ",
         crate::authz::role_reads_project_sql!()
     ))
     .bind(claims.user_id)

@@ -13,6 +13,7 @@ import {
   type SsoButton,
 } from '../api'
 import { SectionCard } from './Settings'
+import { ProviderProvisioning } from '../components/ProviderProvisioning'
 import {
   ClaimPreview,
   CompatibilityBadge,
@@ -41,7 +42,7 @@ export function ssoErrorMessage(code: string | null): string | null {
     case 'invalid_response':
       return "The identity provider's answer could not be verified, so you were not signed in. Ask a workspace administrator to check the provider settings."
     case 'not_linked':
-      return 'This sign-in is not linked to a Checkgate account yet. Sign in with your password, then link it from My account.'
+      return 'This sign-in is not linked to a Checkgate account yet. Sign in with your password and link it from My account, or ask a workspace administrator for access.'
     case 'account_disabled':
       return 'This account is disabled. Ask a workspace administrator to reactivate it.'
     case 'already_linked':
@@ -522,6 +523,7 @@ export function SingleSignOnSection() {
   const [tests, setTests] = useState<Record<number, { ok: boolean; checks: ProviderCheck[] }>>({})
   const [preview, setPreview] = useState<SignInPreview | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
+  const [groupsOpen, setGroupsOpen] = useState<number | null>(null)
   const { run, prompt } = useConfirmed()
 
   const load = useCallback(async () => {
@@ -654,6 +656,13 @@ export function SingleSignOnSection() {
                   </button>
                   <button onClick={() => setEditing(p)} disabled={busy !== null} className="px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100 disabled:opacity-50">Edit</button>
                   <button
+                    onClick={() => setGroupsOpen(groupsOpen === p.id ? null : p.id)}
+                    aria-expanded={groupsOpen === p.id}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100"
+                  >
+                    Groups and new accounts
+                  </button>
+                  <button
                     onClick={() => {
                       if (!confirm(`Delete ${p.display_name}? ${p.linked_identities} linked account${p.linked_identities === 1 ? '' : 's'} lose this sign-in method, and its sessions end.`)) return
                       void act(p.id, () => ssoApi.remove(p.id))
@@ -673,6 +682,7 @@ export function SingleSignOnSection() {
                     <CheckList checks={tests[p.id].checks} />
                   </div>
                 )}
+                {groupsOpen === p.id && <ProviderProvisioning providerId={p.id} />}
               </div>
             ),
           )}

@@ -6,6 +6,7 @@ import { useProject } from '../context/ProjectContext'
 import { useEnvironment } from '../context/EnvironmentContext'
 import { useAuth } from '../context/AuthContext'
 import { can, P } from '../permissions'
+import { ProjectAccess, ProjectGroups } from '../components/ProjectGroups'
 
 type Tab = 'members' | 'keys' | 'settings'
 
@@ -368,6 +369,9 @@ function MembersTab({ projectId }: { projectId: string }) {
           <Plus className="w-3.5 h-3.5" /> Add member
         </button>
       )}
+
+      <ProjectGroups projectId={projectId} roles={roles} canManage />
+      <ProjectAccess projectId={projectId} />
     </div>
   )
 }

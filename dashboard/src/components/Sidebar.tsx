@@ -25,6 +25,7 @@ import {
   MessageSquare,
   FolderCog,
   KeyRound,
+  UsersRound,
 } from 'lucide-react'
 import { useState, useRef, useEffect } from 'react'
 import { useAuth } from '../context/AuthContext'
@@ -100,6 +101,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/projects', icon: FolderKanban, label: 'Projects', adminOnly: true },
       { to: '/users', icon: Users, label: 'Users', adminOnly: true },
+      { to: '/groups', icon: UsersRound, label: 'Groups', adminOnly: true },
       { to: '/roles', icon: KeyRound, label: 'Roles', adminOnly: true },
       { to: '/sdk-health', icon: Wifi, label: 'SDK Health' },
       { to: '/settings', icon: Settings, label: 'Settings', adminOnly: true },

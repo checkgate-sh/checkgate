@@ -49,6 +49,21 @@ pub(crate) async fn signal_recheck(state: &AppState, user_id: i64) {
     }
 }
 
+/// [`signal_recheck`] for every user in `user_ids` (group changes, M4):
+/// batched, so a group of thousands costs a few messages.
+pub(crate) async fn signal_recheck_many(state: &AppState, user_ids: &[i64]) {
+    for event in crate::sync::SyncEvent::recheck_access_many(user_ids) {
+        let users = event.recheck_user_ids.len();
+        if !crate::sync::publish_and_relay(state, event).await {
+            warn!(
+                users,
+                "Access change could not be published to Redis: streams on other \
+                 instances close at their next access recheck"
+            );
+        }
+    }
+}
+
 /// The caller's dashboard session, or `403` for a token.
 pub(crate) fn session_of(ctx: &AuthContext) -> Result<(SessionClaims, i64), StatusCode> {
     let claims = crate::auth::session(ctx).ok_or(StatusCode::FORBIDDEN)?;

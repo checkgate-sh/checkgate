@@ -5,13 +5,13 @@ description: "How Checkgate decides who may do what: workspace administrators, t
 
 # Roles and permissions <Since v="0.3.0" />
 
-Every request is checked against a fixed list of **permissions**. A person gets permissions in a project through the **role** of their membership in that project. Anything not granted is refused.
+Every request is checked against a fixed list of **permissions**. A person gets permissions in a project through the **role** of their membership in that project, and through the roles of their [groups](/guide/groups-and-provisioning) there. They hold the union of all of them. Anything not granted is refused.
 
 ## Workspace roles
 
 | Workspace role | What it gives |
 |---|---|
-| **Administrator** | Every permission in every project, plus the workspace settings: users, roles, projects, single sign-on, webhooks and chat alerts. |
+| **Administrator** | Every permission in every project, plus the workspace settings: users, groups, roles, projects, single sign-on, webhooks and chat alerts. Only given by hand: never by a group or an identity provider claim. |
 | **Member** | Nothing by itself. A member sees only the projects they belong to, with the permissions of their role there. Stored as `editor` or `viewer` for compatibility; both mean member. |
 
 Change a workspace role on **Users** (or `PATCH /api/users/{id}`). This needs a dashboard session with a sign-in or a re-authentication in the last 15 minutes. Tokens can't change workspace roles. You can't change your own workspace role. The last active administrator can't be removed. While single sign-on is required, neither can the last emergency administrator.
@@ -82,8 +82,8 @@ Mark an environment **protected** when changing it should take more than ordinar
 
 ## Rules that prevent escalation
 
-- **Grant ceiling.** You can give, change or take away only roles whose permissions you hold yourself in that project. A member manager without `flag.write` can't hand out Editor.
-- **No self-change.** Only a workspace administrator can change their own project membership.
+- **Grant ceiling.** You can give, change or take away only roles whose permissions you hold yourself in that project, to people and to groups. A member manager without `flag.write` can't hand out Editor.
+- **No self-change.** Only a workspace administrator can change their own project membership, or the project role of a group they are in.
 - **Loosening a control needs what it guards.** Turning approval off needs `change.approve`. Turning protection off, or changing approval in a protected environment, needs `flag.write_protected`.
 - **Administration roles need a person.** Giving or taking away a role that can manage members, environments, SDK keys or the project needs a dashboard session with a sign-in in the last 15 minutes, not a token.
 - **Tokens never exceed their owner.** A personal access token acts with its owner's current permissions, capped by its scope (`read_only`, `propose`, `read_write`).

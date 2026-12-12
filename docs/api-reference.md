@@ -576,7 +576,7 @@ Built-in and custom roles: `id`, `key` (`viewer`, `editor`, `admin`, or `null` f
 GET /api/roles/{id}/assignments
 ```
 
-Workspace admin. Who has the role, in which project: `project_id`, `project_name`, `user_id`, `email`, `name`.
+Workspace admin. Who has the role, in which project: `project_id`, `project_name`, and either a person (`user_id`, `email`, `name`) or a group (`group_id`, `group_name`). `assignments` counts both.
 
 ### Create, Duplicate, Change and Delete Roles
 
@@ -605,6 +605,73 @@ GET /api/projects/{project_id}/member-candidates
 ```
 
 Needs `project.members.manage`. Enabled accounts that are not members yet (`id`, `name`, `email`), for adding members without access to the user list.
+
+---
+
+## Groups <Since v="0.3.0" />
+
+See [Groups and provisioning](/guide/groups-and-provisioning). Effective permissions in a project are the union of a person's own role and the roles of their unexpired group memberships there.
+
+### Groups (workspace admin)
+
+```http
+GET    /api/groups
+POST   /api/groups                          { "name": "Release managers", "description": "" }
+GET    /api/groups/{id}
+PATCH  /api/groups/{id}                     { "name"?, "description"? }
+DELETE /api/groups/{id}
+POST   /api/groups/{id}/members             { "user_id": 42 }
+DELETE /api/groups/{id}/members/{user_id}   [?provider={provider_id}]
+```
+
+The list gives `id`, `name`, `description`, `manual_members`, `external_members` (from sign-in, not expired), `projects`, `mappings`. A group's detail adds `members` (`source` `manual` or `provider`, `provider`, `expires_at`, `expired`), `grants` (project roles) and `mapping_rules`. Names are 1–64 characters and unique; at most 500 groups (`409`, `group_limit`). Removing a membership with `?provider=` removes the one from that provider until the person's next sign-in. Adding or removing people in a group that holds a role managing members, environments, SDK keys or the project, or deleting such a group, needs a dashboard session with a recent sign-in.
+
+### Group roles in a project
+
+```http
+GET    /api/projects/{project_id}/groups                    (project.read)
+PUT    /api/projects/{project_id}/groups/{group_id}         { "role": "editor" } or { "role_id": 7 }
+DELETE /api/projects/{project_id}/groups/{group_id}
+GET    /api/projects/{project_id}/group-candidates          (dashboard session)
+```
+
+`PUT` and `DELETE` need `project.members.manage` and follow the membership rules: the grant ceiling over the role given and the role taken away (`403`, `grant_ceiling`); no change to a group you are in unless you are a workspace administrator (`403`, `self_change`); a dashboard session with a recent sign-in for administering roles (`403`, `session_required` or `reauthentication_required`). `204 No Content`.
+
+### Effective access
+
+```http
+GET    /api/projects/{project_id}/access                    (project.members.manage)
+GET    /api/users/{id}/access                               (workspace admin)
+DELETE /api/users/{id}/external-groups [?provider={id}]     (workspace admin)
+```
+
+Per person (or per project): `direct` role, `groups` with their roles, and the resulting `permissions`. Workspace administrators are not listed per project: they hold every permission. `DELETE …/external-groups` removes a person's memberships from identity providers; only a sign-in that starts afterwards can give them back. It returns `memberships_removed`.
+
+### Identity provider groups and provisioning (workspace admin)
+
+```http
+GET    /api/identity-providers/{id}/provisioning
+PUT    /api/identity-providers/{id}/provisioning                  { "jit_mode": "off", "jit_values": [], "group_grant_hours": 24 }
+POST   /api/identity-providers/{id}/group-mappings                { "claim": "groups", "value": "/checkgate/release", "group_id": 3 }
+DELETE /api/identity-providers/{id}/group-mappings/{mapping_id}
+```
+
+`jit_mode`: `off` (default), `claim` (needs `jit_values`, `values_required`), or `tenant` (Entra ID with a tenant or Google Workspace with allowed domains only, `tenant_required`). `group_grant_hours`: 1–720. `claim`: `groups` or `roles`, which must be configured for the provider (`claim_not_configured`). At most 500 mappings per provider. Changes need a dashboard session with a recent sign-in. `GET` also returns how many people are in each synchronization state (`sync`) and the recent provisioning and synchronization events (`recent`).
+
+### Administrator recovery
+
+```http
+POST /api/users/{id}/sso-invites
+GET  /api/sso-recovery-requests
+POST /api/sso-recovery-requests/{id}/approve
+POST /api/sso-recovery-requests/{id}/reject
+```
+
+For an account that is a workspace administrator or has emergency access, `POST …/sso-invites` answers `202 Accepted` with `{ "status": "approval_required", "request_id", "url", "expires_at" }`. The `url` is shown once and works only after another administrator approves. With no other administrator who could approve, it answers `409` with `code` `approver_required`.
+
+`approve` (`204 No Content`) needs a dashboard session with a recent sign-in. The approver must not be the requester or the account itself, and must have been an administrator, unchanged, since at least a day before the request (`403`, `independent_approver_required`). The approver never receives the link. `reject` records a rejection, or a cancellation for the requester's own request, and the link stops working.
+
+An ordinary invite stops working once its account is an administrator. Making an account an administrator (`PATCH /api/users/{id}`) or giving it emergency access unlinks identities that were linked through ordinary invites; the response's `identities_unlinked` says how many.
 
 ---
 

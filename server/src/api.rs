@@ -5,6 +5,7 @@ pub mod environments;
 pub mod events;
 pub mod experiments;
 pub mod flags;
+pub mod groups;
 pub mod health;
 pub mod impressions;
 mod ingest;
@@ -149,6 +150,7 @@ pub fn read_router() -> Router<AppState> {
         .merge(change_requests::read_router())
         .merge(playground::read_router())
         .merge(roles::read_router())
+        .merge(groups::read_router())
         .route("/identity-providers", get(crate::identity::admin::list))
         .route(
             "/identity-providers/presets",
@@ -159,6 +161,14 @@ pub fn read_router() -> Router<AppState> {
             get(crate::identity::policy::test_result),
         )
         .route("/sso/policy", get(crate::identity::policy::get_policy))
+        .route(
+            "/identity-providers/{id}/provisioning",
+            get(crate::identity::groups::get_provisioning),
+        )
+        .route(
+            "/sso-recovery-requests",
+            get(crate::identity::policy::list_recovery_requests),
+        )
 }
 
 /// Self-service write routes — any authenticated user, no elevated role
@@ -191,6 +201,7 @@ pub fn project_admin_write_router() -> Router<AppState> {
     environments::write_router()
         .merge(keys::write_router())
         .merge(projects::write_router())
+        .merge(groups::project_write_router())
 }
 
 /// Workspace-admin write routes: users, roles, single sign-on (layer added
@@ -198,6 +209,7 @@ pub fn project_admin_write_router() -> Router<AppState> {
 pub fn admin_write_router() -> Router<AppState> {
     users::write_router()
         .merge(roles::write_router())
+        .merge(groups::admin_write_router())
         .route("/identity-providers", post(crate::identity::admin::create))
         .route(
             "/identity-providers/{id}",
@@ -219,6 +231,26 @@ pub fn admin_write_router() -> Router<AppState> {
         .route(
             "/users/{id}/sso-invites",
             post(crate::identity::policy::create_invite),
+        )
+        .route(
+            "/identity-providers/{id}/provisioning",
+            put(crate::identity::groups::put_provisioning),
+        )
+        .route(
+            "/identity-providers/{id}/group-mappings",
+            post(crate::identity::groups::create_mapping),
+        )
+        .route(
+            "/identity-providers/{id}/group-mappings/{mapping_id}",
+            axum::routing::delete(crate::identity::groups::delete_mapping),
+        )
+        .route(
+            "/sso-recovery-requests/{id}/approve",
+            post(crate::identity::policy::approve_recovery),
+        )
+        .route(
+            "/sso-recovery-requests/{id}/reject",
+            post(crate::identity::policy::reject_recovery),
         )
 }
 

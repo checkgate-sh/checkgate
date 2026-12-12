@@ -2,9 +2,15 @@
 //! handler uses (v0.3.0 M3).
 //!
 //! - **Default deny.** A principal holds a permission only through its
-//!   workspace role (`admin` holds every permission in every project) or
-//!   through the role of its membership in that project. No membership, an
-//!   unknown role or an unknown permission identifier grants nothing.
+//!   workspace role (`admin` holds every permission in every project), the
+//!   role of its membership in that project, or the roles its groups have
+//!   there (M4). No grant, an unknown role or an unknown permission
+//!   identifier grants nothing.
+//! - **Effective grants** ([`effective_grants_sql`]) are the one source of
+//!   project access: a direct membership and every unexpired group
+//!   membership's group grant; their permissions are OR-ed. Every check,
+//!   list, stream and health read goes through it. Groups hold project roles
+//!   only: no group, mapping or claim can make anyone a workspace admin.
 //! - **One query per check**, no cache: a role edit, membership change or
 //!   demotion applies to the next request on every instance, and to writes
 //!   already in flight: every write re-reads the caller's permissions under
@@ -55,6 +61,9 @@ pub(crate) enum Permission {
     WorkspaceProjectsCreate,
     /// Single sign-on providers, enforcement, emergency access, invites.
     WorkspaceSsoManage,
+    /// Create, edit and delete groups and their members; map identity
+    /// provider groups to them (M4).
+    WorkspaceGroupsManage,
     /// Webhooks of every environment (D-11: not delegated in v0.3.0).
     WebhookManage,
     /// Chat integrations of every environment (D-11).
@@ -91,11 +100,12 @@ pub(crate) enum Permission {
 
 impl Permission {
     /// The whole catalog, in display order.
-    pub(crate) const ALL: [Permission; 18] = [
+    pub(crate) const ALL: [Permission; 19] = [
         Permission::WorkspaceUsersManage,
         Permission::WorkspaceRolesManage,
         Permission::WorkspaceProjectsCreate,
         Permission::WorkspaceSsoManage,
+        Permission::WorkspaceGroupsManage,
         Permission::WebhookManage,
         Permission::IntegrationManage,
         Permission::ProjectRead,
@@ -119,6 +129,7 @@ impl Permission {
             Permission::WorkspaceRolesManage => "workspace.roles.manage",
             Permission::WorkspaceProjectsCreate => "workspace.projects.create",
             Permission::WorkspaceSsoManage => "workspace.sso.manage",
+            Permission::WorkspaceGroupsManage => "workspace.groups.manage",
             Permission::WebhookManage => "webhook.manage",
             Permission::IntegrationManage => "integration.manage",
             Permission::ProjectRead => "project.read",
@@ -147,6 +158,7 @@ impl Permission {
             | Permission::WorkspaceRolesManage
             | Permission::WorkspaceProjectsCreate
             | Permission::WorkspaceSsoManage
+            | Permission::WorkspaceGroupsManage
             | Permission::WebhookManage
             | Permission::IntegrationManage => Scope::Workspace,
             Permission::ProjectRead
@@ -178,6 +190,9 @@ impl Permission {
             Permission::WorkspaceRolesManage => "Create, edit and delete custom roles",
             Permission::WorkspaceProjectsCreate => "Create projects",
             Permission::WorkspaceSsoManage => "Configure single sign-on and emergency access",
+            Permission::WorkspaceGroupsManage => {
+                "Create and edit groups; map identity provider groups to them"
+            }
             Permission::WebhookManage => "Manage webhooks",
             Permission::IntegrationManage => "Manage chat integrations",
             Permission::ProjectRead => {
@@ -219,6 +234,7 @@ impl Permission {
             Permission::EnvironmentManage => 0x08000,
             Permission::SdkKeyManage => 0x10000,
             Permission::ProjectManage => 0x20000,
+            Permission::WorkspaceGroupsManage => 0x40000,
         }
     }
 }
@@ -263,6 +279,12 @@ impl PermissionSet {
 
     pub(crate) fn is_subset_of(self, other: PermissionSet) -> bool {
         self.0 & !other.0 == 0
+    }
+
+    /// Both sets: what a person holds through several grants.
+    #[must_use]
+    pub(crate) fn union(self, other: PermissionSet) -> PermissionSet {
+        PermissionSet(self.0 | other.0)
     }
 
     #[cfg(test)]
@@ -352,9 +374,10 @@ impl BuiltinRole {
 /// a custom role whose stored set includes `project.read` (a set without it
 /// reads as empty). Membership-based reads that list projects or
 /// environments (project list, streams, SDK health) use it so that they
-/// agree with [`env_access`] on who may read. M4 group grants must change
-/// the membership source of these queries too (they join
-/// `project_members` directly), not only this condition.
+/// agree with [`env_access`] on who may read. Group grants (M4) change
+/// the membership source of these queries too (they no longer join
+/// `project_members` directly), not only this condition: they read
+/// [`effective_grants_sql`].
 macro_rules! role_reads_project_sql {
     () => {
         "(r.builtin_key IN ('viewer', 'editor', 'admin') \
@@ -362,6 +385,39 @@ macro_rules! role_reads_project_sql {
     };
 }
 pub(crate) use role_reads_project_sql;
+
+/// Every project grant as rows `(user_id, project_id, role_id, group_id)`:
+/// direct memberships (`group_id` NULL) and the group grants of every
+/// unexpired group membership (manual, or from an identity provider until
+/// its `expires_at`). Use it as a derived table (`… FROM <this> g …`) and
+/// filter on `g.user_id` and/or `g.project_id`: PostgreSQL pushes the
+/// conditions into both branches (indexes `project_members` PK,
+/// `group_members_user`, `group_project_roles` PK and `_project`). A person
+/// in several groups has several rows for one project; their permissions
+/// are OR-ed ([`PermissionSet::union`]). Count projects with `DISTINCT`.
+macro_rules! effective_grants_sql {
+    () => {
+        "(SELECT pm.user_id, pm.project_id, pm.role_id, NULL::bigint AS group_id \
+            FROM project_members pm \
+          UNION ALL \
+          SELECT gm.user_id, gpr.project_id, gpr.role_id, gpr.group_id \
+            FROM group_members gm \
+            JOIN group_project_roles gpr ON gpr.group_id = gm.group_id \
+           WHERE gm.expires_at IS NULL OR gm.expires_at > NOW())"
+    };
+}
+pub(crate) use effective_grants_sql;
+
+/// OR of the permissions of `(builtin_key, permissions)` rows.
+fn fold_rows(rows: &[sqlx::postgres::PgRow]) -> PermissionSet {
+    rows.iter().fold(PermissionSet::EMPTY, |acc, row| {
+        let builtin: Option<String> = row.get("builtin_key");
+        let stored: Option<Vec<String>> = row.get("permissions");
+        stored.map_or(acc, |stored| {
+            acc.union(role_permissions(builtin.as_deref(), &stored))
+        })
+    })
+}
 
 /// The permissions of a role row: built-in from code, custom from storage.
 pub(crate) fn role_permissions(builtin_key: Option<&str>, stored: &[String]) -> PermissionSet {
@@ -554,19 +610,23 @@ async fn env_access_of(
             Err(StatusCode::FORBIDDEN)
         };
     }
-    let row = sqlx::query(
+    // One row per grant (direct and per group), or one row of NULLs when
+    // the caller has none; no row when the environment does not exist.
+    let rows = sqlx::query(concat!(
         "SELECT e.protected, r.builtin_key, r.permissions \
          FROM environments e \
-         LEFT JOIN project_members pm ON pm.project_id = e.project_id AND pm.user_id = $2 \
-         LEFT JOIN roles r ON r.id = pm.role_id \
-         WHERE e.id = $1::uuid",
-    )
+         LEFT JOIN ",
+        effective_grants_sql!(),
+        " g ON g.project_id = e.project_id AND g.user_id = $2 \
+         LEFT JOIN roles r ON r.id = g.role_id \
+         WHERE e.id = $1::uuid"
+    ))
     .bind(env_id)
     .bind(claims.user_id)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await
     .map_err(db_error("Permission lookup failed"))?;
-    let Some(row) = row else {
+    let Some(row) = rows.first() else {
         // No such environment: only a workspace admin goes on (to the
         // handler's own 404 or empty answer), as before M3.
         return Ok(EnvAccess {
@@ -581,11 +641,7 @@ async fn env_access_of(
     let permissions = if admin {
         PermissionSet::all()
     } else {
-        let builtin: Option<String> = row.get("builtin_key");
-        let stored: Option<Vec<String>> = row.get("permissions");
-        stored.map_or(PermissionSet::EMPTY, |stored| {
-            role_permissions(builtin.as_deref(), &stored)
-        })
+        fold_rows(&rows)
     };
     Ok(EnvAccess {
         permissions,
@@ -610,21 +666,18 @@ pub(crate) async fn project_permissions(
     if !is_uuid(project_id) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let row = sqlx::query(
-        "SELECT r.builtin_key, r.permissions FROM project_members pm \
-         JOIN roles r ON r.id = pm.role_id \
-         WHERE pm.project_id = $1::uuid AND pm.user_id = $2",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT r.builtin_key, r.permissions FROM ",
+        effective_grants_sql!(),
+        " g JOIN roles r ON r.id = g.role_id \
+         WHERE g.project_id = $1::uuid AND g.user_id = $2"
+    ))
     .bind(project_id)
     .bind(claims.user_id)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await
     .map_err(db_error("Permission lookup failed"))?;
-    Ok(row.map_or(PermissionSet::EMPTY, |row| {
-        let builtin: Option<String> = row.get("builtin_key");
-        let stored: Vec<String> = row.get("permissions");
-        role_permissions(builtin.as_deref(), &stored)
-    }))
+    Ok(fold_rows(&rows))
 }
 
 /// [`project_permissions`] and require `needed`.
@@ -650,12 +703,14 @@ pub(crate) async fn project_access(
 
 /// The current permissions of `user_id` in `project_id`, read inside a
 /// transaction and locking what they derive from (`FOR SHARE` on the
-/// account, its membership and its role), so a concurrent demotion, role
-/// edit or membership change waits for this transaction. Used to re-check a
-/// privilege-sensitive change at commit time. A disabled or deleted account
-/// holds nothing.
+/// account, its membership, its group memberships, their group grants and
+/// the roles), so a concurrent demotion, role edit, membership change, group
+/// removal or group grant change waits for this transaction. Used to
+/// re-check a privilege-sensitive change at commit time. A disabled or
+/// deleted account holds nothing.
 ///
-/// Lock order: users → project_members → roles.
+/// Lock order: users → project_members → group_members → group_project_roles
+/// → roles.
 pub(crate) async fn project_permissions_locked(
     conn: &mut sqlx::PgConnection,
     user_id: i64,
@@ -673,7 +728,9 @@ pub(crate) async fn project_permissions_locked(
     if WorkspaceRole::from_stored(&role) == WorkspaceRole::Admin {
         return Ok(PermissionSet::all());
     }
-    let row = sqlx::query(
+    // FOR SHARE cannot lock through a UNION: the direct membership and the
+    // group grants are read (and locked) in two statements.
+    let direct = sqlx::query(
         "SELECT r.builtin_key, r.permissions FROM project_members pm \
          JOIN roles r ON r.id = pm.role_id \
          WHERE pm.project_id = $1::uuid AND pm.user_id = $2 \
@@ -681,13 +738,22 @@ pub(crate) async fn project_permissions_locked(
     )
     .bind(project_id)
     .bind(user_id)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(row.map_or(PermissionSet::EMPTY, |row| {
-        let builtin: Option<String> = row.get("builtin_key");
-        let stored: Vec<String> = row.get("permissions");
-        role_permissions(builtin.as_deref(), &stored)
-    }))
+    let groups = sqlx::query(
+        "SELECT r.builtin_key, r.permissions FROM group_members gm \
+         JOIN group_project_roles gpr ON gpr.group_id = gm.group_id \
+         JOIN roles r ON r.id = gpr.role_id \
+         WHERE gm.user_id = $2 AND gpr.project_id = $1::uuid \
+           AND (gm.expires_at IS NULL OR gm.expires_at > NOW()) \
+         ORDER BY gm.group_id \
+         FOR SHARE OF gm, gpr, r",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(fold_rows(&direct).union(fold_rows(&groups)))
 }
 
 /// Commit-time check for writes that change what an environment serves
@@ -777,11 +843,15 @@ mod tests {
             Permission::WorkspaceRolesManage,
             Permission::WorkspaceProjectsCreate,
             Permission::WorkspaceSsoManage,
+            Permission::WorkspaceGroupsManage,
             Permission::WebhookManage,
             Permission::IntegrationManage,
         ] {
             assert!(!p.grantable(), "{}", p.id());
         }
+        // A custom role naming the group permission does not get it.
+        let stored = PermissionSet::from_stored(["project.read", "workspace.groups.manage"]);
+        assert!(!stored.contains(Permission::WorkspaceGroupsManage));
         let stored = PermissionSet::from_stored(["project.read", "webhook.manage"]);
         assert!(!stored.contains(Permission::WebhookManage));
     }
@@ -905,6 +975,31 @@ mod tests {
         assert!(!role_permissions(None, &without).contains(Permission::ProjectRead));
         let with = vec!["project.read".to_string()];
         assert!(role_permissions(None, &with).contains(Permission::ProjectRead));
+    }
+
+    #[test]
+    fn grants_union_never_drops_a_permission() {
+        let viewer = BuiltinRole::Viewer.permissions();
+        let writer = PermissionSet::from_stored(["project.read", "flag.write"]);
+        let both = viewer.union(writer);
+        assert!(viewer.is_subset_of(both) && writer.is_subset_of(both));
+        assert!(both.contains(Permission::AuditRead) && both.contains(Permission::FlagWrite));
+        // A role read as empty (no project.read) adds nothing.
+        let unreadable = PermissionSet::from_stored(["flag.write"]);
+        assert_eq!(viewer.union(unreadable), viewer);
+        assert_eq!(
+            PermissionSet::EMPTY.union(PermissionSet::EMPTY),
+            PermissionSet::EMPTY
+        );
+    }
+
+    #[test]
+    fn effective_grants_cover_direct_and_unexpired_group_rows() {
+        let sql = effective_grants_sql!();
+        assert!(sql.contains("FROM project_members pm"));
+        assert!(sql.contains("UNION ALL"));
+        assert!(sql.contains("JOIN group_project_roles gpr ON gpr.group_id = gm.group_id"));
+        assert!(sql.contains("gm.expires_at IS NULL OR gm.expires_at > NOW()"));
     }
 
     #[test]

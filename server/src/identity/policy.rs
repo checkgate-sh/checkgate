@@ -6,6 +6,9 @@
 //! - `PUT  /api/users/{id}/emergency-access`        grant or remove (admin, recent sign-in)
 //! - `POST /api/users/{id}/sso-invites`             single-use link invite (admin, recent sign-in)
 //! - `POST /api/auth/sso-invite/start`              redeem one: `{code, provider}` (public)
+//! - `GET  /api/sso-recovery-requests`              administrator recoveries (admin)
+//! - `POST /api/sso-recovery-requests/{id}/approve` another admin approves the requester's link (recent sign-in)
+//! - `POST /api/sso-recovery-requests/{id}/reject`  reject, or cancel one's own
 //! - `POST /api/account/reauthenticate`             `{password}` (session)
 //! - `POST /api/account/reauthenticate/sso`         `{provider}` (session)
 //! - `POST /api/identity-providers/{id}/test-sign-in` (admin session)
@@ -667,6 +670,15 @@ pub async fn set_emergency(
         .execute(&mut *tx)
         .await
         .map_err(internal("Failed to update emergency access"))?;
+    // M4: getting emergency access unlinks identities one administrator's
+    // invite linked (see `account::unlink_invite_identities`).
+    let identities_unlinked = if input.enabled {
+        super::account::unlink_invite_identities(&mut tx, id)
+            .await
+            .map_err(internal("Failed to unlink invite identities"))?
+    } else {
+        0
+    };
     // Losing emergency access under enforcement ends its password sessions.
     let ended: u64 = if !input.enabled && policy.required() {
         sqlx::query(
@@ -692,7 +704,8 @@ pub async fn set_emergency(
             target_type: Some("user"),
             target_id: Some(id.to_string()),
             details: Some(
-                serde_json::json!({ "enabled": input.enabled, "sessions_revoked": ended }),
+                serde_json::json!({ "enabled": input.enabled, "sessions_revoked": ended,
+                                    "identities_unlinked": identities_unlinked }),
             ),
         },
     )
@@ -701,7 +714,7 @@ pub async fn set_emergency(
     tx.commit()
         .await
         .map_err(internal("Failed to commit emergency access"))?;
-    if ended > 0 {
+    if ended > 0 || identities_unlinked > 0 {
         signal_recheck(&state, id).await;
     }
     info!(
@@ -724,8 +737,455 @@ fn invite_hash(code: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// Whether the account is a workspace administrator or holds emergency
+/// access: recovering its sign-in needs a second administrator (M4).
+pub(crate) async fn is_privileged(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query_scalar("SELECT role = 'admin' OR emergency_access FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false),
+    )
+}
+
+/// Replaces the account's unused invites with a new one; returns the code
+/// (shown once) and its expiry.
+async fn issue_invite(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    created_by: i64,
+    recovery_request: Option<i64>,
+) -> Result<(String, OffsetDateTime), ApiError> {
+    sqlx::query("DELETE FROM sso_link_invites WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(internal("Failed to replace invites"))?;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let expires_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO sso_link_invites (token_hash, user_id, created_by, expires_at, \
+             recovery_request_id) \
+         VALUES ($1, $2, $3, NOW() + $4 * interval '1 hour', $5) RETURNING expires_at",
+    )
+    .bind(invite_hash(&code))
+    .bind(user_id)
+    .bind(created_by)
+    .bind(INVITE_LIFETIME_HOURS)
+    .bind(recovery_request)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal("Failed to create the invite"))?;
+    Ok((code, expires_at))
+}
+
+/// Enabled administrators other than `excluding` (requester and target):
+/// who could approve a recovery.
+async fn other_admins(
+    conn: &mut sqlx::PgConnection,
+    excluding: [i64; 2],
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL \
+           AND id <> $1 AND id <> $2",
+    )
+    .bind(excluding[0])
+    .bind(excluding[1])
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Records a recovery request for a privileged account (pending requests
+/// for it are cancelled). Refused when no other administrator could approve
+/// it: the operator's audited override is then the way.
+async fn request_recovery(
+    conn: &mut sqlx::PgConnection,
+    (claims, session_id): (&SessionClaims, i64),
+    client: &ClientInfo,
+    target: i64,
+) -> Result<serde_json::Value, ApiError> {
+    if other_admins(conn, [claims.user_id, target])
+        .await
+        .map_err(internal("Failed to count administrators"))?
+        == 0
+    {
+        return Err(fail_code(
+            StatusCode::CONFLICT,
+            "Recovering an administrator's sign-in needs another administrator to approve it, and there is none. \
+             Ask the server operator to set CHECKGATE_SSO_RECOVERY=admin-password: the administrator can then \
+             sign in with their password and link their identity from My account. Every such sign-in is recorded.",
+            "approver_required",
+        ));
+    }
+    sqlx::query(
+        "UPDATE sso_recovery_requests SET outcome = 'cancelled', decided_at = NOW(), decided_by = $2 \
+         WHERE user_id = $1 AND outcome IS NULL",
+    )
+    .bind(target)
+    .bind(claims.user_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(internal("Failed to replace recovery requests"))?;
+    // Unused invites of the account (one made before it became privileged
+    // included) are replaced by the request's own (`issue_invite`).
+    let (request_id, expires_at): (i64, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO sso_recovery_requests (user_id, requested_by, expires_at) \
+         VALUES ($1, $2, NOW() + $3 * interval '1 hour') RETURNING id, expires_at",
+    )
+    .bind(target)
+    .bind(claims.user_id)
+    .bind(INVITE_LIFETIME_HOURS)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal("Failed to record the recovery request"))?;
+    // Maker–checker: the requester holds the code, and it works only after
+    // an independent administrator approves. The approver never sees it, so
+    // neither of them can use it alone.
+    let (code, _) = issue_invite(conn, target, claims.user_id, Some(request_id)).await?;
+    audit::record(
+        conn,
+        audit::Event {
+            action: Action::RecoveryRequest,
+            outcome: Outcome::Success,
+            actor: &user_actor(claims, session_id),
+            client,
+            target_type: Some("user"),
+            target_id: Some(target.to_string()),
+            details: Some(serde_json::json!({ "request_id": request_id })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit the recovery request"))?;
+    info!(
+        target,
+        request_id,
+        by = claims.user_id,
+        "Administrator recovery requested"
+    );
+    Ok(serde_json::json!({
+        "status": "approval_required",
+        "request_id": request_id,
+        "code": code,
+        "expires_at": rfc3339(expires_at),
+    }))
+}
+
+#[derive(Serialize)]
+pub struct RecoveryRequestView {
+    id: i64,
+    user_id: i64,
+    user_email: String,
+    user_name: String,
+    requested_by: Option<i64>,
+    requested_by_email: Option<String>,
+    created_at: String,
+    expires_at: String,
+    /// `pending`, `approved`, `rejected`, `cancelled` or `expired`.
+    status: String,
+    decided_by_email: Option<String>,
+    /// Whether the caller may approve it (not the requester or the target).
+    can_approve: bool,
+}
+
+/// `GET /api/sso-recovery-requests`: pending ones and those decided in the
+/// last 7 days (workspace admin).
+pub async fn list_recovery_requests(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+) -> Result<Json<Vec<RecoveryRequestView>>, ApiError> {
+    let claims = crate::auth::get_session_claims(&ctx)
+        .filter(crate::authz::is_workspace_admin)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::FORBIDDEN,
+                "Only workspace administrators can see this.",
+            )
+        })?;
+    let rows = sqlx::query(
+        "SELECT r.id, r.user_id, u.email, u.name, r.requested_by, q.email AS requested_by_email, \
+                r.created_at, r.expires_at, r.outcome, d.email AS decided_by_email, \
+                r.expires_at <= NOW() AS expired \
+         FROM sso_recovery_requests r JOIN users u ON u.id = r.user_id \
+         LEFT JOIN users q ON q.id = r.requested_by \
+         LEFT JOIN users d ON d.id = r.decided_by \
+         WHERE r.outcome IS NULL OR r.decided_at > NOW() - interval '7 days' \
+         ORDER BY r.created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal("Failed to list recovery requests"))?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let outcome: Option<String> = r.get("outcome");
+                let expired: bool = r.get("expired");
+                let user_id: i64 = r.get("user_id");
+                let requested_by: Option<i64> = r.get("requested_by");
+                let status = match outcome {
+                    Some(o) => o,
+                    None if expired => "expired".to_string(),
+                    None => "pending".to_string(),
+                };
+                RecoveryRequestView {
+                    id: r.get("id"),
+                    user_id,
+                    user_email: r.get("email"),
+                    user_name: r.get("name"),
+                    requested_by,
+                    requested_by_email: r.get("requested_by_email"),
+                    created_at: rfc3339(r.get("created_at")),
+                    expires_at: rfc3339(r.get("expires_at")),
+                    can_approve: status == "pending"
+                        && claims.user_id != user_id
+                        && requested_by != Some(claims.user_id),
+                    status,
+                    decided_by_email: r.get("decided_by_email"),
+                }
+            })
+            .collect(),
+    ))
+}
+
+/// The request, locked, with its target account locked first (the order
+/// `create_invite` and the invite redemption use: account, then invite).
+async fn lock_request(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+) -> Result<(i64, Option<i64>, bool, OffsetDateTime), ApiError> {
+    let target: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM sso_recovery_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal("Failed to read the recovery request"))?;
+    let target = target.ok_or_else(|| fail(StatusCode::NOT_FOUND, "Not found."))?;
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NULL FROM users WHERE id = $1 FOR UPDATE")
+            .bind(target)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal("Failed to load the account"))?;
+    let row: Option<(i64, Option<i64>, bool, OffsetDateTime)> = sqlx::query_as(
+        "SELECT user_id, requested_by, outcome IS NULL AND expires_at > NOW(), created_at \
+         FROM sso_recovery_requests WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(internal("Failed to lock the recovery request"))?;
+    let Some((user_id, requested_by, pending, created_at)) = row else {
+        return Err(fail(StatusCode::NOT_FOUND, "Not found."));
+    };
+    if !pending {
+        return Err(fail_code(
+            StatusCode::CONFLICT,
+            "This request was already decided or has expired.",
+            "not_pending",
+        ));
+    }
+    Ok((user_id, requested_by, enabled == Some(true), created_at))
+}
+
+/// An approver must have been an administrator, unchanged, since well
+/// before the request: an account created, promoted, reactivated or given
+/// emergency access in the [`APPROVER_TENURE_HOURS`] before the request (or
+/// after it) is not independent of whoever made it.
+const APPROVER_TENURE_HOURS: i64 = 24;
+
+async fn recently_made_admin(
+    conn: &mut sqlx::PgConnection,
+    approver: i64,
+    request_created: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_events \
+          WHERE target_type = 'user' AND target_id = $1 AND outcome = 'success' \
+            AND action IN ('admin.user.create', 'admin.user.role.update', \
+                           'admin.user.enable', 'admin.user.emergency_access', 'auth.setup') \
+            AND occurred_at > $2 - $3 * interval '1 hour')",
+    )
+    .bind(approver.to_string())
+    .bind(request_created)
+    .bind(APPROVER_TENURE_HOURS)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// `POST /api/sso-recovery-requests/{id}/approve`: another administrator
+/// (not the requester, not the account itself, an administrator for at
+/// least a day before the request), from a dashboard session with a recent
+/// sign-in. Makes the requester's link usable; the approver never sees it.
+pub async fn approve_recovery(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let (claims, session_id) = require_recent_admin_for(&state, &ctx, "recovery approvals").await?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    let (target, requested_by, enabled, created_at) = lock_request(&mut tx, id).await?;
+    if claims.user_id == target || requested_by == Some(claims.user_id) {
+        warn!(
+            request_id = id,
+            by = claims.user_id,
+            "Recovery approval by requester or target refused"
+        );
+        return Err(fail_code(
+            StatusCode::FORBIDDEN,
+            "Another administrator must approve this: not the one who asked, and not the account being recovered.",
+            "independent_approver_required",
+        ));
+    }
+    if !enabled {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "This account is disabled. Reactivate it first.",
+        ));
+    }
+    // The approver is still an enabled administrator at commit time.
+    let approver: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+    )
+    .bind(claims.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal("Failed to re-check the approver"))?;
+    if approver.as_deref() != Some("admin") {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Only workspace administrators can approve this.",
+        ));
+    }
+    if recently_made_admin(&mut tx, claims.user_id, created_at)
+        .await
+        .map_err(internal("Failed to check the approver"))?
+    {
+        warn!(
+            request_id = id,
+            by = claims.user_id,
+            "Recovery approval by a new administrator refused"
+        );
+        return Err(fail_code(
+            StatusCode::FORBIDDEN,
+            "Your administrator account is too new to approve this: it must have been an administrator, unchanged, for a day before the request.",
+            "independent_approver_required",
+        ));
+    }
+    sqlx::query(
+        "UPDATE sso_recovery_requests SET outcome = 'approved', decided_at = NOW(), decided_by = $2 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(claims.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal("Failed to approve the request"))?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::RecoveryApprove,
+            outcome: Outcome::Success,
+            actor: &user_actor(&claims, session_id),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(target.to_string()),
+            details: Some(serde_json::json!({ "request_id": id, "requested_by": requested_by })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit the approval"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit the approval"))?;
+    info!(
+        request_id = id,
+        target,
+        by = claims.user_id,
+        "Administrator recovery approved"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/sso-recovery-requests/{id}/reject`: any administrator (the
+/// requester's own is recorded as cancelled).
+pub async fn reject_recovery(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let claims = crate::auth::get_session_claims(&ctx)
+        .filter(crate::authz::is_workspace_admin)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::FORBIDDEN,
+                "Only workspace administrators can do this.",
+            )
+        })?;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(internal("Failed to begin transaction"))?;
+    let (target, requested_by, _, _) = lock_request(&mut tx, id).await?;
+    sqlx::query("DELETE FROM sso_link_invites WHERE recovery_request_id = $1 AND used_at IS NULL")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to remove the request's invite"))?;
+    let outcome = if requested_by == Some(claims.user_id) {
+        "cancelled"
+    } else {
+        "rejected"
+    };
+    sqlx::query(
+        "UPDATE sso_recovery_requests SET outcome = $3, decided_at = NOW(), decided_by = $2 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(claims.user_id)
+    .bind(outcome)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal("Failed to decide the request"))?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::RecoveryReject,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(target.to_string()),
+            details: Some(serde_json::json!({ "request_id": id, "outcome": outcome })),
+        },
+    )
+    .await
+    .map_err(internal("Failed to audit the decision"))?;
+    tx.commit()
+        .await
+        .map_err(internal("Failed to commit the decision"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `POST /api/users/{id}/sso-invites`: a single-use link, valid 24 hours,
-/// shown once. Replaces the account's unused invites.
+/// shown once. Replaces the account's unused invites. For an administrator
+/// or emergency administrator it records a recovery request (`202`): the
+/// link is returned to the requester but works only after another
+/// administrator approves (M4).
 pub async fn create_invite(
     State(state): State<AppState>,
     ctx: AuthContext,
@@ -762,25 +1222,30 @@ pub async fn create_invite(
         }
         Some(true) => {}
     }
-    sqlx::query("DELETE FROM sso_link_invites WHERE user_id = $1 AND used_at IS NULL")
-        .bind(id)
-        .execute(&mut *tx)
+    // M4: recovering an administrator's sign-in needs a second
+    // administrator. The request is recorded; the code is made at approval
+    // and shown to the approver only, so the requester never holds it.
+    if is_privileged(&mut tx, id)
         .await
-        .map_err(internal("Failed to replace invites"))?;
-    let mut bytes = [0u8; 32];
-    rand::rng().fill(&mut bytes);
-    let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let expires_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO sso_link_invites (token_hash, user_id, created_by, expires_at) \
-         VALUES ($1, $2, $3, NOW() + $4 * interval '1 hour') RETURNING expires_at",
-    )
-    .bind(invite_hash(&code))
-    .bind(id)
-    .bind(claims.user_id)
-    .bind(INVITE_LIFETIME_HOURS)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal("Failed to create the invite"))?;
+        .map_err(internal("Failed to read the account"))?
+    {
+        let mut body = request_recovery(&mut tx, (&claims, session_id), &client, id).await?;
+        tx.commit()
+            .await
+            .map_err(internal("Failed to commit the recovery request"))?;
+        // The code leaves only inside the link (fragment), shown once.
+        if let Some(obj) = body.as_object_mut()
+            && let Some(serde_json::Value::String(code)) = obj.remove("code")
+        {
+            let url = format!(
+                "{}/sso-invite#{code}",
+                public.as_str().trim_end_matches('/')
+            );
+            obj.insert("url".into(), serde_json::Value::String(url));
+        }
+        return Ok((StatusCode::ACCEPTED, Json(body)));
+    }
+    let (code, expires_at) = issue_invite(&mut tx, id, claims.user_id, None).await?;
     audit::record(
         &mut tx,
         audit::Event {
@@ -838,7 +1303,11 @@ pub async fn start_invite(
     let user_id: Option<i64> = sqlx::query_scalar(
         "SELECT i.user_id FROM sso_link_invites i JOIN users u ON u.id = i.user_id \
           WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.expires_at > NOW() \
-            AND u.disabled_at IS NULL",
+            AND u.disabled_at IS NULL \
+            AND CASE WHEN i.recovery_request_id IS NOT NULL \
+                     THEN EXISTS (SELECT 1 FROM sso_recovery_requests r \
+                                   WHERE r.id = i.recovery_request_id AND r.outcome = 'approved') \
+                     ELSE NOT (u.role = 'admin' OR u.emergency_access) END",
     )
     .bind(&hash)
     .fetch_optional(&state.db)

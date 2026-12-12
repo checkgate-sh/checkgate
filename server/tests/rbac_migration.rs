@@ -646,3 +646,193 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
     assert_editor_rights(&server, &client, &project, &staging, 4).await;
     let _ = user_id(&db, "padmin@acme.test").await;
 }
+
+/// M4: group grants never survive a rollback, so starting 0.3.0 again
+/// cannot bring back a grant someone lost meanwhile; memberships from
+/// identity providers go too (the next sign-in gives them again). Groups and
+/// people added by hand stay. Scheduled changes of an author who may write
+/// only through a group are parked. Then, with the v0.2.1
+/// binary when `CHECKGATE_BASELINE_SERVER_BIN` is set: group-only members
+/// have no access there.
+#[tokio::test]
+async fn group_grants_never_survive_a_rollback() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let url = env.fresh_database("cg_m037_rollback").await;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let server = Server::spawn(&url, &env.redis_url, &[]).await;
+    let (admin, _, _) = complete_setup(&server).await;
+    let project = request(&admin, "GET", &server.url("/api/projects"), None, 200).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let staging = request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{project}/environments")),
+        Some(json!({ "name": "Staging", "slug": "grp-mig" })),
+        200,
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ann = create_user(&admin, &server, "ann@acme.test").await;
+    let bo = create_user(&admin, &server, "bo@acme.test").await;
+    let group = |name: &'static str| {
+        let admin = admin.clone();
+        let url = server.url("/api/groups");
+        async move {
+            request(&admin, "POST", &url, Some(json!({ "name": name })), 201).await["id"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let eng = group("Engineering").await;
+    let ops = group("Ops").await;
+    for (g, role) in [(eng, "editor"), (ops, "viewer")] {
+        assert_eq!(
+            status(
+                &admin,
+                "PUT",
+                &server.url(&format!("/api/projects/{project}/groups/{g}")),
+                json!({ "role": role })
+            )
+            .await,
+            204
+        );
+    }
+    assert_eq!(
+        status(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/groups/{eng}/members")),
+            json!({ "user_id": ann })
+        )
+        .await,
+        204
+    );
+    let provider: i64 = sqlx::query_scalar(
+        "INSERT INTO identity_providers (slug, display_name, issuer, client_id) \
+         VALUES ('ext', 'External', 'https://idp.example/ext', 'cg') RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, provider_id, expires_at) \
+         VALUES ($1, $2, $3, NOW() + interval '1 hour')",
+    )
+    .bind(ops)
+    .bind(bo)
+    .bind(provider)
+    .execute(&db)
+    .await
+    .unwrap();
+    // Ann writes and schedules through her group.
+    let ann_client = login(&server, "ann@acme.test", PASSWORD).await;
+    assert_editor_rights(&server, &ann_client, &project, &staging, 10).await;
+    assert_eq!(
+        status(
+            &ann_client,
+            "POST",
+            &server.url(&format!(
+                "/api/environments/{staging}/flags/mig-10/scheduled-changes"
+            )),
+            json!({ "scheduled_at": "2099-01-01T00:00:00Z", "patch": { "description": "later" } })
+        )
+        .await,
+        200
+    );
+    let bo_client = login(&server, "bo@acme.test", PASSWORD).await;
+    assert_eq!(
+        status(
+            &bo_client,
+            "GET",
+            &server.url(&format!("/api/environments/{staging}/flags")),
+            json!({})
+        )
+        .await,
+        200
+    );
+    drop(server);
+
+    run_rollback_script(&db, &[]).await.unwrap();
+    let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM group_project_roles")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(grants, 0, "no group grant left for a later 0.3.0 to read");
+    let parked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT group_name, role_name FROM rollback_parked_group_grants ORDER BY group_name",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        parked,
+        vec![
+            ("Engineering".to_string(), "Editor".to_string()),
+            ("Ops".to_string(), "Viewer".to_string())
+        ]
+    );
+    let (manual, external): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE provider_id IS NULL), \
+                count(*) FILTER (WHERE provider_id IS NOT NULL) FROM group_members",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((manual, external), (1, 0));
+    // Group grants are parked, so a change only a group allowed is parked
+    // too (0.2.1 would run it with nobody allowed to make it).
+    assert_eq!(
+        pending_changes(&db, "rollback_parked_scheduled_changes").await,
+        vec!["later".to_string()]
+    );
+    assert!(pending_changes(&db, "scheduled_changes").await.is_empty());
+    // Running it again changes nothing.
+    run_rollback_script(&db, &[]).await.unwrap();
+
+    if let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") {
+        let old = [(SERVER_BIN, Some(old_bin.as_str()))];
+        let server = Server::spawn(&url, &env.redis_url, &old).await;
+        let ann_client = login(&server, "ann@acme.test", PASSWORD).await;
+        assert_eq!(
+            status(
+                &ann_client,
+                "GET",
+                &server.url(&format!("/api/environments/{staging}/flags")),
+                json!({})
+            )
+            .await,
+            403,
+            "v0.2.1 knows no groups: nothing more than before"
+        );
+        drop(server);
+    }
+
+    // Re-upgrade: the grants are not back by themselves.
+    let server = Server::spawn(&url, &env.redis_url, &[]).await;
+    for email in ["ann@acme.test", "bo@acme.test"] {
+        let client = login(&server, email, PASSWORD).await;
+        assert_eq!(
+            status(
+                &client,
+                "GET",
+                &server.url(&format!("/api/environments/{staging}/flags")),
+                json!({})
+            )
+            .await,
+            403,
+            "{email}"
+        );
+    }
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM group_members WHERE group_id = $1")
+        .bind(eng)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(members, 1, "people added by hand stay in their groups");
+}

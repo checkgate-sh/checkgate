@@ -79,6 +79,12 @@ pub(crate) struct Provider {
     pub roles_claim: Option<String>,
     /// Last successful test sign-in.
     pub verified_at: Option<OffsetDateTime>,
+    /// Just-in-time accounts (M4): off unless an administrator turns it on.
+    pub jit_mode: super::groups::JitMode,
+    /// `jit_mode = claim`: group or role claim values that admit.
+    pub jit_values: Vec<String>,
+    /// How long external group memberships last without a new sign-in.
+    pub group_grant_hours: i32,
     pub issuer: String,
     pub client_id: String,
     pub client_secret_enc: Option<Vec<u8>>,
@@ -105,7 +111,7 @@ impl std::fmt::Debug for Provider {
 
 pub(crate) const SELECT_COLUMNS: &str = "id, slug, display_name, preset, issuer, client_id, \
      client_secret_enc, secret_source, token_auth_method, scopes, signing_algs, settings, \
-     enabled, updated_at, subject_strategy, verified_at";
+     enabled, updated_at, subject_strategy, verified_at, jit_mode, jit_values, group_grant_hours";
 
 fn setting_str(settings: &serde_json::Value, key: &str) -> Option<String> {
     settings
@@ -141,6 +147,9 @@ impl Provider {
             groups_claim: setting_str(&settings, "groups_claim"),
             roles_claim: setting_str(&settings, "roles_claim"),
             verified_at: row.try_get("verified_at").ok()?,
+            jit_mode: super::groups::JitMode::parse(row.try_get::<&str, _>("jit_mode").ok()?)?,
+            jit_values: row.try_get("jit_values").ok()?,
+            group_grant_hours: row.try_get("group_grant_hours").ok()?,
             issuer: row.try_get("issuer").ok()?,
             client_id: row.try_get("client_id").ok()?,
             client_secret_enc: row.try_get("client_secret_enc").ok()?,

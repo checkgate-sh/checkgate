@@ -1079,13 +1079,31 @@ pub async fn update(
         changed.push("client_secret_removed");
     }
     // Disabling ends the sessions this provider signed in.
-    let ended = if current.enabled && !updated.enabled {
+    let mut ended = if current.enabled && !updated.enabled {
         revoke_provider_sessions(&mut tx, id)
             .await
             .map_err(internal("Failed to end provider sessions"))?
     } else {
         Vec::new()
     };
+    // M4: group memberships from this provider end when it is disabled or
+    // when what decides identity or groups changes; the next sign-in under
+    // the new settings gives them again.
+    let claims_changed =
+        updated.groups_claim != current.groups_claim || updated.roles_claim != current.roles_claim;
+    if (current.enabled && !updated.enabled) || binding_changed || claims_changed {
+        let dropped = super::groups::drop_provider_memberships(&mut tx, id)
+            .await
+            .map_err(internal("Failed to end provider group memberships"))?;
+        if !dropped.is_empty() {
+            changed.push("group_memberships_removed");
+        }
+        for user in dropped {
+            if !ended.contains(&user) {
+                ended.push(user);
+            }
+        }
+    }
     audit::record(
         &mut tx,
         audit::Event {
@@ -1132,9 +1150,19 @@ pub async fn delete(
         .await
         .map_err(internal("Failed to load provider"))?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Not found."))?;
-    let ended = revoke_provider_sessions(&mut tx, id)
+    let mut ended = revoke_provider_sessions(&mut tx, id)
         .await
         .map_err(internal("Failed to end provider sessions"))?;
+    // Its group memberships go with it (cascade): re-check those people's
+    // streams too.
+    for user in super::groups::provider_member_ids(&mut tx, id)
+        .await
+        .map_err(internal("Failed to read provider group memberships"))?
+    {
+        if !ended.contains(&user) {
+            ended.push(user);
+        }
+    }
     let removed = sqlx::query("DELETE FROM user_identities WHERE provider_id = $1")
         .bind(id)
         .execute(&mut *tx)

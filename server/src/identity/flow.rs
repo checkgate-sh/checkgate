@@ -1014,6 +1014,9 @@ async fn apply_userinfo(
         ));
     }
     if claims.email.is_none() {
+        // Display only: an address from /userinfo never counts as verified
+        // (just-in-time accounts need a verified one from the ID token).
+        claims.email_verified = false;
         claims.email = info
             .email
             .as_deref()
@@ -1052,6 +1055,35 @@ async fn lock_provider(conn: &mut sqlx::PgConnection, provider: &Provider) -> Re
     Ok(())
 }
 
+/// [`lock_provider`], returning the provider as it is now (under the
+/// share lock): provisioning and group settings are read from this, never
+/// from the copy loaded before the provider round trip. Anything that
+/// decides identity must still match the transaction (`binding`).
+async fn lock_provider_fresh(
+    conn: &mut sqlx::PgConnection,
+    provider: &Provider,
+) -> Result<Provider, Failure> {
+    let row = sqlx::query(&format!(
+        "SELECT {} FROM identity_providers WHERE id = $1 FOR SHARE",
+        providers::SELECT_COLUMNS
+    ))
+    .bind(provider.id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| db_failure(&e))?;
+    row.as_ref()
+        .and_then(Provider::from_row)
+        .filter(|p| {
+            p.enabled
+                && p.issuer == provider.issuer
+                && p.client_id == provider.client_id
+                && p.binding() == provider.binding()
+                && p.groups_claim == provider.groups_claim
+                && p.roles_claim == provider.roles_claim
+        })
+        .ok_or(Failure::new("unavailable", "provider_changed"))
+}
+
 fn start_failure(e: StartError) -> Failure {
     match e {
         StartError::Disabled => Failure::new("account_disabled", "account_disabled"),
@@ -1063,7 +1095,13 @@ fn start_failure(e: StartError) -> Failure {
 async fn sign_in(c: &Ctx<'_>) -> Result<Done, Failure> {
     let (state, provider) = (c.state, c.provider);
     let mut tx = state.db.begin().await.map_err(|e| db_failure(&e))?;
-    lock_provider(&mut tx, provider).await?;
+    // Concurrent first sign-ins of one identity run one after the other, so
+    // just-in-time provisioning creates one account (M4). Taken before
+    // every other lock.
+    super::groups::lock_identity(&mut tx, &provider.issuer, c.key())
+        .await
+        .map_err(|e| db_failure(&e))?;
+    let fresh = lock_provider_fresh(&mut tx, provider).await?;
     let linked: Option<(i64, i64, String)> = sqlx::query_as(
         "SELECT i.id, u.id, u.email FROM user_identities i JOIN users u ON u.id = i.user_id \
          WHERE i.issuer = $1 AND i.subject = $2 AND i.provider_id = $3 \
@@ -1076,10 +1114,32 @@ async fn sign_in(c: &Ctx<'_>) -> Result<Done, Failure> {
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
-    let Some((identity_id, user_id, email)) = linked else {
-        info!(provider = %provider.slug, subject = %subject_hint(c.key()),
-            "SSO sign-in refused: identity not linked to an account");
-        return Err(Failure::new("not_linked", "not_linked"));
+    let (identity_id, user_id, email, provisioned) = match linked {
+        Some((identity_id, user_id, email)) => (Some(identity_id), user_id, email, false),
+        None => {
+            // No account yet. Only an identity is ever matched, never an
+            // email address: provisioning creates a new account or nothing.
+            let outcome = super::groups::provision(
+                &mut tx,
+                &fresh,
+                c.derived,
+                c.claims
+                    .email
+                    .as_deref()
+                    .filter(|_| c.claims.email_verified),
+                c.claims.name.as_deref(),
+            )
+            .await
+            .map_err(|e| db_failure(&e))?;
+            match outcome {
+                Ok((user_id, email)) => (None, user_id, email, true),
+                Err(rejection) => {
+                    drop(tx);
+                    refuse_provisioning(c, rejection).await;
+                    return Err(Failure::new("not_linked", rejection.code()));
+                }
+            }
+        }
     };
     let method = AuthMethod::Oidc {
         provider_id: provider.id,
@@ -1097,21 +1157,109 @@ async fn sign_in(c: &Ctx<'_>) -> Result<Done, Failure> {
         Action::SsoLogin,
         c.client,
         None,
-        Some(serde_json::json!({ "provider": provider.slug })),
+        Some(serde_json::json!({ "provider": provider.slug, "provisioned": provisioned })),
     )
     .await
     .map_err(start_failure)?;
-    sqlx::query("UPDATE user_identities SET last_login_at = NOW() WHERE id = $1")
-        .bind(identity_id)
+    if let Some(identity_id) = identity_id {
+        sqlx::query("UPDATE user_identities SET last_login_at = NOW() WHERE id = $1")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_failure(&e))?;
+    } else {
+        sqlx::query(
+            "UPDATE user_identities SET last_login_at = NOW() \
+             WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(&provider.issuer)
+        .bind(c.key())
         .execute(&mut *tx)
         .await
         .map_err(|e| db_failure(&e))?;
+    }
+    let actor = audit::Actor {
+        user_id: Some(user_id),
+        display: Some(email.clone()),
+        auth_method: Some(method.as_str()),
+        credential_id: Some(session.id),
+    };
+    if provisioned {
+        audit::record(
+            &mut tx,
+            audit::Event {
+                action: Action::SsoProvision,
+                outcome: audit::Outcome::Success,
+                actor: &actor,
+                client: c.client,
+                target_type: Some("user"),
+                target_id: Some(user_id.to_string()),
+                details: Some(serde_json::json!({
+                    "provider": provider.slug,
+                    "mode": fresh.jit_mode.as_str(),
+                    "subject_hint": subject_hint(c.key()),
+                })),
+            },
+        )
+        .await
+        .map_err(|e| db_failure(&e))?;
+    }
+    let reconciled = super::groups::reconcile(
+        &mut tx,
+        &fresh,
+        user_id,
+        c.derived,
+        c.txn.started,
+        &actor,
+        c.client,
+    )
+    .await
+    .map_err(|e| db_failure(&e))?;
     tx.commit().await.map_err(|e| db_failure(&e))?;
-    info!(user_id, session_id = session.id, provider = %provider.slug, "SSO session created");
+    info!(user_id, session_id = session.id, provider = %provider.slug, provisioned,
+        groups_added = reconciled.added.len(), groups_removed = reconciled.removed.len(),
+        "SSO session created");
+    if !reconciled.removed.is_empty() {
+        crate::api::account::signal_recheck(state, user_id).await;
+    }
     Ok(Done::SignedIn {
         token: session.token,
         method,
     })
+}
+
+/// Records why an identity without an account got none (provisioning off
+/// is the default and is not recorded: the sign-in failure event says
+/// "not linked").
+async fn refuse_provisioning(c: &Ctx<'_>, rejection: super::groups::Rejection) {
+    info!(provider = %c.provider.slug, subject = %subject_hint(c.key()), reason = rejection.code(),
+        "SSO sign-in refused: identity not linked to an account");
+    if rejection == super::groups::Rejection::Off {
+        return;
+    }
+    let actor = audit::Actor {
+        user_id: None,
+        display: None,
+        auth_method: Some("oidc"),
+        credential_id: None,
+    };
+    audit::record_attempt(
+        &c.state.db,
+        audit::Event {
+            action: Action::SsoProvision,
+            outcome: audit::Outcome::Denied,
+            actor: &actor,
+            client: c.client,
+            target_type: Some("identity_provider"),
+            target_id: Some(c.provider.id.to_string()),
+            details: Some(serde_json::json!({
+                "provider": c.provider.slug,
+                "reason": rejection.code(),
+                "subject_hint": subject_hint(c.key()),
+            })),
+        },
+    )
+    .await;
 }
 
 /// The account and session of an account-bound flow, still valid now.
@@ -1393,16 +1541,37 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
         Some(false) => return Err(Failure::new("account_disabled", "account_disabled")),
         None => return Err(Failure::new("invite_invalid", "account_deleted")),
     }
-    let row: Option<(i64, bool)> = sqlx::query_as(
-        "SELECT user_id, used_at IS NULL AND expires_at > NOW() FROM sso_link_invites \
-         WHERE token_hash = $1 FOR UPDATE",
+    // (owner, usable, a recovery invite, its request approved)
+    let row: Option<(i64, bool, bool, bool)> = sqlx::query_as(
+        "SELECT i.user_id, i.used_at IS NULL AND i.expires_at > NOW(), \
+                i.recovery_request_id IS NOT NULL, \
+                COALESCE((SELECT r.outcome = 'approved' FROM sso_recovery_requests r \
+                           WHERE r.id = i.recovery_request_id), false) \
+         FROM sso_link_invites i WHERE i.token_hash = $1 FOR UPDATE OF i",
     )
     .bind(&invite)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
-    if row != Some((user_id, true)) {
+    let Some((owner, true, recovery, approved)) = row else {
         return Err(Failure::new("invite_invalid", "invite_used_or_expired"));
+    };
+    if owner != user_id {
+        return Err(Failure::new("invite_invalid", "invite_used_or_expired"));
+    }
+    // An administrator's (or emergency administrator's) sign-in is only
+    // recovered with a second administrator's approval (M4): a recovery
+    // invite needs its request approved, and an ordinary invite made before
+    // the account became privileged is refused.
+    if recovery && !approved {
+        return Err(Failure::new("invite_invalid", "recovery_not_approved"));
+    }
+    if !recovery
+        && super::policy::is_privileged(&mut tx, user_id)
+            .await
+            .map_err(|e| db_failure(&e))?
+    {
+        return Err(Failure::new("invite_invalid", "recovery_not_approved"));
     }
     lock_provider(&mut tx, provider).await?;
     let owner: Option<i64> = sqlx::query_scalar(
@@ -1447,8 +1616,9 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
             }
             let inserted = sqlx::query(
                 "INSERT INTO user_identities \
-                     (user_id, provider_id, issuer, subject, email_at_link, subject_strategy) \
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                     (user_id, provider_id, issuer, subject, email_at_link, subject_strategy, \
+                      via_invite) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
             )
             .bind(user_id)
             .bind(provider.id)
@@ -1456,6 +1626,9 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
             .bind(c.key())
             .bind(c.claims.email.as_deref())
             .bind(c.strategy())
+            // Linked on one administrator's word only (not an approved
+            // recovery): unlinked again if the account becomes privileged.
+            .bind(!recovery)
             .execute(&mut *tx)
             .await
             .map_err(|e| db_failure(&e))?;
@@ -1505,8 +1678,26 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
     .execute(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
+    let fresh = lock_provider_fresh(&mut tx, provider).await?;
+    let actor = audit::Actor {
+        user_id: Some(user_id),
+        display: Some(email.clone()),
+        auth_method: Some(method.as_str()),
+        credential_id: Some(session.id),
+    };
+    let reconciled = super::groups::reconcile(
+        &mut tx,
+        &fresh,
+        user_id,
+        c.derived,
+        c.txn.started,
+        &actor,
+        c.client,
+    )
+    .await
+    .map_err(|e| db_failure(&e))?;
     tx.commit().await.map_err(|e| db_failure(&e))?;
-    if replaced {
+    if replaced || !reconciled.removed.is_empty() {
         // Streams of the replaced identity's sessions close on every
         // instance now, not at the next periodic recheck.
         crate::api::account::signal_recheck(state, user_id).await;

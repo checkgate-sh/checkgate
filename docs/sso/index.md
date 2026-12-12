@@ -60,7 +60,9 @@ Personal access tokens cannot change single sign-on settings.
 ## How people get access
 
 A provider identity signs in only after it is **linked** to a Checkgate
-account. Checkgate never links or creates accounts from an email address.
+account, or, if you turn it on, gets a new account at its first sign-in
+([accounts at first sign-in](/guide/groups-and-provisioning#accounts-at-first-sign-in)).
+Checkgate never links accounts by email address.
 
 - **From My account → Single sign-on**: the person confirms it is them
   (a recent sign-in, their password, or their provider) and signs in at the
@@ -69,7 +71,9 @@ account. Checkgate never links or creates accounts from an email address.
   hours, shown once. Whoever opens it signs in at a provider and that identity
   is linked to the account. Send it through a channel you trust. Invites are
   how people get access when single sign-on is required and they have no
-  password session.
+  password session. For an administrator, another administrator must approve
+  the invite and receives the link
+  ([recovery](/guide/groups-and-provisioning#recovering-an-administrator-s-sign-in)).
 
 Unlinking an identity ends the sessions it started.
 
@@ -87,8 +91,10 @@ sign-in ends.
 A person is identified by the provider's issuer and subject (`sub`), or by
 tenant and object ID for Entra ID. The email address is shown, never used.
 
-Groups and roles are read and validated for the test sign-in preview. They do
-not grant anything yet.
+Groups and roles are read and validated for the test sign-in preview and, when
+you map them, put people in Checkgate groups at every sign-in. Missing or
+incomplete claims give no group access at all. See
+[Groups and provisioning](/guide/groups-and-provisioning).
 
 ## Sessions and leaving the organization
 

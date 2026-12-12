@@ -418,6 +418,18 @@ pub async fn update_user_role(
         error!(error = %e, "Failed to update workspace role");
         status_only(StatusCode::INTERNAL_SERVER_ERROR)
     })?;
+    // M4: a promotion unlinks identities that one administrator's invite
+    // linked (they could belong to that administrator).
+    let identities_unlinked = if role == "admin" {
+        crate::identity::account::unlink_invite_identities(&mut tx, id)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to unlink invite identities");
+                status_only(StatusCode::INTERNAL_SERVER_ERROR)
+            })?
+    } else {
+        0
+    };
     audit::record(
         &mut tx,
         audit::Event {
@@ -427,7 +439,8 @@ pub async fn update_user_role(
             client: &client,
             target_type: Some("user"),
             target_id: Some(id.to_string()),
-            details: Some(json!({ "before": before, "after": role })),
+            details: Some(json!({ "before": before, "after": role,
+                                  "identities_unlinked": identities_unlinked })),
         },
     )
     .await
@@ -440,12 +453,14 @@ pub async fn update_user_role(
         status_only(StatusCode::INTERNAL_SERVER_ERROR)
     })?;
     info!(user_id = id, before = %before, after = %role, "Workspace role changed");
-    if demotion {
-        // Workspace-wide streams of a former admin close now on every
-        // instance (they would at the next recheck otherwise).
+    if demotion || identities_unlinked > 0 {
+        // Workspace-wide streams of a former admin, or streams of the
+        // unlinked identities' sessions, close now on every instance.
         super::account::signal_recheck(&state, id).await;
     }
-    Ok(Json(json!({ "id": id, "role": role })))
+    Ok(Json(
+        json!({ "id": id, "role": role, "identities_unlinked": identities_unlinked }),
+    ))
 }
 
 /// A database error while locking account rows. Two concurrent removals of
@@ -546,6 +561,14 @@ pub async fn disable_user(
             error!(error = %e, "Failed to end sessions of disabled user");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    // M4: external group memberships end with the account; after a
+    // reactivation only a new sign-in brings them back.
+    let groups_removed = crate::identity::groups::drop_user_memberships(&mut tx, id, None)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to remove external group memberships");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     audit::record(
         &mut tx,
         audit::Event {
@@ -555,7 +578,10 @@ pub async fn disable_user(
             client: &client,
             target_type: Some("user"),
             target_id: Some(id.to_string()),
-            details: Some(json!({ "sessions_revoked": ended })),
+            details: Some(json!({
+                "sessions_revoked": ended,
+                "external_group_memberships_removed": groups_removed,
+            })),
         },
     )
     .await
@@ -587,8 +613,11 @@ pub async fn enable_user(
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    // An ID token issued while the account was disabled never restores
+    // external group memberships (M4).
     let result = sqlx::query(
-        "UPDATE users SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL",
+        "UPDATE users SET disabled_at = NULL, group_sync_not_before = NOW() \
+         WHERE id = $1 AND disabled_at IS NOT NULL",
     )
     .bind(id)
     .execute(&mut *tx)

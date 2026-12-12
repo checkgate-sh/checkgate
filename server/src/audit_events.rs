@@ -111,6 +111,46 @@ pub(crate) enum Action {
     /// `details`: name, environment id; never the key value.
     SdkKeyCreate,
     SdkKeyRevoke,
+    /// Groups (M4). `target_id` = group id; `details`: name (and before /
+    /// after for an update; members and grants removed for a delete).
+    GroupCreate,
+    GroupUpdate,
+    GroupDelete,
+    /// A person added to or removed from a group by an administrator.
+    /// `target_id` = group id; `details`: user_id, source (`manual` or the
+    /// provider slug for an external membership removed by hand).
+    GroupMemberAdd,
+    GroupMemberRemove,
+    /// A group's role in a project given, changed or taken away.
+    /// `target_id` = group id; `details`: role before / after.
+    GroupGrantSet,
+    GroupGrantRemove,
+    /// An identity provider claim value mapped to a group, or unmapped.
+    /// `details`: provider, claim, value, group_id; for a delete,
+    /// memberships_removed.
+    GroupMappingCreate,
+    GroupMappingDelete,
+    /// Just-in-time provisioning and external-grant settings of a provider.
+    /// `details`: before, after.
+    ProvisioningUpdate,
+    /// External group memberships reconciled at sign-in. `details`:
+    /// provider, status (`ok` or why the claim was not used), added,
+    /// removed (group ids), groups (count after). Written when something
+    /// changed or the claim could not be used.
+    GroupSync,
+    /// An account created just in time at its first sign-in (`success`) or
+    /// refused (`denied`, `details.reason`). `details.provider`; never a
+    /// claim value beyond the mapped ones.
+    SsoProvision,
+    /// An administrator removed a person's external group memberships (all
+    /// or one provider's); they come back only with a newer sign-in.
+    ExternalGroupsClear,
+    /// Recovery of an administrator's sign-in (M4): requested by one
+    /// administrator, approved or rejected by another. `target_id` = the
+    /// account; `details.request_id`.
+    RecoveryRequest,
+    RecoveryApprove,
+    RecoveryReject,
 }
 
 impl Action {
@@ -158,6 +198,22 @@ impl Action {
             Action::EnvDefault => "env.default",
             Action::SdkKeyCreate => "sdk_key.create",
             Action::SdkKeyRevoke => "sdk_key.revoke",
+            Action::GroupCreate => "admin.group.create",
+            Action::GroupUpdate => "admin.group.update",
+            Action::GroupDelete => "admin.group.delete",
+            Action::GroupMemberAdd => "admin.group.member.add",
+            Action::GroupMemberRemove => "admin.group.member.remove",
+            Action::GroupGrantSet => "project.group_grant.set",
+            Action::GroupGrantRemove => "project.group_grant.remove",
+            Action::GroupMappingCreate => "admin.idp.group_mapping.create",
+            Action::GroupMappingDelete => "admin.idp.group_mapping.delete",
+            Action::ProvisioningUpdate => "admin.idp.provisioning.update",
+            Action::GroupSync => "auth.sso.group_sync",
+            Action::SsoProvision => "auth.sso.provision",
+            Action::ExternalGroupsClear => "admin.user.external_groups.clear",
+            Action::RecoveryRequest => "admin.sso_recovery.request",
+            Action::RecoveryApprove => "admin.sso_recovery.approve",
+            Action::RecoveryReject => "admin.sso_recovery.reject",
         }
     }
 }
@@ -366,6 +422,22 @@ mod tests {
             Action::EnvDefault,
             Action::SdkKeyCreate,
             Action::SdkKeyRevoke,
+            Action::GroupCreate,
+            Action::GroupUpdate,
+            Action::GroupDelete,
+            Action::GroupMemberAdd,
+            Action::GroupMemberRemove,
+            Action::GroupGrantSet,
+            Action::GroupGrantRemove,
+            Action::GroupMappingCreate,
+            Action::GroupMappingDelete,
+            Action::ProvisioningUpdate,
+            Action::GroupSync,
+            Action::SsoProvision,
+            Action::ExternalGroupsClear,
+            Action::RecoveryRequest,
+            Action::RecoveryApprove,
+            Action::RecoveryReject,
         ];
         let mut names: Vec<&str> = all.iter().map(|a| a.as_str()).collect();
         names.sort_unstable();
