@@ -257,7 +257,7 @@ async fn list_projects(
         })?
     } else {
         // Non-admin: only projects where the user has membership.
-        sqlx::query(
+        sqlx::query(concat!(
             "SELECT p.id::text, p.name, p.slug, p.created_at::text, \
              (SELECT COUNT(*) FROM environments e WHERE e.project_id = p.id) AS environment_count, \
              (SELECT COUNT(*) FROM project_members pm2 WHERE pm2.project_id = p.id) AS member_count, \
@@ -265,9 +265,10 @@ async fn list_projects(
              FROM projects p \
              JOIN project_members pm ON pm.project_id = p.id \
              JOIN roles r ON r.id = pm.role_id \
-             WHERE pm.user_id = $1 \
-             ORDER BY p.created_at ASC",
-        )
+             WHERE pm.user_id = $1 AND ",
+            authz::role_reads_project_sql!(),
+            " ORDER BY p.created_at ASC"
+        ))
         .bind(claims.user_id)
         .fetch_all(&state.db)
         .await

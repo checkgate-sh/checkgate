@@ -126,7 +126,7 @@ async fn create_scheduled(
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<ScheduledChange>, StatusCode> {
-    let access = super::flags::flag_write_access(&state.db, &jar, &env_id).await?;
+    super::flags::flag_write_access(&state.db, &jar, &env_id).await?;
 
     let mut tx = state
         .db
@@ -134,7 +134,13 @@ async fn create_scheduled(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let env = super::flags::lock_environment_state(&mut tx, &env_id).await?;
-    access.require_flag_write(env.protected)?;
+    crate::authz::require_locked(
+        &mut tx,
+        &jar,
+        &env_id,
+        &[crate::authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }

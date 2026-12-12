@@ -33,9 +33,22 @@
 --     upgrade turned into editors (decision D-07) get their 'admin' label
 --     back. Members with a custom role read as 'viewer' in 0.2.1, and the
 --     new Project admins read as 'admin' (an editor in 0.2.1): never more
---     than they had. project_members.role_id is cleared and its trigger
---     dropped, so starting 0.3.0 again derives every role from the label
---     0.2.1 left (custom roles and Project admin must then be given again).
+--     than they had. A 0.2.1 viewer reads the project and its audit log, so a
+--     member whose custom role does NOT include both project.read and
+--     audit.read cannot be kept as a viewer (0.3.0 reads a set without
+--     project.read as empty): the membership is removed (0.2.1 has no
+--     smaller role) and copied to rollback_parked_project_members, so an
+--     administrator can add the person again. project_members.role_id is cleared and its
+--     trigger dropped, so starting 0.3.0 again derives every role from the
+--     label 0.2.1 left (custom roles and Project admin must then be given
+--     again).
+--   * Scheduled changes (M3). 0.2.1 runs every due change outside approval
+--     environments, whoever scheduled it. 0.3.0 also holds a change while its
+--     author no longer may write flags there and, for a change scheduled
+--     before 0.3.0 (no recorded author), while its environment is protected.
+--     Those pending changes are moved to rollback_parked_scheduled_changes,
+--     so 0.2.1 does not apply them. (Changes in approval environments stay:
+--     0.2.1 holds them too.)
 --   * Protected environments (M3). 0.2.1 cannot protect an environment:
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you
@@ -131,6 +144,8 @@ DO $$
 DECLARE
     protected_envs bigint := 0;
     relabeled bigint := 0;
+    parked_changes bigint := 0;
+    parked_members bigint := 0;
 BEGIN
     IF to_regclass('public.roles') IS NULL THEN
         RETURN;  -- 0.3.0 before M3, or this part already ran
@@ -144,6 +159,68 @@ BEGIN
             HINT = 'After the rollback every editor can change flags in them. To accept that, run this '
                    'script after "SET checkgate.environment_protection_dropped = ''yes''" in the same session.';
     END IF;
+    -- Only while 0.3.0's state is current (036 recorded): a second run after
+    -- 0.2.1 has been in use must not touch what 0.2.1 wrote since.
+    IF EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 20261215000036) THEN
+        -- Pending scheduled changes 0.3.0 would hold now and 0.2.1 would run
+        -- (scheduler.rs; both hold approval environments): author missing in a
+        -- protected environment; author disabled, deleted, or without the flag
+        -- write permission the environment needs (built-in Editor and Project
+        -- admin hold both; Viewer neither; a custom role needs project.read and
+        -- the permission).
+        CREATE TABLE IF NOT EXISTS rollback_parked_scheduled_changes (LIKE scheduled_changes);
+        WITH held AS (
+            DELETE FROM scheduled_changes s
+             USING environments e
+             WHERE e.id = s.environment_id
+               AND s.executed_at IS NULL
+               AND ((s.created_by_user_id IS NULL AND e.protected)
+                    OR (s.created_by_user_id IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM users u
+                             WHERE u.id = s.created_by_user_id
+                               AND u.disabled_at IS NULL
+                               AND (u.role = 'admin' OR EXISTS (
+                                    SELECT 1 FROM project_members pm
+                                      JOIN roles r ON r.id = pm.role_id
+                                     WHERE pm.project_id = e.project_id AND pm.user_id = u.id
+                                       AND (r.builtin_key IN ('editor', 'admin')
+                                            OR (r.builtin_key IS NULL
+                                                AND 'project.read' = ANY (r.permissions)
+                                                AND (CASE WHEN e.protected THEN 'flag.write_protected'
+                                                          ELSE 'flag.write' END) = ANY (r.permissions))))))))
+            RETURNING s.id, s.environment_id, s.flag_key, s.scheduled_at, s.patch,
+                      s.executed_at, s.created_at, s.attempts, s.last_attempt_at,
+                      s.last_error, s.created_by_user_id
+        )
+        INSERT INTO rollback_parked_scheduled_changes
+               (id, environment_id, flag_key, scheduled_at, patch, executed_at, created_at,
+                attempts, last_attempt_at, last_error, created_by_user_id)
+        SELECT * FROM held;
+        GET DIAGNOSTICS parked_changes = ROW_COUNT;
+        -- A 0.2.1 viewer reads the project and its audit log: a custom role
+        -- without both cannot be stood in for by 'viewer'. Copy, then remove.
+        CREATE TABLE IF NOT EXISTS rollback_parked_project_members (
+            project_id UUID        NOT NULL,
+            user_id    BIGINT      NOT NULL,
+            role_id    BIGINT      NOT NULL,
+            role_name  TEXT        NOT NULL,
+            parked_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (project_id, user_id)
+        );
+        WITH removed AS (
+            DELETE FROM project_members pm
+             USING roles r
+             WHERE r.id = pm.role_id AND r.builtin_key IS NULL
+               AND NOT ('project.read' = ANY (r.permissions)
+                        AND 'audit.read' = ANY (r.permissions))
+            RETURNING pm.project_id, pm.user_id, pm.role_id, r.name
+        )
+        INSERT INTO rollback_parked_project_members (project_id, user_id, role_id, role_name)
+        SELECT project_id, user_id, role_id, name FROM removed
+        ON CONFLICT (project_id, user_id) DO UPDATE
+            SET role_id = EXCLUDED.role_id, role_name = EXCLUDED.role_name, parked_at = NOW();
+        GET DIAGNOSTICS parked_members = ROW_COUNT;
+    END IF;
     DROP TRIGGER IF EXISTS project_members_legacy_role ON project_members;
     DROP FUNCTION IF EXISTS project_members_legacy_role();
     UPDATE project_members pm
@@ -154,6 +231,8 @@ BEGIN
     GET DIAGNOSTICS relabeled = ROW_COUNT;
     ALTER TABLE project_members ALTER COLUMN role_id DROP NOT NULL;
     UPDATE project_members SET role_id = NULL;
+    RAISE NOTICE 'Members removed because their custom role does not include project.read and audit.read (copied to rollback_parked_project_members): %. Pending scheduled changes 0.3.0 was holding (moved to rollback_parked_scheduled_changes): %.',
+        parked_members, parked_changes;
     RAISE NOTICE 'Project admins given their 0.2.1 label back: %. Protected environments that 0.2.1 will not enforce: % (the setting is kept and applies again if 0.3.0 is started again).',
         relabeled, protected_envs;
 END $$;

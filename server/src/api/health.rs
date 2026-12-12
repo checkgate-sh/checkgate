@@ -97,11 +97,13 @@ async fn visible_environments(
     if crate::authz::is_workspace_admin(&claims) {
         return Ok((true, None));
     }
-    let envs: Vec<String> = sqlx::query_scalar(
+    let envs: Vec<String> = sqlx::query_scalar(concat!(
         "SELECT e.id::text FROM environments e \
          JOIN project_members pm ON pm.project_id = e.project_id \
-         WHERE pm.user_id = $1",
-    )
+         JOIN roles r ON r.id = pm.role_id \
+         WHERE pm.user_id = $1 AND ",
+        crate::authz::role_reads_project_sql!()
+    ))
     .bind(claims.user_id)
     .fetch_all(&state.db)
     .await

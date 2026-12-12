@@ -249,9 +249,12 @@ impl StreamScope {
         let projects: Vec<String> = self.projects.iter().cloned().collect();
         let row: Option<(String, i64, bool)> = tokio::time::timeout(
             Duration::from_secs(2),
-            sqlx::query_as(
+            sqlx::query_as(concat!(
                 "SELECT u.role, (SELECT count(*) FROM project_members pm \
-                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)), \
+                   JOIN roles r ON r.id = pm.role_id \
+                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2) AND ",
+                crate::authz::role_reads_project_sql!(),
+                "), \
                  ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
                    WHERE t.id = $3 AND t.user_id = u.id \
                      AND (t.expires_at IS NULL OR t.expires_at > NOW()))) \
@@ -260,8 +263,8 @@ impl StreamScope {
                      AND s.expires_at > NOW() \
                      AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
                      AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after))) \
-                 FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL",
-            )
+                 FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL"
+            ))
             .bind(self.user_id)
             .bind(&projects)
             .bind(self.token_id)
@@ -361,10 +364,13 @@ pub async fn sse_handler(
     let env_ids: Vec<String> = if let Some(env_id) = &environment_id {
         vec![env_id.clone()]
     } else if let Some(claims) = &claims {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(concat!(
             "SELECT e.id::text, e.project_id::text FROM environments e WHERE $2 = 'admin' OR EXISTS( \
-             SELECT 1 FROM project_members pm WHERE pm.project_id = e.project_id AND pm.user_id = $1)",
-        ).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
+             SELECT 1 FROM project_members pm JOIN roles r ON r.id = pm.role_id \
+             WHERE pm.project_id = e.project_id AND pm.user_id = $1 AND ",
+            crate::authz::role_reads_project_sql!(),
+            ")"
+        )).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
             .map_err(|_| internal())?;
         let admin = crate::authz::is_workspace_admin(claims);
         if rows.is_empty() && !admin {

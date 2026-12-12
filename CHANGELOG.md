@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Smaller server binary.** The image's server is built with a new
+  `release-server` profile (thin LTO, one codegen unit): about 12 MB
+  stripped, smaller than 0.2.1 despite single sign-on and roles. To build
+  it from source: `cargo build --profile release-server -p server --bin
+  server` (output in `target/release-server/`). Other crates keep the
+  default `release` profile.
+
 ### Added
 
 - **Roles and permissions.** Every request is checked against a fixed
@@ -79,7 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   workspace-role changes need a dashboard session with a recent sign-in.
   Scheduled changes run with their author's permissions at run time. A dead
   branch that would have given a workspace `editor` every project on a future
-  route is gone. Malformed ids in paths answer `404` instead of `500`.
+  route is gone. Malformed ids in paths answer `404` instead of `500`. The
+  project list, streams and SDK health show a project only to members whose
+  role reads it (`project.read`), as every other read does.
 
 - **Access decisions use the account id, not the email address.** Who owns a
   change request (and may withdraw it), who may approve it, which tokens are
@@ -146,9 +157,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nobody's rights change (they are listed in `rbac_d07_project_admins`). To
   give someone the new Project admin role, assign it again. A trigger maps
   rows written by 0.2.x instances during a rolling upgrade (their `admin`
-  is stored as an editor). The rollback script restores the labels and
-  refuses to run while an environment is protected unless you confirm
-  (`checkgate.environment_protection_dropped`).
+  is stored as an editor), including writes that leave the label unchanged.
+  The rollback script restores the labels and refuses to run while an
+  environment is protected unless you confirm
+  (`checkgate.environment_protection_dropped`). It never leaves anyone with
+  more than 0.3.0 gave them: a member whose custom role lacks `audit.read`
+  is removed rather than kept as a 0.2.1 viewer (who reads the audit log),
+  and pending scheduled changes that 0.3.0 holds are moved aside rather than
+  run by 0.2.1 (`rollback_parked_project_members`,
+  `rollback_parked_scheduled_changes`).
 
 - Migration `20261212000032_credential_lifecycle` adds `user_sessions`,
   `users.disabled_at`, `users.sessions_valid_after`,

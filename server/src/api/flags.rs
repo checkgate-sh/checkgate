@@ -437,7 +437,7 @@ async fn create_flag(
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
 
-    let access = flag_write_access(&state.db, &jar, &env_id).await?;
+    flag_write_access(&state.db, &jar, &env_id).await?;
     // A `propose` token never creates flags (`require_project_write` already refuses
     // the route; this is defence in depth). A created flag is served to SDKs at
     // once, and even a disabled one changes what code that already reads the
@@ -455,7 +455,13 @@ async fn create_flag(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let env = lock_environment_state(&mut tx, &env_id).await?;
-    access.require_flag_write(env.protected)?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
 
@@ -669,7 +675,7 @@ async fn delete_flag(
     jar: AuthContext,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<StatusCode, StatusCode> {
-    let access = flag_write_access(&state.db, &jar, &path.env_id).await?;
+    flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
@@ -677,7 +683,13 @@ async fn delete_flag(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let env = lock_environment_state(&mut tx, &path.env_id).await?;
-    access.require_flag_write(env.protected)?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
@@ -972,7 +984,7 @@ async fn patch_flag(
 
     // Queuing a change request needs the same permission as applying the
     // change: an approver applies it, but the request is the caller's.
-    let access = flag_write_access(&state.db, &jar, &path.env_id).await?;
+    flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
@@ -980,7 +992,13 @@ async fn patch_flag(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let env = lock_environment_state(&mut tx, &path.env_id).await?;
-    access.require_flag_write(env.protected)?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     let require_approval = env.require_approval;
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
@@ -1045,7 +1063,7 @@ async fn promote_flag(
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?
         .to_string();
     // The target may be in another project: its own permissions decide.
-    let target = flag_write_access(&state.db, &jar, &target_env_id).await?;
+    flag_write_access(&state.db, &jar, &target_env_id).await?;
 
     let mut db_tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
@@ -1053,7 +1071,13 @@ async fn promote_flag(
     })?;
 
     let env = lock_environment_state(&mut db_tx, &target_env_id).await?;
-    target.require_flag_write(env.protected)?;
+    authz::require_locked(
+        &mut db_tx,
+        &jar,
+        &target_env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }

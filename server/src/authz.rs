@@ -6,7 +6,9 @@
 //!   through the role of its membership in that project. No membership, an
 //!   unknown role or an unknown permission identifier grants nothing.
 //! - **One query per check**, no cache: a role edit, membership change or
-//!   demotion applies to the next request on every instance.
+//!   demotion applies to the next request on every instance, and to writes
+//!   already in flight: every write re-reads the caller's permissions under
+//!   lock before it commits ([`require_locked`], [`project_permissions_locked`]).
 //! - **Workspace-scope permissions** (users, roles, projects, single sign-on,
 //!   webhooks, integrations) are held by workspace admins only and cannot be
 //!   put in a role (decision D-11 for webhooks and integrations).
@@ -344,6 +346,23 @@ impl BuiltinRole {
     }
 }
 
+/// SQL condition (roles aliased `r`) that holds exactly when
+/// [`role_permissions`] of the row includes [`Permission::ProjectRead`]:
+/// the built-in keys this binary knows (an unknown key reads as empty), and
+/// a custom role whose stored set includes `project.read` (a set without it
+/// reads as empty). Membership-based reads that list projects or
+/// environments (project list, streams, SDK health) use it so that they
+/// agree with [`env_access`] on who may read. M4 group grants must change
+/// the membership source of these queries too (they join
+/// `project_members` directly), not only this condition.
+macro_rules! role_reads_project_sql {
+    () => {
+        "(r.builtin_key IN ('viewer', 'editor', 'admin') \
+          OR (r.builtin_key IS NULL AND 'project.read' = ANY (r.permissions)))"
+    };
+}
+pub(crate) use role_reads_project_sql;
+
 /// The permissions of a role row: built-in from code, custom from storage.
 pub(crate) fn role_permissions(builtin_key: Option<&str>, stored: &[String]) -> PermissionSet {
     match builtin_key {
@@ -355,8 +374,12 @@ pub(crate) fn role_permissions(builtin_key: Option<&str>, stored: &[String]) -> 
 }
 
 /// The value written to `project_members.role` next to `role_id`: what an
-/// older binary will read. A custom role reads as `viewer` (never more than
-/// the role grants: every role includes `project.read`).
+/// older binary will read. A custom role reads as `viewer`, the smallest
+/// 0.2.x role. A 0.2.x viewer also reads the audit log, so for a custom role
+/// without [`Permission::AuditRead`] the label is more than the role: 0.3.0
+/// never reads it, and the rollback script removes such memberships instead
+/// of leaving them as viewers (M3-F). During a rolling upgrade a 0.2.x
+/// instance shows them the audit log (documented: drain old instances).
 pub(crate) fn legacy_role_label(builtin_key: Option<&str>) -> &'static str {
     builtin_key
         .and_then(BuiltinRole::from_key)
@@ -416,13 +439,12 @@ pub(crate) fn may_grant(actor: PermissionSet, role: PermissionSet) -> bool {
 /// Whether `s` is a UUID in the 8-4-4-4-12 hex form. Malformed ids answer
 /// `404` instead of a `500` from a failed `::uuid` cast (finding S-12).
 pub(crate) fn is_uuid(s: &str) -> bool {
-    let groups: Vec<&str> = s.split('-').collect();
-    let lengths = [8usize, 4, 4, 4, 12];
-    groups.len() == lengths.len()
-        && groups
-            .iter()
-            .zip(lengths)
-            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    // Runs on every project and environment route: no allocation.
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 fn db_error(what: &'static str) -> impl Fn(sqlx::Error) -> StatusCode {
@@ -668,6 +690,48 @@ pub(crate) async fn project_permissions_locked(
     }))
 }
 
+/// Commit-time check for writes that change what an environment serves
+/// (flags, segments, scheduled changes): after the caller has locked the
+/// environment row, re-reads the caller's permissions locked
+/// ([`env_permissions_locked`]) and requires every permission in `needed`.
+/// A demotion, membership removal or role edit therefore either commits
+/// before the write (which then sees it) or waits for the write to commit.
+/// Lock order: environments → users → project_members → roles, the same as
+/// approvals and the scheduler. The unlocked entry check stays: it refuses
+/// most requests before a transaction is opened.
+pub(crate) async fn require_locked(
+    conn: &mut sqlx::PgConnection,
+    ctx: &AuthContext,
+    env_id: &str,
+    needed: &[Permission],
+) -> Result<(), StatusCode> {
+    let claims = get_session_claims(ctx).ok_or(StatusCode::FORBIDDEN)?;
+    let permissions = env_permissions_locked(conn, claims.user_id, env_id)
+        .await
+        .map_err(|e| {
+            // Not expected with the documented lock order; answered like the
+            // membership handlers' deadlocks: try again.
+            if e.as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "40P01")
+            {
+                warn!(env_id = %env_id, "Permission re-check: deadlock; answered 409");
+                return StatusCode::CONFLICT;
+            }
+            db_error("Permission re-check failed")(e)
+        })?;
+    if let Some(missing) = needed.iter().find(|p| !permissions.contains(**p)) {
+        warn!(
+            user_id = claims.user_id,
+            env_id = %env_id,
+            permission = missing.id(),
+            "Forbidden at commit: permission no longer held"
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
 /// [`project_permissions_locked`] for the project of an environment.
 pub(crate) async fn env_permissions_locked(
     conn: &mut sqlx::PgConnection,
@@ -824,6 +888,23 @@ mod tests {
         ] {
             assert!(!is_uuid(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn read_predicate_matches_role_permissions() {
+        // The SQL predicate must agree with role_permissions: built-ins read,
+        // a custom set reads exactly when it includes project.read.
+        let sql = role_reads_project_sql!();
+        for role in BuiltinRole::ALL {
+            assert!(role.permissions().contains(Permission::ProjectRead));
+            assert!(sql.contains(&format!("'{}'", role.key())), "{}", role.key());
+        }
+        assert!(sql.contains("r.builtin_key IS NULL AND 'project.read' = ANY (r.permissions)"));
+        assert!(role_permissions(Some("owner"), &[]).is_empty());
+        let without = vec!["flag.write".to_string()];
+        assert!(!role_permissions(None, &without).contains(Permission::ProjectRead));
+        let with = vec!["project.read".to_string()];
+        assert!(role_permissions(None, &with).contains(Permission::ProjectRead));
     }
 
     #[test]

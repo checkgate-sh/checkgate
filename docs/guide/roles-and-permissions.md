@@ -47,6 +47,8 @@ Built-in roles can't be changed. To start from one, **duplicate** it.
 
 ::: info Upgrading from 0.2.x
 In 0.2.x a project `admin` had exactly an editor's rights. The upgrade turns existing project admins into **editors**, so nobody gains rights. To give someone real project administration, choose **Project admin** again after upgrading.
+
+During a rolling upgrade, a 0.2.x instance reads every custom role as **viewer**, and a 0.2.x viewer can read the audit log. Assign custom roles without `audit.read` only once every instance runs 0.3.0.
 :::
 
 ## Custom roles
@@ -59,8 +61,9 @@ On **Roles** (workspace administrators), create a role from any set of project p
 Notes:
 
 - A role always includes `project.read`.
+- Permissions are separate on purpose. `segment.write` changes segments, and so who the flags that use them serve, even without `flag.write` (in a protected environment it also needs `flag.write_protected`). `change.approve` applies the approved change, even without `flag.write`. Give these permissions accordingly.
 - There can be at most 50 custom roles.
-- A change to a role applies to everyone who has it at their next request, on every server instance. Permissions are never cached.
+- A change to a role applies to everyone who has it at once, on every server instance, including to a change they are saving at that moment. Permissions are never cached.
 - A role that is still assigned can't be deleted. The role list shows how many members have each role, and who they are.
 - Role changes need a recent sign-in, like workspace roles.
 
@@ -75,7 +78,7 @@ Mark an environment **protected** when changing it should take more than ordinar
 - Protection and **require approval** are separate. An environment can have either, both or neither.
 - Scheduled changes run with their author's permissions **when they run**. If the author lost the permission, or the environment became protected, the change waits and shows the error. Changes scheduled before 0.3.0 have no recorded author, so they wait in a protected environment.
 - No environment is protected by the upgrade. Turn it on per environment.
-- Turn protection on only once every Checkgate instance runs 0.3.0. An older instance does not enforce it during a rolling upgrade.
+- Turn protection on only once every Checkgate instance runs 0.3.0. An older instance does not enforce it during a rolling upgrade, and its scheduler runs due changes without checking protection or who scheduled them.
 
 ## Rules that prevent escalation
 
