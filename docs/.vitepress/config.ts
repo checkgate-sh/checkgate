@@ -32,6 +32,7 @@ const guideSidebar: DefaultTheme.SidebarItem[] = [
       { text: "Governance and approvals", link: "/guide/governance" },
       { text: "Roles and permissions", link: "/guide/roles-and-permissions" },
       { text: "Groups and provisioning", link: "/guide/groups-and-provisioning" },
+      { text: "Service accounts", link: "/guide/service-accounts" },
       { text: "Experimentation and analytics", link: "/guide/experimentation" },
       { text: "Dashboard tour", link: "/guide/dashboard" },
     ],

@@ -7,7 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- **Two administrators for new administrators.** Creating or promoting a
+  workspace administrator, giving emergency access and reactivating a
+  disabled administrator are requests (`202`, `admin_grant_request`) that a
+  second administrator approves (`/api/admin-grant-requests`). The approver
+  must not be the requester or the account, and must have been an
+  administrator without interruption for a day before the request
+  (`users.privileged_since`, kept by a database trigger, so audit retention
+  cannot affect it; the M4 recovery approval uses it too). The database
+  refuses any administrator grant that was not approved this way. A single
+  administrator can add the second one when the operator sets
+  `CHECKGATE_ADMIN_BOOTSTRAP=allow` (warned at startup, audited). First-run
+  setup is unchanged.
+- **Refused personal access tokens stay refused.** A token the single sign-on
+  policy refuses is ended for good: relaxing a limit, turning enforcement off
+  or signing in again no longer brings it back. Changing the policy first
+  ends every token it currently refuses.
+- **Single sign-on freshness for personal access tokens** (D-10). While
+  single sign-on is required, a person's token also stops working once its
+  owner has not signed in through single sign-on for `sso_fresh_days` (30 by
+  default; `PUT /api/sso/policy`). Counted from the later of that sign-in
+  and when the rule started applying (the upgrade, or turning enforcement
+  on), so no token stops working at the upgrade. Emergency administrators
+  and service accounts are exempt.
+
 ### Changed
+
+- `POST /api/users` with `role: "admin"`, `PATCH /api/users/{id}` to `admin`,
+  `PUT /api/users/{id}/emergency-access` enabling it, and `POST
+  /api/users/{id}/enable` for an administrator answer `202 Accepted` with a
+  pending request instead of applying the change (see Security).
+- The rollback script deletes service-account tokens, parks their roles in
+  `rollback_parked_service_account_grants`, drops the administrator-grant
+  guard, and removes every 0.3.0 migration record (version 031 and later)
+  instead of a fixed list.
 
 - `GET /api/roles/{id}/assignments` rows for a group carry `group_id` and
   `group_name`, with `user_id`, `email` and `name` null.
@@ -23,6 +58,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Service accounts.** Identities for CI/CD, Terraform, the Kubernetes
+  operator, the MCP server and backend automation (Workspace → Service
+  accounts; `/api/service-accounts`). Not people: no password, sign-in,
+  group, workspace role or emergency access. Project roles (built-in or
+  custom) give their permissions, capped: a service account never approves
+  or rejects change requests and never manages members, SDK keys,
+  environments or projects; approval and protected environments apply to it.
+  Tokens start with `cgs_`, are shown once, stored as SHA-256, always expire
+  (1–365 days), are scoped (`read_only`, `propose`, `read_write`), at most 10
+  per account, created and rotated only from an administrator's recent
+  dashboard session (no token mints one). Rotation with an optional grace
+  period, revoke, revoke all; disabling revokes every token and reactivation
+  restores none. Revocations, role changes and disabling close the account's
+  streams on every instance. Releases before 0.3.0 never read service
+  tokens (they answer 401). See the new Service accounts guide, including
+  moving integrations off personal tokens.
+- **Administrators revoke other people's tokens.** `GET /api/users/{id}/tokens`,
+  `DELETE /api/users/{id}/tokens[/{token_id}]` (with every token it
+  created); also in the dashboard (Users → access).
 - **Groups.** Workspace administrators create groups (Groups page; `GET/POST
   /api/groups`, `GET/PATCH/DELETE /api/groups/{id}`, members under
   `/api/groups/{id}/members`). A group gets a role per project from that

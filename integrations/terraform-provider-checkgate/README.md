@@ -22,9 +22,12 @@ provider "checkgate" {
 }
 ```
 
-The `token` is a **personal access token** with `read_write` scope. Create one
-under **Settings → Access Tokens** in the dashboard. SDK keys are not accepted:
-they only reach the SDK endpoints.
+The `token` is a token with `read_write` scope. With Checkgate 0.3.0 or later,
+use a **service-account token** (`cgs_…`, Workspace → Service accounts): it
+belongs to the automation instead of a person, always expires, and keeps
+working when people leave. A **personal access token** (`pat_…`, Settings →
+Access Tokens) works too. SDK keys are not accepted: they only reach the SDK
+endpoints.
 
 ## Resources
 

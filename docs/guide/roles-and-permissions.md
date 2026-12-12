@@ -16,6 +16,10 @@ Every request is checked against a fixed list of **permissions**. A person gets 
 
 Change a workspace role on **Users** (or `PATCH /api/users/{id}`). This needs a dashboard session with a sign-in or a re-authentication in the last 15 minutes. Tokens can't change workspace roles. You can't change your own workspace role. The last active administrator can't be removed. While single sign-on is required, neither can the last emergency administrator.
 
+**Two administrators for new administrators.** <Since v="0.3.0" /> Making someone a workspace administrator, giving emergency access, and reactivating a disabled administrator need a second administrator. One administrator asks (on **Users**); the request waits under **Administrator approvals** until another administrator approves it, and the change applies then. The approver must not be the one who asked or the account itself, and must have been an administrator for at least a day before the request, so nobody can create a helper account to approve their own request. A workspace with a single administrator has nobody to approve: the server operator sets `CHECKGATE_ADMIN_BOOTSTRAP=allow` (see [Self-hosting](/self-hosting)) so that administrator can add the second one, then removes it. Removing administrator rights, disabling and removing emergency access stay single-administrator actions.
+
+**Service accounts** hold project roles too, with limits of their own: see [Service accounts](/guide/service-accounts).
+
 ## Project permissions
 
 | Permission | Allows |

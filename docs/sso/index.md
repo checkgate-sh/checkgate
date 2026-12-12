@@ -71,8 +71,9 @@ Checkgate never links accounts by email address.
   hours, shown once. Whoever opens it signs in at a provider and that identity
   is linked to the account. Send it through a channel you trust. Invites are
   how people get access when single sign-on is required and they have no
-  password session. For an administrator, another administrator must approve
-  the invite and receives the link
+  password session. For an administrator, the administrator who asks holds
+  the link, and it works only after another administrator approves; the
+  approver never sees it
   ([recovery](/guide/groups-and-provisioning#recovering-an-administrator-s-sign-in)).
 
 Unlinking an identity ends the sessions it started.

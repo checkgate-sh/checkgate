@@ -1635,6 +1635,38 @@ when they reconnect, and clients using other keys reconnect and re-bootstrap onc
 
 ---
 
+## Service Accounts <Since v="0.3.0" />
+
+Identities for automation, managed by workspace administrators. See [Service accounts](/guide/service-accounts).
+
+```http
+GET    /api/service-accounts
+POST   /api/service-accounts                                   { "name": "deploy-pipeline", "description": "…" }
+GET    /api/service-accounts/{id}
+PATCH  /api/service-accounts/{id}                              { "name"?, "description"? }
+POST   /api/service-accounts/{id}/disable
+POST   /api/service-accounts/{id}/enable
+DELETE /api/service-accounts/{id}
+PUT    /api/service-accounts/{id}/projects/{project_id}        { "role": "editor" } or { "role_id": 12 }
+DELETE /api/service-accounts/{id}/projects/{project_id}
+POST   /api/service-accounts/{id}/tokens                       { "name": "ci", "scope": "read_write", "expires_in_days": 90 }
+POST   /api/service-accounts/{id}/tokens/{token_id}/rotate     { "grace_minutes"?: 0, "expires_in_days"?: 90 }
+DELETE /api/service-accounts/{id}/tokens/{token_id}
+DELETE /api/service-accounts/{id}/tokens
+```
+
+- At most 500 service accounts; names are unique (case-insensitive; `409`, `name_taken`).
+- `GET /api/service-accounts/{id}` returns the account, `grants` (per project: role, `permissions` it may use, `withheld` permissions it never gets), `token_list` (metadata only: `prefix`, `scope`, `expires_at`, `last_used_at`, `rotated_from`, `replaced_at`) and the `ceiling`.
+- A service account never holds `change.approve`, `project.members.manage`, `sdk_key.manage`, `environment.manage` or `project.manage`, whatever its role, and is never a workspace administrator.
+- Tokens: `cgs_` + 64 hexadecimal characters, returned once (`201 Created`, field `token`). `expires_in_days` is required, 1–365 (`expiry_required`, `invalid_expiry`); `scope` is `read_only`, `propose` or `read_write`; at most 10 live tokens (`409`, `token_limit`). Creating, rotating, giving a role and enabling need a dashboard session with a recent sign-in (`403`, `session_required` / `reauthentication_required`); revoking, disabling and deleting do not.
+- Rotation creates a token with the same name and scope (the old token's lifetime unless `expires_in_days` is given) and ends the old one now (`grace_minutes: 0`, the default) or after up to 1440 minutes. A token rotates once (`409`, `token_not_rotatable`).
+- Disabling revokes every token (`tokens_revoked`); enabling restores none. A disabled account gets no token (`409`, `service_account_disabled`).
+- Every change is audited (`admin.service_account.*`).
+
+A service-account token calls the API like a personal access token, as the service account. On routes for people it is refused (`403`): `POST /api/tokens`, `DELETE /api/tokens/{id}`, `/api/account/*`, change-request approve and reject. `GET /api/tokens` lists only the calling token.
+
+---
+
 ## Personal Access Tokens
 
 Personal access tokens are user-owned, not project-scoped — routes are flat
@@ -1781,6 +1813,8 @@ Content-Type: application/json
 
 **Response** `200 OK` — returns the created user (password hash is never returned).
 
+**Response** `202 Accepted` <Since v="0.3.0" /> — for `"role": "admin"`: the account is created as a member (`"role": "viewer"`) and `admin_grant_request` holds the request another administrator approves (see [Administrator grants](#administrator-grants)). With no other administrator it answers `409` (`approver_required`) and creates nothing, unless the operator allows the [single-administrator bootstrap](#administrator-grants).
+
 **Response** `409 Conflict` — email already in use.
 
 ```json
@@ -1804,7 +1838,33 @@ Content-Type: application/json
 
 `admin`, or `editor` / `viewer` (both are workspace members). Workspace admin, from a dashboard session with a sign-in or re-authentication in the last 15 minutes; tokens are refused. Refused (`422`) for your own account (`self_change`) and for the last active administrator (`last_admin`). While single sign-on is required, refused (`409`, `last_emergency_admin`) for the last usable emergency administrator. A demotion removes emergency access. Audited (`admin.user.role.update`).
 
-**Response** `200 OK` — `{ "id": 7, "role": "admin" }`
+**Response** `200 OK` — `{ "id": 7, "role": "editor" }`
+
+**Response** `202 Accepted` <Since v="0.3.0" /> — a promotion to `admin` is a request another administrator approves: `{ "id": 7, "role": "viewer", "admin_grant_request": { "id": 12, "kind": "promote", "status": "pending" } }`. See [Administrator grants](#administrator-grants).
+
+### Administrator grants <Since v="0.3.0" />
+
+```http
+GET  /api/admin-grant-requests
+POST /api/admin-grant-requests/{id}/approve
+POST /api/admin-grant-requests/{id}/reject
+```
+
+Making an account a workspace administrator (`POST /api/users` with `admin`, `PATCH /api/users/{id}` to `admin`), giving emergency access (`PUT /api/users/{id}/emergency-access` with `enabled: true`) and reactivating a disabled administrator (`POST /api/users/{id}/enable`) need two administrators. These routes answer `202 Accepted` with `admin_grant_request` (`kind`: `promote`, `emergency_access` or `reactivate`); nothing changes until another administrator approves. A request for the same account and change that is still pending is reused. Requests expire after 7 days.
+
+`approve` (`204 No Content`) applies the change. It needs a dashboard session with a recent sign-in (tokens: `403`, `session_required`). The approver must not be the requester or the account itself, and must have been an administrator, without interruption, since at least a day before the request (`403`, `independent_approver_required`); this is read from the account (`privileged_since`), not the audit log. The conditions are checked again (`409`, `grant_not_applicable`). `reject` records a rejection, or a cancellation for the requester's own request (`409`, `already_decided` or `expired` once decided). Audited: `admin.admin_grant.request`, `.approve`, `.reject`, plus the change itself (`admin.user.role.update`, `admin.user.emergency_access`, `admin.user.enable`).
+
+With no other enabled administrator who could approve, the request is refused (`409`, `approver_required`). The operator can start the server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`: while exactly one administrator is enabled, that administrator may then make the change directly from a dashboard session with a recent sign-in (`200`, `"bootstrap": true`, audited as `admin.admin_grant.bootstrap`). Remove the variable once a second administrator exists. The database refuses any administrator grant that was not approved this way, whichever code path attempts it. This protects against the application, not against someone with direct database access (who could set the approval marker, `checkgate.admin_grant`, in their own session): keep database credentials to the operators. Tenure starts when the database first sees the account privileged: after upgrading from 0.2.x, or after a rollback and re-upgrade, administrators made without this control can approve only a day later.
+
+### Personal access tokens of a user <Since v="0.3.0" />
+
+```http
+GET    /api/users/{id}/tokens
+DELETE /api/users/{id}/tokens/{token_id}
+DELETE /api/users/{id}/tokens
+```
+
+Workspace administrators list a person's tokens (never their values; same fields as `GET /api/tokens`) and revoke them permanently: one token with every token it created (`descendants_revoked` in the audit event `admin.user.token.revoke`), or all. Revoked tokens never come back: not by reactivating the account, changing sign-in settings, or a rollback. `204 No Content`; `404` for a token the person does not own.
 
 ---
 
