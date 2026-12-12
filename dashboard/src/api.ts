@@ -706,9 +706,50 @@ export const ssoApi = {
     return request(`/api/users/${userId}/emergency-access`, { method: 'PUT', body: JSON.stringify({ enabled }) })
   },
 
-  /** A single-use sign-in invite (shown once). */
-  createInvite(userId: number): Promise<{ url: string; expires_at: string }> {
+  /**
+   * A single-use sign-in invite (shown once). For an administrator it is a
+   * recovery request instead, which another administrator approves.
+   */
+  createInvite(userId: number): Promise<InviteResult> {
     return request(`/api/users/${userId}/sso-invites`, { method: 'POST' })
+  },
+
+  recoveryRequests(): Promise<RecoveryRequest[]> {
+    return request('/api/sso-recovery-requests')
+  },
+
+  /** Approves another administrator's recovery request: the requester's link starts to work. */
+  approveRecovery(id: number): Promise<void> {
+    return request(`/api/sso-recovery-requests/${id}/approve`, { method: 'POST' })
+  },
+
+  rejectRecovery(id: number): Promise<void> {
+    return request(`/api/sso-recovery-requests/${id}/reject`, { method: 'POST' })
+  },
+
+  provisioning(providerId: number): Promise<Provisioning> {
+    return request(`/api/identity-providers/${providerId}/provisioning`)
+  },
+
+  setProvisioning(
+    providerId: number,
+    input: { jit_mode: JitMode; jit_values: string[]; group_grant_hours: number },
+  ): Promise<unknown> {
+    return request(`/api/identity-providers/${providerId}/provisioning`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    })
+  },
+
+  addMapping(providerId: number, input: { claim: 'groups' | 'roles'; value: string; group_id: number }): Promise<unknown> {
+    return request(`/api/identity-providers/${providerId}/group-mappings`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
+
+  removeMapping(providerId: number, mappingId: number): Promise<void> {
+    return request(`/api/identity-providers/${providerId}/group-mappings/${mappingId}`, { method: 'DELETE' })
   },
 
   /** Redeems an invite: links the identity at `provider`, then signs in. */
@@ -898,9 +939,13 @@ export interface RoleInfo {
 export interface RoleAssignment {
   project_id: string
   project_name: string
-  user_id: number
-  email: string
-  name: string
+  /** A person's direct role (null for a group's). */
+  user_id: number | null
+  email: string | null
+  name: string | null
+  /** A group's role in the project. */
+  group_id: number | null
+  group_name: string | null
 }
 
 export const rolesApi = {
@@ -1034,5 +1079,173 @@ export const integrationsApi = {
 
   listDeliveries(envId: string, id: string): Promise<IntegrationDelivery[]> {
     return request(`/api/environments/${envId}/integrations/${id}/deliveries`)
+  },
+}
+
+// ---------------------------------------------------------------------------
+// Groups, provisioning, recovery (v0.3.0 M4)
+// ---------------------------------------------------------------------------
+
+export type InviteResult =
+  | { url: string; expires_at: string; status?: undefined }
+  /** An administrator: the link works only after another administrator approves. */
+  | { status: 'approval_required'; request_id: number; url: string; expires_at: string }
+
+export interface RecoveryRequest {
+  id: number
+  user_id: number
+  user_email: string
+  user_name: string
+  requested_by: number | null
+  requested_by_email: string | null
+  created_at: string
+  expires_at: string
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired'
+  decided_by_email: string | null
+  can_approve: boolean
+}
+
+export type JitMode = 'off' | 'claim' | 'tenant'
+
+export interface GroupMappingView {
+  id: number
+  claim: 'groups' | 'roles'
+  value: string
+  group_id: number
+  group_name: string
+}
+
+export interface Provisioning {
+  provider_id: number
+  slug: string
+  preset: string
+  jit_mode: JitMode
+  jit_values: string[]
+  group_grant_hours: number
+  groups_claim: string | null
+  roles_claim: string | null
+  tenant_restricted: boolean
+  mappings: GroupMappingView[]
+  sync: { status: string; people: number }[]
+  recent: {
+    at: string
+    action: string
+    outcome: string
+    user_id: string | null
+    status: string | null
+    reason: string | null
+    added: number
+    removed: number
+  }[]
+}
+
+export interface GroupSummary {
+  id: number
+  name: string
+  description: string
+  manual_members: number
+  external_members: number
+  projects: number
+  mappings: number
+  updated_at: string
+}
+
+export interface GroupMember {
+  user_id: number
+  name: string
+  email: string
+  disabled: boolean
+  source: 'manual' | 'provider'
+  provider_id: number | null
+  provider: string | null
+  expires_at: string | null
+  expired: boolean
+  added_at: string
+}
+
+export interface GroupGrant {
+  group_id: number
+  group_name: string
+  project_id: string
+  project_name: string
+  role: string
+  role_id: number
+  role_name: string
+}
+
+export interface GroupDetail extends GroupSummary {
+  members: GroupMember[]
+  grants: GroupGrant[]
+  mapping_rules: { id: number; provider_id: number; provider: string; provider_name: string; claim: string; value: string }[]
+}
+
+export interface AccessRole { role_id: number; role_name: string }
+export interface AccessGroup extends AccessRole { group_id: number; group_name: string }
+
+export interface ProjectAccessRow {
+  user_id: number
+  name: string
+  email: string
+  disabled: boolean
+  direct: AccessRole | null
+  groups: AccessGroup[]
+  permissions: string[]
+}
+
+export interface UserAccess {
+  user_id: number
+  workspace_role: 'admin' | 'member'
+  projects: { project_id: string; project_name: string; direct: AccessRole | null; groups: AccessGroup[]; permissions: string[] }[]
+  groups: { group_id: number; group_name: string; source: 'manual' | 'provider'; provider_id: number | null; provider: string | null; expires_at: string | null; expired: boolean }[]
+  truncated: boolean
+}
+
+export const groupsApi = {
+  list(): Promise<GroupSummary[]> {
+    return request('/api/groups')
+  },
+  get(id: number): Promise<GroupDetail> {
+    return request(`/api/groups/${id}`)
+  },
+  create(input: { name: string; description: string }): Promise<GroupSummary> {
+    return request('/api/groups', { method: 'POST', body: JSON.stringify(input) })
+  },
+  update(id: number, input: { name?: string; description?: string }): Promise<void> {
+    return request(`/api/groups/${id}`, { method: 'PATCH', body: JSON.stringify(input) })
+  },
+  remove(id: number): Promise<void> {
+    return request(`/api/groups/${id}`, { method: 'DELETE' })
+  },
+  addMember(id: number, userId: number): Promise<void> {
+    return request(`/api/groups/${id}/members`, { method: 'POST', body: JSON.stringify({ user_id: userId }) })
+  },
+  /** The manual membership, or (with `providerId`) the one from that provider until the next sign-in. */
+  removeMember(id: number, userId: number, providerId?: number | null): Promise<void> {
+    const q = providerId ? `?provider=${providerId}` : ''
+    return request(`/api/groups/${id}/members/${userId}${q}`, { method: 'DELETE' })
+  },
+  projectGroups(projectId: string): Promise<GroupGrant[]> {
+    return request(`/api/projects/${projectId}/groups`)
+  },
+  candidates(projectId: string): Promise<{ id: number; name: string }[]> {
+    return request(`/api/projects/${projectId}/group-candidates`)
+  },
+  setGrant(projectId: string, groupId: number, roleId: number): Promise<void> {
+    return request(`/api/projects/${projectId}/groups/${groupId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ role_id: roleId }),
+    })
+  },
+  removeGrant(projectId: string, groupId: number): Promise<void> {
+    return request(`/api/projects/${projectId}/groups/${groupId}`, { method: 'DELETE' })
+  },
+  projectAccess(projectId: string): Promise<ProjectAccessRow[]> {
+    return request(`/api/projects/${projectId}/access`)
+  },
+  userAccess(userId: number): Promise<UserAccess> {
+    return request(`/api/users/${userId}/access`)
+  },
+  clearExternal(userId: number): Promise<{ memberships_removed: number }> {
+    return request(`/api/users/${userId}/external-groups`, { method: 'DELETE' })
   },
 }

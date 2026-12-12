@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
-import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil, Ban, RotateCcw, MonitorSmartphone, LifeBuoy, Link2 } from 'lucide-react'
+import { UserPlus, Trash2, Shield, Eye, EyeOff, X, Pencil, Ban, RotateCcw, MonitorSmartphone, LifeBuoy, Link2, Layers } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { ssoApi, userApi, type ApiUser, type SessionInfo } from '../api'
 import { CopyButton, useConfirmed } from './SsoAdmin'
 import type { UserRole } from '../types'
 import { describeDevice, timeAgo } from './Account'
+import { RecoveryRequests, UserAccessModal } from '../components/UserAccess'
 
 const inputClass =
   'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
@@ -313,6 +314,9 @@ export default function Users() {
   const [showModal, setShowModal] = useState(false)
   const [sessionsOf, setSessionsOf] = useState<ApiUser | null>(null)
   const [invite, setInvite] = useState<{ user: ApiUser; url: string; expires_at: string } | null>(null)
+  const [awaiting, setAwaiting] = useState<{ user: ApiUser; url: string; expires_at: string } | null>(null)
+  const [accessOf, setAccessOf] = useState<ApiUser | null>(null)
+  const [recoveryKey, setRecoveryKey] = useState(0)
   const { run, prompt } = useConfirmed()
 
   const isAdmin = session?.user.role === 'admin'
@@ -358,7 +362,15 @@ export default function Users() {
     try {
       await run(async () => {
         const r = await ssoApi.createInvite(user.id)
-        setInvite({ user, ...r })
+        if (r.status === 'approval_required') {
+          // An administrator: another administrator approves, and gets the link.
+          setInvite(null)
+          setAwaiting({ user, url: r.url, expires_at: r.expires_at })
+          setRecoveryKey(k => k + 1)
+        } else {
+          setAwaiting(null)
+          setInvite({ user, url: r.url, expires_at: r.expires_at })
+        }
       })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create an invite.')
@@ -449,6 +461,25 @@ export default function Users() {
       )}
 
       {prompt}
+      {accessOf && <UserAccessModal user={accessOf} onClose={() => setAccessOf(null)} />}
+      {isAdmin && <RecoveryRequests refreshKey={recoveryKey} />}
+      {awaiting && (
+        <div role="status" className="p-4 rounded-xl border border-amber-100 bg-amber-50/40">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-sm font-semibold text-gray-900">Recovery of {awaiting.user.name}'s sign-in needs approval</p>
+            <button onClick={() => setAwaiting(null)} className="text-xs font-semibold text-gray-500 hover:text-gray-800">Close</button>
+          </div>
+          <p className="text-xs text-gray-600 mt-1">
+            {awaiting.user.name} is an administrator, so this link works only after another administrator approves the request
+            on this page. Send it to {awaiting.user.email} through a channel you trust. It works once, until{' '}
+            {new Date(awaiting.expires_at).toLocaleString()}, and is not shown again.
+          </p>
+          <p className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="text-xs text-gray-800 break-all">{awaiting.url}</code>
+            <CopyButton text={awaiting.url} label="Copy the recovery link" />
+          </p>
+        </div>
+      )}
       {invite && (
         <div role="status" className="p-4 rounded-xl border border-brand-100 bg-brand-50/40">
           <div className="flex items-start justify-between gap-3">
@@ -553,6 +584,14 @@ export default function Users() {
                 {isAdmin && (
                   <td className="px-5 py-3.5">
                     <div className="flex justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      <button
+                        onClick={() => setAccessOf(user)}
+                        className="p-1.5 rounded-md text-gray-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"
+                        aria-label={`Access of ${user.name}`}
+                        title="Projects and groups"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                      </button>
                       <button
                         onClick={() => setSessionsOf(user)}
                         className="p-1.5 rounded-md text-gray-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"

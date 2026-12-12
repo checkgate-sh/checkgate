@@ -201,7 +201,7 @@ export default function Roles() {
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                     <button
-                      title={role.assignments ? 'Still assigned: give its members another role first' : 'Delete'}
+                      title={role.assignments ? 'Still assigned: give its members and groups another role first' : 'Delete'}
                       aria-label={`Delete ${role.name}`}
                       disabled={(role.assignments ?? 0) > 0}
                       onClick={() => {
@@ -221,12 +221,16 @@ export default function Roles() {
                   <p className="text-xs text-gray-500">Nobody has this role.</p>
                 ) : (
                   <table className="w-full text-xs">
-                    <thead><tr className="text-left text-gray-400"><th className="py-1">Project</th><th>Member</th></tr></thead>
+                    <thead><tr className="text-left text-gray-400"><th className="py-1">Project</th><th>Member or group</th></tr></thead>
                     <tbody>
                       {usage.rows.map(a => (
-                        <tr key={`${a.project_id}-${a.user_id}`}>
+                        <tr key={`${a.project_id}-${a.user_id ?? `g${a.group_id}`}`}>
                           <td className="py-1 text-gray-700">{a.project_name}</td>
-                          <td className="text-gray-700">{a.name} <span className="text-gray-400">{a.email}</span></td>
+                          <td className="text-gray-700">
+                            {a.group_id !== null
+                              ? <>Group: {a.group_name}</>
+                              : <>{a.name} <span className="text-gray-400">{a.email}</span></>}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
