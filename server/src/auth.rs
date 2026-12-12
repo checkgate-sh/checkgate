@@ -206,7 +206,7 @@ pub(crate) const SERVICE_TOKEN_PREFIX: &str = "cgs_";
 ///   applies). Emergency administrators sign in with a password by design
 ///   and are exempt from this one.
 ///
-/// A token that fails it is refused for good ([`expire_refused_tokens_sql`]):
+/// A token that fails it is refused for good ([`EXPIRE_REFUSED_TOKENS_SQL`]):
 /// relaxing the policy, turning enforcement off or signing in again never
 /// makes it valid again.
 macro_rules! pat_policy_ok_sql {

@@ -365,7 +365,7 @@ pub(crate) async fn file(
     Ok(Filed::Requested(id))
 }
 
-/// Audits what [`file`] did, in the caller's transaction.
+/// Audits what [`file()`] did, in the caller's transaction.
 pub(crate) async fn audit_filed(
     conn: &mut sqlx::PgConnection,
     actor: &audit::Actor,
