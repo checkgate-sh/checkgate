@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `GET /api/roles/{id}/assignments` rows for a group carry `group_id` and
+  `group_name`, with `user_id`, `email` and `name` null.
+- Disabling an account also removes its group memberships from identity
+  providers; they come back only with a sign-in after reactivation.
+
 - **Smaller server binary.** The image's server is built with a new
   `release-server` profile (thin LTO, one codegen unit): about 12 MB
   stripped, smaller than 0.2.1 despite single sign-on and roles. To build
@@ -17,6 +22,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   default `release` profile.
 
 ### Added
+
+- **Groups.** Workspace administrators create groups (Groups page; `GET/POST
+  /api/groups`, `GET/PATCH/DELETE /api/groups/{id}`, members under
+  `/api/groups/{id}/members`). A group gets a role per project from that
+  project's Members page (`PUT/DELETE /api/projects/{id}/groups/{group_id}`),
+  with the same grant ceiling, no-self-change and recent sign-in rules as
+  members. A person's permissions are their own role plus their groups'
+  roles, everywhere: every API route, the project list, streams and SDK
+  health. Removing someone from a group closes their streams on every
+  instance at once. Role usage counts and in-use checks include groups. "Who
+  has access" (`GET /api/projects/{id}/access`, `GET /api/users/{id}/access`)
+  shows each person's own and group-derived access. Groups never give
+  workspace administrator or emergency access.
+- **Groups from your identity provider.** Map values of a provider's validated
+  groups or roles claim to groups (Settings → Single sign-on → Groups and new
+  accounts; `/api/identity-providers/{id}/group-mappings`). Every sign-in sets
+  the person's memberships from that provider to exactly the mapped groups.
+  Missing, invalid or incomplete claims (Entra ID overage, more than 200
+  values) give no group access at all. They expire 24 hours after the last
+  sign-in by default (1–720, `group_grant_hours`), for personal access tokens
+  too. A sign-in that started before an administrator removed them cannot
+  bring them back. Not SCIM: Checkgate does not poll the provider.
+- **Accounts at first sign-in** (off by default; `PUT
+  /api/identity-providers/{id}/provisioning`): admit people with listed group
+  or role values, or (Entra ID with a tenant, Google Workspace with domains)
+  everyone in the organization. New accounts have no password, no project
+  access unless a group gives it, and are never linked to an existing account
+  by email.
+- **Administrator recovery needs two administrators.** A sign-in invite for
+  an administrator or emergency administrator becomes a request (`202`): the
+  requester gets the link, which works only after another administrator
+  approves (`/api/sso-recovery-requests`). The approver must not be the
+  requester or the account, and must have been an administrator for a day
+  before the request; they never see the link. With no possible approver,
+  the operator's `CHECKGATE_SSO_RECOVERY` override remains the audited way.
+  Promoting an account to administrator, or giving it emergency access,
+  unlinks identities linked through ordinary invites.
+- Accounts created at first sign-in need an email address the provider
+  marks verified in the ID token.
+- New audit events: `admin.group.*`, `project.group_grant.*`,
+  `admin.idp.group_mapping.*`, `admin.idp.provisioning.update`,
+  `auth.sso.group_sync`, `auth.sso.provision`,
+  `admin.user.external_groups.clear`, `admin.sso_recovery.*`.
 
 - **Roles and permissions.** Every request is checked against a fixed
   permission catalog. Project roles are **Viewer**, **Editor**, **Project
