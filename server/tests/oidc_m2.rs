@@ -27,7 +27,10 @@ mod mock_idp;
 
 use std::time::{Duration, Instant};
 
-use common::{ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, complete_setup, request, test_env};
+use common::{
+    ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, baseline_server_bin, complete_setup, request,
+    test_env,
+};
 use mock_idp::{
     CLIENT_ID, CLIENT_SECRET, Key, MockIdp, PUBLIC_URL, Signing, browser, finish, sign_in,
 };
@@ -1482,12 +1485,7 @@ async fn legacy_cookies_cannot_bypass_enforcement() {
     let Some(env) = test_env() else {
         return;
     };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     let db_url = env.fresh_database("cg_m2_legacy").await;
@@ -1582,4 +1580,57 @@ async fn legacy_cookies_cannot_bypass_enforcement() {
     .await
     .unwrap();
     assert_eq!(rows, 0);
+}
+
+/// M5 (decision M5-2): a personal access token the single sign-on policy
+/// refuses (here: its owner has not signed in through single sign-on for
+/// longer than the freshness limit) stays refused when the owner signs in
+/// again through the provider, even if it was never presented in between.
+/// The sign-in ends it before recording the new sign-in time.
+#[tokio::test]
+async fn a_new_sign_in_never_revives_a_refused_token() {
+    let Some(w) = world("cg_m5_signin_sweep", "", json!({})).await else {
+        return;
+    };
+    let pool = db(&w).await;
+    // The administrator links an identity (no sign-in time yet) and makes a
+    // token.
+    link(&w.admin, &w.server).await;
+    let token = request(
+        &w.admin,
+        "POST",
+        &w.server.url("/api/tokens"),
+        Some(json!({ "name": "stale", "scope": "read_only" })),
+        200,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Enforcement has been on for 60 days: the token is refused (freshness),
+    // but nobody presents it.
+    sqlx::query(
+        "UPDATE sso_policy SET mode = 'required', enforced_since = NOW() - interval '60 days', \
+                fresh_rule_since = NOW() - interval '60 days'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let landing = sign_in(&w.admin, &w.server.base, "mock").await;
+    assert_eq!(landing.location, "/flags", "{landing:?}");
+    let signed_in: bool = sqlx::query_scalar(
+        "SELECT bool_or(last_login_at > NOW() - interval '1 minute') FROM user_identities",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(signed_in, "the sign-in was recorded");
+    let (s, _) = status(
+        &common::bearer_client(&token),
+        "GET",
+        &w.server.url("/api/projects"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401, "the sign-in must not make the refused token fresh");
 }

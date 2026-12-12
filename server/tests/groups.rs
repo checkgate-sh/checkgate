@@ -993,14 +993,11 @@ async fn administrator_recovery_needs_a_second_administrator() {
     let (ann_id, ann) = fx.user("ann@acme.test").await;
     let (ben_id, ben) = fx.user("ben@acme.test").await;
     let (cal_id, _) = fx.user("cal@acme.test").await;
+    // M5-3: administrators come from approved grants; a fresh one is not
+    // tenured (it cannot approve until aged).
     let promote = |id: i64| {
-        let admin = fx.admin.clone();
-        let url = fx.url(&format!("/api/users/{id}"));
-        async move {
-            let (s, body) = send(&admin, "PATCH", &url, Some(json!({ "role": "admin" }))).await;
-            assert_eq!(s, 200, "{body}");
-            body
-        }
+        let db_url = fx.db_url.clone();
+        async move { grant_admin_with(&db_url, id, false).await }
     };
     // `code` of a link, and starting a sign-in with it (the provider is
     // unknown here, so a valid invite answers 404 without `invite_invalid`).
@@ -1024,6 +1021,14 @@ async fn administrator_recovery_needs_a_second_administrator() {
             .execute(&fx.db)
             .await
             .unwrap();
+        // Since M5 tenure is users.privileged_since.
+        sqlx::query(
+            "UPDATE users SET privileged_since = privileged_since - interval '2 days' \
+              WHERE privileged_since IS NOT NULL",
+        )
+        .execute(&fx.db)
+        .await
+        .unwrap();
     };
 
     // A non-administrator's invite is direct, as before.
@@ -1139,8 +1144,31 @@ async fn administrator_recovery_needs_a_second_administrator() {
     .execute(&fx.db)
     .await
     .unwrap();
-    let out = promote(cal_id).await;
-    assert_eq!(out["identities_unlinked"], 1, "{out}");
+    // The promotion is a two-person grant (M5-3): requested by the setup
+    // administrator, approved by Ben; the approval unlinks.
+    let (s, out) = send(
+        &fx.admin,
+        "PATCH",
+        &fx.url(&format!("/api/users/{cal_id}")),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(s, 202, "{out}");
+    let grant = out["admin_grant_request"]["id"].as_i64().unwrap();
+    let (s, out) = send(
+        &ben,
+        "POST",
+        &fx.url(&format!("/api/admin-grant-requests/{grant}/approve")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 204, "{out}");
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM user_identities WHERE user_id = $1")
+        .bind(cal_id)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(linked, 0, "the invite-linked identity was unlinked");
     let (s, body) = start(old_code).await;
     assert_eq!(
         (s, body["code"].as_str()),

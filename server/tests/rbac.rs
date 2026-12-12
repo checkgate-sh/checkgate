@@ -1284,16 +1284,11 @@ async fn workspace_role_changes_are_guarded() {
     };
     let (u_id, u) = fx.user("u@acme.test").await;
     let set = |id: i64| fx.url(&format!("/api/users/{id}"));
-    // Promote: the user now has workspace scope at its next request.
+    // Promote (M5-3: an approved grant, here through the test helper;
+    // credential_lifecycle.rs covers the approval itself): the user has
+    // workspace scope at its next request.
     assert_eq!(status(&u, "GET", &fx.url("/api/users"), None).await, 403);
-    request(
-        &fx.admin,
-        "PATCH",
-        &set(u_id),
-        Some(json!({ "role": "admin" })),
-        200,
-    )
-    .await;
+    grant_admin(&fx.db_url, u_id).await;
     assert_eq!(status(&u, "GET", &fx.url("/api/users"), None).await, 200);
     // Not for yourself; unknown roles refused.
     let me: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
@@ -1336,11 +1331,17 @@ async fn workspace_role_changes_are_guarded() {
     );
     let admin = login(&fx.server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
     // The last usable emergency administrator stays while single sign-on is required.
-    sqlx::query("UPDATE users SET emergency_access = (id = $1)")
-        .bind(u_id)
-        .execute(&fx.db)
+    let mut tx = fx.db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query("UPDATE users SET emergency_access = (id = $1)")
+        .bind(u_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     // The admin's own session is a password one; only the policy row matters here.
     sqlx::query("UPDATE sso_policy SET mode = 'required', enforced_since = NOW()")
         .execute(&fx.db)
@@ -1379,7 +1380,8 @@ async fn workspace_role_changes_are_guarded() {
     assert_eq!(status(&u, "GET", &fx.url("/api/users"), None).await, 403);
     let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'admin.user.role.update' AND target_id = $1")
         .bind(u_id.to_string()).fetch_one(&fx.db).await.unwrap();
-    assert_eq!(audited, 2);
+    // The demotion (the promotion was a direct grant here).
+    assert_eq!(audited, 1);
 }
 
 /// A change committed while the request waits on a lock decides the request:
@@ -1930,12 +1932,13 @@ async fn writes_in_flight_recheck_permissions_at_commit() {
 
     // 3. A custom-role edit by a workspace admin being demoted.
     let target = fx.role("Narrow", &["audit.read"]).await;
+    // M5-3: a second administrator comes from an approved grant (helper).
     let a2 = request(
         &fx.admin,
         "POST",
         &fx.url("/api/users"),
         Some(
-            json!({ "name": "A2", "email": "a2@acme.test", "role": "admin",
+            json!({ "name": "A2", "email": "a2@acme.test", "role": "viewer",
                      "password": ADMIN_PASSWORD }),
         ),
         200,
@@ -1943,6 +1946,7 @@ async fn writes_in_flight_recheck_permissions_at_commit() {
     .await["id"]
         .as_i64()
         .unwrap();
+    grant_admin(&fx.db_url, a2).await;
     let a2_client = login(&fx.server, "a2@acme.test", ADMIN_PASSWORD).await;
     let code = race(
         &fx,

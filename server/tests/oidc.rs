@@ -22,7 +22,9 @@ mod mock_idp;
 
 use std::sync::atomic::Ordering;
 
-use common::{ADMIN_EMAIL, ADMIN_PASSWORD, Server, complete_setup, request, test_env};
+use common::{
+    ADMIN_EMAIL, ADMIN_PASSWORD, Server, baseline_server_bin, complete_setup, request, test_env,
+};
 use mock_idp::{
     CLIENT_ID, CLIENT_SECRET, Key, MockIdp, PUBLIC_URL, Signing, browser, finish, sign_in,
 };
@@ -1513,12 +1515,7 @@ async fn invalid_settings_stop_the_server() {
 #[tokio::test]
 async fn rollback_and_reupgrade_keep_sso_decisions() {
     let Some(env) = test_env() else { return };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     const ROTATED: &str = "rotated-secret-abcdefghijklmnopqrstuvwxyz-0123456789";

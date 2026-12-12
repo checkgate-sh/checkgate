@@ -539,12 +539,7 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
     let Some(env) = test_env() else {
         return;
     };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     let old = [(SERVER_BIN, Some(old_bin.as_str()))];
@@ -795,7 +790,9 @@ async fn group_grants_never_survive_a_rollback() {
     // Running it again changes nothing.
     run_rollback_script(&db, &[]).await.unwrap();
 
-    if let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") {
+    // No silent skip: with CHECKGATE_REQUIRE_BASELINE set, a missing
+    // binary fails here (common::baseline_server_bin).
+    if let Some(old_bin) = baseline_server_bin() {
         let old = [(SERVER_BIN, Some(old_bin.as_str()))];
         let server = Server::spawn(&url, &env.redis_url, &old).await;
         let ann_client = login(&server, "ann@acme.test", PASSWORD).await;

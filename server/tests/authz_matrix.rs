@@ -226,7 +226,86 @@ enum P {
     GroupEditor,
     GroupProjectAdmin,
     GroupEditorRw,
+    // M5: service-account tokens holding a role in the project. Not columns
+    // either: `service_accounts_answer_like_their_role_within_the_ceiling`
+    // compares each with the person's token of the same role and scope
+    // ([`SERVICE_TWINS`]).
+    SaViewerRw,
+    SaEditorRo,
+    SaEditorPropose,
+    SaEditorRw,
+    SaProjectAdminRw,
 }
+
+/// Service-account principals and the personal token of the same project
+/// role and scope each must answer like, except where a service account is
+/// refused on purpose ([`SERVICE_REFUSALS`]).
+const SERVICE_TWINS: [(P, P); 5] = [
+    (P::SaViewerRw, P::ViewerRw),
+    (P::SaEditorRo, P::EditorRo),
+    (P::SaEditorPropose, P::EditorPropose),
+    (P::SaEditorRw, P::EditorRw),
+    (P::SaProjectAdminRw, P::ProjectAdminRw),
+];
+
+/// Rows where a service account is refused (401, 403 or 404) although a
+/// person's token of the same role and scope is not (decision M5-1):
+/// `(row, reason)`. A service account is never allowed more than its twin
+/// anywhere.
+const SERVICE_REFUSALS: &[(&str, &str)] = &[
+    ("POST /api/tokens", PEOPLE_ONLY),
+    ("DELETE /api/tokens/{id} [editor's token]", PEOPLE_ONLY),
+    ("GET /api/account/sessions", PEOPLE_ONLY),
+    ("DELETE /api/account/sessions/{id}", PEOPLE_ONLY),
+    ("POST /api/account/sessions/revoke-all", PEOPLE_ONLY),
+    ("POST /api/account/password", PEOPLE_ONLY),
+    ("GET /api/account/identities", PEOPLE_ONLY),
+    ("POST /api/account/identities/link", PEOPLE_ONLY),
+    ("DELETE /api/account/identities/{id}", PEOPLE_ONLY),
+    ("POST /api/account/reauthenticate", PEOPLE_ONLY),
+    ("POST /api/account/reauthenticate/sso", PEOPLE_ONLY),
+    (
+        "POST /api/environments/{env_id}/change-requests/{id}/approve [others]",
+        NEVER_REVIEWS,
+    ),
+    (
+        "POST /api/environments/{env_id}/change-requests/{id}/reject [others]",
+        NEVER_REVIEWS,
+    ),
+    ("POST /api/projects/{id}/members", CEILING),
+    ("PATCH /api/projects/{id}/members/{user_id}", CEILING),
+    ("DELETE /api/projects/{id}/members/{user_id}", CEILING),
+    ("GET /api/projects/{id}/member-candidates", CEILING),
+    ("PUT /api/projects/{id}/groups/{group_id}", CEILING),
+    ("DELETE /api/projects/{id}/groups/{group_id}", CEILING),
+    ("GET /api/projects/{id}/group-candidates", CEILING),
+    ("GET /api/projects/{id}/access", CEILING),
+    ("PATCH /api/projects/{id}", CEILING),
+    ("DELETE /api/projects/{id}", CEILING),
+    ("POST /api/projects/{project_id}/environments", CEILING),
+    (
+        "DELETE /api/projects/{project_id}/environments/{env_id}",
+        CEILING,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/default",
+        CEILING,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/require-approval",
+        CEILING,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/protected",
+        CEILING,
+    ),
+    ("POST /api/projects/{project_id}/keys", CEILING),
+    ("DELETE /api/projects/{project_id}/keys/{id}", CEILING),
+];
+const PEOPLE_ONLY: &str = "a route for people (own tokens, My account): a service account has none";
+const NEVER_REVIEWS: &str = "a service account never approves or rejects a change request";
+const CEILING: &str =
+    "the service-account ceiling: no members, SDK keys, environments or project management";
 
 /// Group-derived principals and the direct-membership principal each must
 /// answer exactly like.
@@ -314,6 +393,11 @@ impl P {
             P::GroupEditor => "g_editor",
             P::GroupProjectAdmin => "g_padmin",
             P::GroupEditorRw => "g_ed_rw",
+            P::SaViewerRw => "sa_vw_rw",
+            P::SaEditorRo => "sa_ed_ro",
+            P::SaEditorPropose => "sa_ed_prop",
+            P::SaEditorRw => "sa_ed_rw",
+            P::SaProjectAdminRw => "sa_pa_rw",
         }
     }
 
@@ -522,6 +606,35 @@ const CASES: &[Case] = &[
     c("GET", "/sso-recovery-requests", Api),
     c("POST", "/sso-recovery-requests/{id}/approve", Api),
     c("POST", "/sso-recovery-requests/{id}/reject", Api),
+    // v0.3.0 M5: service accounts, administrator token revocation,
+    // two-person administrator grants (expected codes in ADDITIONS_FILE).
+    c("GET", "/service-accounts", Api),
+    c("POST", "/service-accounts", Api),
+    c("GET", "/service-accounts/{id}", Api),
+    c("PATCH", "/service-accounts/{id}", Api),
+    c("DELETE", "/service-accounts/{id}", Api),
+    c("POST", "/service-accounts/{id}/disable", Api),
+    c("POST", "/service-accounts/{id}/enable", Api),
+    c("PUT", "/service-accounts/{id}/projects/{project_id}", Api),
+    c(
+        "DELETE",
+        "/service-accounts/{id}/projects/{project_id}",
+        Api,
+    ),
+    c("POST", "/service-accounts/{id}/tokens", Api),
+    c("DELETE", "/service-accounts/{id}/tokens", Api),
+    c("DELETE", "/service-accounts/{id}/tokens/{token_id}", Api),
+    c(
+        "POST",
+        "/service-accounts/{id}/tokens/{token_id}/rotate",
+        Api,
+    ),
+    c("GET", "/users/{id}/tokens", Api),
+    c("DELETE", "/users/{id}/tokens", Api),
+    c("DELETE", "/users/{id}/tokens/{token_id}", Api),
+    c("GET", "/admin-grant-requests", Api),
+    c("POST", "/admin-grant-requests/{id}/approve", Api),
+    c("POST", "/admin-grant-requests/{id}/reject", Api),
     // Projects, members, environments, SDK keys.
     c("GET", "/projects", Api),
     c("POST", "/projects", Api),
@@ -765,6 +878,10 @@ const UNSCANNED_ROUTER_FORMS: &[(&str, &str, usize, &str)] = &[
     ("main.rs", ".fallback_service(", 1, "dashboard static files"),
     // tower-http's ServeDir falling back to index.html (same dashboard).
     ("main.rs", ".fallback(", 1, "dashboard SPA index"),
+    // M5: `require_person` on the self-service routes (own tokens, My
+    // account). A middleware on routes the scanner already sees; it serves
+    // nothing itself.
+    ("api.rs", ".route_layer(", 1, "people-only guard (M5)"),
 ];
 
 #[test]
@@ -1013,12 +1130,14 @@ fn id_of(v: &Value) -> String {
 }
 
 async fn fixture(name: &str) -> Option<Fx> {
-    fixture_with(name, false).await
+    fixture_with(name, false, false).await
 }
 
 /// `with_groups`: also the group-derived principals (M4). Only for the
 /// twin test: their accounts would change the recorded `GET /users` count.
-async fn fixture_with(name: &str, with_groups: bool) -> Option<Fx> {
+/// `with_services`: also the service-account principals (M5), for their
+/// twin test only.
+async fn fixture_with(name: &str, with_groups: bool, with_services: bool) -> Option<Fx> {
     let env = test_env()?;
     let db = env.fresh_database(name).await;
     let server = Server::spawn(
@@ -1101,7 +1220,9 @@ async fn fixture_with(name: &str, with_groups: bool) -> Option<Fx> {
 
     // The admin's password differs from PASSWORD; give the matrix its own
     // admin session through a second workspace admin.
-    let admin2 = create_user(&admin, &server, "admin2@acme.test", "admin").await;
+    // M5-3: the second administrator comes from an approved grant.
+    let admin2 = create_user(&admin, &server, "admin2@acme.test", "viewer").await;
+    grant_admin(&db, admin2).await;
     let viewer = create_user(&admin, &server, "viewer@acme.test", "viewer").await;
     let outsider = create_user(&admin, &server, "outsider@acme.test", "viewer").await;
     create_user(&admin, &server, "wseditor@acme.test", "editor").await;
@@ -1204,6 +1325,50 @@ async fn fixture_with(name: &str, with_groups: bool) -> Option<Fx> {
             bearer_client(&mint(&geditor_self, &server, "read_write").await),
         );
     }
+    if with_services {
+        // One service account per twin, holding the twin's role in the
+        // project, with a token of the twin's scope. Made from a fresh
+        // administrator sign-in (grants and tokens need a recent one).
+        let fresh_admin = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+        for (p, role, scope) in [
+            (P::SaViewerRw, "viewer", "read_write"),
+            (P::SaEditorRo, "editor", "read_only"),
+            (P::SaEditorPropose, "editor", "propose"),
+            (P::SaEditorRw, "editor", "read_write"),
+            (P::SaProjectAdminRw, "admin", "read_write"),
+        ] {
+            let sa = id_of(
+                &request(
+                    &fresh_admin,
+                    "POST",
+                    &server.url("/api/service-accounts"),
+                    Some(json!({ "name": format!("matrix {}", p.name()) })),
+                    201,
+                )
+                .await,
+            );
+            request(
+                &fresh_admin,
+                "PUT",
+                &server.url(&format!("/api/service-accounts/{sa}/projects/{project}")),
+                Some(json!({ "role": role })),
+                200,
+            )
+            .await;
+            let token = request(
+                &fresh_admin,
+                "POST",
+                &server.url(&format!("/api/service-accounts/{sa}/tokens")),
+                Some(json!({ "name": "matrix", "scope": scope, "expires_in_days": 1 })),
+                201,
+            )
+            .await["token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            principals.insert(p, bearer_client(&token));
+        }
+    }
 
     // Shared read targets.
     let flags = format!("/api/environments/{env_id}/flags");
@@ -1299,6 +1464,58 @@ impl Fx {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), want, "PUT {path}");
+    }
+
+    /// A new service account (M5), with optionally a project role and a
+    /// token, made from a fresh administrator sign-in. Returns its id and
+    /// the token's id.
+    async fn fresh_service_account(
+        &self,
+        n: u32,
+        grant: bool,
+        token: bool,
+    ) -> (String, Option<String>) {
+        let admin = login(&self.server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+        let sa = id_of(
+            &request(
+                &admin,
+                "POST",
+                &self.server.url("/api/service-accounts"),
+                Some(json!({ "name": format!("Target service {n}") })),
+                201,
+            )
+            .await,
+        );
+        if grant {
+            request(
+                &admin,
+                "PUT",
+                &self.server.url(&format!(
+                    "/api/service-accounts/{sa}/projects/{}",
+                    self.project
+                )),
+                Some(json!({ "role": "viewer" })),
+                200,
+            )
+            .await;
+        }
+        let token = if token {
+            Some(id_of(
+                &request(
+                    &admin,
+                    "POST",
+                    &self
+                        .server
+                        .url(&format!("/api/service-accounts/{sa}/tokens")),
+                    Some(json!({ "name": "t", "scope": "read_only", "expires_in_days": 1 })),
+                    201,
+                )
+                .await,
+            ))
+        } else {
+            None
+        };
+        (sa, token)
     }
 
     /// A new group (M4), made by the workspace admin.
@@ -1701,6 +1918,88 @@ impl Fx {
                 params.push(("{id}", "999999".to_string()));
                 None
             }
+            // M5. Service accounts: workspace-admin only; grants, tokens and
+            // reactivation need a recent sign-in (fresh session).
+            ("POST", "/service-accounts", _) => Some(json!({ "name": format!("Service {n}") })),
+            (
+                _,
+                "/service-accounts/{id}"
+                | "/service-accounts/{id}/disable"
+                | "/service-accounts/{id}/enable",
+                _,
+            ) => {
+                if p.is_session() && case.method != "GET" {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                let (sa, _) = self.fresh_service_account(n, false, false).await;
+                if case.route.ends_with("/enable") {
+                    self.post(&format!("/api/service-accounts/{sa}/disable"), json!({}))
+                        .await;
+                }
+                params.push(("{id}", sa));
+                (case.method == "PATCH").then(|| json!({ "description": "changed" }))
+            }
+            (_, "/service-accounts/{id}/projects/{project_id}", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                let (sa, _) = self
+                    .fresh_service_account(n, case.method == "DELETE", false)
+                    .await;
+                params.push(("{id}", sa));
+                (case.method == "PUT").then(|| json!({ "role": "viewer" }))
+            }
+            (
+                _,
+                "/service-accounts/{id}/tokens"
+                | "/service-accounts/{id}/tokens/{token_id}"
+                | "/service-accounts/{id}/tokens/{token_id}/rotate",
+                _,
+            ) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                let creates = case.method == "POST" && case.route.ends_with("/tokens");
+                let (sa, token) = self.fresh_service_account(n, false, !creates).await;
+                params.push(("{id}", sa));
+                if let Some(token) = token {
+                    params.push(("{token_id}", token));
+                }
+                match (case.method, case.route.ends_with("/rotate")) {
+                    ("POST", true) => Some(json!({})),
+                    ("POST", false) => {
+                        Some(json!({ "name": "t", "scope": "read_only", "expires_in_days": 1 }))
+                    }
+                    _ => None,
+                }
+            }
+            (_, "/users/{id}/tokens" | "/users/{id}/tokens/{token_id}", _) => {
+                let user = self.fresh_user(n).await;
+                let owner = login(&self.server, &format!("target{n}@acme.test"), PASSWORD).await;
+                let token = request(
+                    &owner,
+                    "POST",
+                    &self.server.url("/api/tokens"),
+                    Some(json!({ "name": format!("victim{n}"), "scope": "read_only" })),
+                    200,
+                )
+                .await;
+                params.push(("{id}", user));
+                params.push(("{token_id}", id_of(&token)));
+                None
+            }
+            ("GET", "/admin-grant-requests", _) => None,
+            (
+                "POST",
+                "/admin-grant-requests/{id}/approve" | "/admin-grant-requests/{id}/reject",
+                _,
+            ) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                params.push(("{id}", "999999".to_string()));
+                None
+            }
             ("GET", "/projects/{id}" | "/projects/{id}/members", _) => {
                 params.push(("{id}", self.project.clone()));
                 None
@@ -2009,6 +2308,9 @@ const COUNTED: &[&str] = &[
     "/projects",
     "/projects/{id}/members",
     "/groups",
+    "/service-accounts",
+    "/users/{id}/tokens",
+    "/admin-grant-requests",
     "/projects/{id}/groups",
     "/projects/{id}/access",
     "/projects/{project_id}/environments",
@@ -2247,7 +2549,7 @@ async fn authorization_matches_v0_2_1() {
 /// too. The only differences are listed in [`GROUP_DIFFERENCES`].
 #[tokio::test]
 async fn group_grants_answer_like_direct_roles() {
-    let Some(fx) = fixture_with("cg_authz_matrix_groups", true).await else {
+    let Some(fx) = fixture_with("cg_authz_matrix_groups", true, false).await else {
         return;
     };
     let mut n = 0_u32;
@@ -2300,6 +2602,98 @@ async fn group_grants_answer_like_direct_roles() {
     assert!(
         differences.is_empty(),
         "group-derived access differs from the same role given directly:\n{}",
+        differences.join("\n")
+    );
+}
+
+/// M5: a service account holding a project role answers every route like a
+/// person's token of the same role and scope, except where it is refused on
+/// purpose ([`SERVICE_REFUSALS`]: people-only routes, reviews, the
+/// ceiling). It is never allowed more than its twin. Fresh targets per cell,
+/// so list counts compare too.
+#[tokio::test]
+async fn service_accounts_answer_like_their_role_within_the_ceiling() {
+    let Some(fx) = fixture_with("cg_authz_matrix_services", false, true).await else {
+        return;
+    };
+    let refused = |cell: &str| {
+        let status = cell.split('#').next().unwrap_or(cell);
+        ["401", "403", "404"].contains(&status)
+    };
+    let mut n = 0_u32;
+    let mut compared = 0_usize;
+    let mut differences = Vec::new();
+    let mut must_refuse_seen = BTreeSet::new();
+    for case in CASES {
+        let row = case.row();
+        let reason = SERVICE_REFUSALS
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, why)| *why);
+        for (service, person) in SERVICE_TWINS {
+            let mut cells = Vec::with_capacity(2);
+            for p in [person, service] {
+                n += 1;
+                let cell = match fx.prepare(case, p, n).await {
+                    Some((path, body, client)) => {
+                        let client = client.as_ref().unwrap_or(&fx.principals[&p]);
+                        call(&fx, client, case, &path, body).await
+                    }
+                    None => "-".to_string(),
+                };
+                cells.push(cell);
+            }
+            if cells.contains(&"-".to_string()) {
+                continue;
+            }
+            compared += 1;
+            let (person_cell, service_cell) = (&cells[0], &cells[1]);
+            if reason.is_some() {
+                must_refuse_seen.insert(row.clone());
+                if !refused(service_cell) {
+                    differences.push(format!(
+                        "{row}: {} must be refused ({}) but answered {service_cell}",
+                        service.name(),
+                        reason.unwrap_or_default()
+                    ));
+                }
+                continue;
+            }
+            let status_only = |c: &str| c.split('#').next().unwrap_or(c).to_string();
+            let differs = if OWN_ITEM_LISTS.contains(&row.as_str()) {
+                status_only(person_cell) != status_only(service_cell)
+            } else {
+                person_cell != service_cell
+            };
+            if differs {
+                differences.push(format!(
+                    "{row}: {} {person_cell} but {} {service_cell}",
+                    person.name(),
+                    service.name()
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "service twins: {compared} cell pairs compared, {} differences",
+        differences.len()
+    );
+    assert!(compared > 400, "too few comparisons: {compared}");
+    for d in &differences {
+        eprintln!("service twin difference: {d}");
+    }
+    let unseen: Vec<&str> = SERVICE_REFUSALS
+        .iter()
+        .map(|(r, _)| *r)
+        .filter(|r| !must_refuse_seen.contains(*r))
+        .collect();
+    assert!(
+        unseen.is_empty(),
+        "SERVICE_REFUSALS names unknown rows: {unseen:?}"
+    );
+    assert!(
+        differences.is_empty(),
+        "service-account access differs from the same role given to a person:\n{}",
         differences.join("\n")
     );
 }
