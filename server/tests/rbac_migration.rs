@@ -259,6 +259,281 @@ async fn upgrade_keeps_effective_rights() {
     );
 }
 
+async fn create_role(
+    admin: &reqwest::Client,
+    server: &Server,
+    name: &str,
+    permission: &str,
+) -> i64 {
+    request(
+        admin,
+        "POST",
+        &server.url("/api/roles"),
+        Some(json!({ "name": name, "permissions": [permission] })),
+        201,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap()
+}
+
+/// Pending scheduled changes in the order they were scheduled.
+async fn pending_changes(db: &sqlx::PgPool, table: &str) -> Vec<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT patch->>'description' FROM {table} WHERE executed_at IS NULL ORDER BY created_at"
+    ))
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// M3-F: the rollback never gives anyone more than 0.3.0 did.
+///
+/// - A custom role reads as `viewer` in 0.2.1, and a 0.2.1 viewer reads the
+///   project and its audit log: a member whose custom role lacks
+///   `audit.read` or `project.read` is removed (copied to
+///   `rollback_parked_project_members`) instead.
+/// - 0.2.1 runs every due scheduled change outside approval environments:
+///   the ones 0.3.0 holds (an author who lost the permission, no author in
+///   a protected environment) are moved to `rollback_parked_scheduled_changes`.
+/// - The legacy-writer trigger remaps a write that leaves the label
+///   unchanged (review F6).
+#[tokio::test]
+async fn rollback_never_widens_access() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let url = env.fresh_database("cg_m036_widen").await;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let server = Server::spawn(&url, &env.redis_url, &[]).await;
+    let (admin, _, prod) = complete_setup(&server).await;
+    let project = request(&admin, "GET", &server.url("/api/projects"), None, 200).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut envs = Vec::new();
+    for slug in ["widen-staging", "widen-approval"] {
+        envs.push(
+            request(
+                &admin,
+                "POST",
+                &server.url(&format!("/api/projects/{project}/environments")),
+                Some(json!({ "name": slug, "slug": slug })),
+                200,
+            )
+            .await["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let (staging, approval) = (envs[0].clone(), envs[1].clone());
+    for env in [&staging, &approval, &prod] {
+        request(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/environments/{env}/flags")),
+            Some(
+                json!({ "key": "held", "is_enabled": false, "rollout_percentage": 0, "rules": [] }),
+            ),
+            200,
+        )
+        .await;
+    }
+    let no_audit = create_role(&admin, &server, "Writer without audit", "flag.write").await;
+    let with_audit = create_role(&admin, &server, "Reader with audit", "audit.read").await;
+    // Stored without project.read (a database write): 0.3.0 reads it as empty.
+    let unreadable = create_role(&admin, &server, "Unreadable", "audit.read").await;
+    let members = [
+        ("no-audit@acme.test", json!({ "role_id": no_audit })),
+        ("with-audit@acme.test", json!({ "role_id": with_audit })),
+        ("writer@acme.test", json!({ "role": "editor" })),
+        ("demoted@acme.test", json!({ "role": "editor" })),
+        ("legacy-custom@acme.test", json!({ "role_id": with_audit })),
+        ("legacy-padmin@acme.test", json!({ "role": "admin" })),
+        ("unreadable@acme.test", json!({ "role_id": unreadable })),
+    ];
+    let mut ids = Vec::new();
+    for (email, role) in &members {
+        let id = create_user(&admin, &server, email).await;
+        let mut body = role.clone();
+        body["user_id"] = json!(id);
+        request(
+            &admin,
+            "POST",
+            &server.url(&format!("/api/projects/{project}/members")),
+            Some(body),
+            200,
+        )
+        .await;
+        ids.push(id);
+    }
+    let [
+        no_audit_user,
+        with_audit_user,
+        _writer,
+        demoted,
+        legacy_custom,
+        legacy_padmin,
+        unreadable_user,
+    ]: [i64; 7] = ids.try_into().unwrap();
+    sqlx::query("UPDATE roles SET permissions = ARRAY['audit.read'] WHERE id = $1")
+        .bind(unreadable)
+        .execute(&db)
+        .await
+        .unwrap();
+    // 0.3.0's own write keeps the custom role behind the `viewer` label.
+    assert_eq!(
+        membership(&db, &project, legacy_custom).await,
+        ("viewer".into(), None)
+    );
+
+    // Unchanged-label writes by an older binary follow the label (F6).
+    sqlx::query("UPDATE project_members SET role = role WHERE user_id = ANY($1)")
+        .bind(vec![legacy_custom, legacy_padmin])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        membership(&db, &project, legacy_custom).await,
+        ("viewer".into(), Some("viewer".into())),
+        "a legacy write of the unchanged label 'viewer' means viewer"
+    );
+    assert_eq!(
+        membership(&db, &project, legacy_padmin).await,
+        ("editor".into(), Some("editor".into())),
+        "a legacy write of 'admin' means a 0.2.x admin: an editor"
+    );
+
+    // Scheduled changes, oldest first.
+    for (who, env) in [
+        ("writer@acme.test", &staging),
+        ("demoted@acme.test", &staging),
+        ("writer@acme.test", &approval),
+    ] {
+        let client = login(&server, who, PASSWORD).await;
+        request(
+            &client,
+            "POST",
+            &server.url(&format!(
+                "/api/environments/{env}/flags/held/scheduled-changes"
+            )),
+            Some(json!({ "scheduled_at": "2099-01-01T00:00:00Z",
+                         "patch": { "description": who } })),
+            200,
+        )
+        .await;
+    }
+    for (env, label) in [
+        (&staging, "legacy-unprotected"),
+        (&prod, "legacy-protected"),
+    ] {
+        sqlx::query(
+            "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch) \
+             VALUES ($1::uuid, 'held', '2099-01-01T00:00:00Z', jsonb_build_object('description', $2::text))",
+        )
+        .bind(env)
+        .bind(label)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    // An executed change is history: never moved.
+    sqlx::query(
+        "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch, executed_at) \
+         VALUES ($1::uuid, 'held', NOW(), '{\"description\":\"done\"}', NOW())",
+    )
+    .bind(&approval)
+    .execute(&db)
+    .await
+    .unwrap();
+    request(
+        &admin,
+        "PATCH",
+        &server.url(&format!("/api/projects/{project}/members/{demoted}")),
+        Some(json!({ "role": "viewer" })),
+        204,
+    )
+    .await;
+    for (path, body) in [
+        (
+            format!("/api/projects/{project}/environments/{approval}/require-approval"),
+            json!({ "require_approval": true }),
+        ),
+        (
+            format!("/api/projects/{project}/environments/{prod}/protected"),
+            json!({ "protected": true }),
+        ),
+    ] {
+        request(&admin, "POST", &server.url(&path), Some(body), 200).await;
+    }
+    drop(server);
+
+    run_rollback_script(&db, &["environment_protection_dropped"])
+        .await
+        .unwrap();
+
+    // Memberships: the custom role without audit.read is gone and recorded;
+    // the one with it reads as a viewer.
+    let remaining: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM project_members WHERE project_id = $1::uuid AND user_id = ANY($2)",
+    )
+    .bind(&project)
+    .bind(vec![no_audit_user, with_audit_user, unreadable_user])
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(remaining, vec![with_audit_user]);
+    assert_eq!(
+        membership(&db, &project, with_audit_user).await,
+        ("viewer".into(), None)
+    );
+    let parked: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT user_id, role_name FROM rollback_parked_project_members ORDER BY user_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        parked,
+        vec![
+            (no_audit_user, "Writer without audit".into()),
+            (unreadable_user, "Unreadable".into())
+        ]
+    );
+
+    // Scheduled changes 0.2.1 would run are only those 0.3.0 runs. The one
+    // in the approval environment stays: 0.2.1 holds it too.
+    assert_eq!(
+        pending_changes(&db, "scheduled_changes").await,
+        vec!["writer@acme.test", "writer@acme.test", "legacy-unprotected"]
+    );
+    assert_eq!(
+        pending_changes(&db, "rollback_parked_scheduled_changes").await,
+        vec!["demoted@acme.test", "legacy-protected"]
+    );
+    let executed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE executed_at IS NOT NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(executed, 1);
+
+    // A second run (036 no longer recorded) changes nothing.
+    run_rollback_script(&db, &["environment_protection_dropped"])
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_changes(&db, "scheduled_changes").await,
+        vec!["writer@acme.test", "writer@acme.test", "legacy-unprotected"]
+    );
+    let parked: i64 = sqlx::query_scalar("SELECT count(*) FROM rollback_parked_project_members")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(parked, 2);
+}
+
 #[tokio::test]
 async fn rollback_and_reupgrade_with_v0_2_1() {
     let Some(env) = test_env() else {

@@ -779,6 +779,23 @@ The script keeps disabled accounts unable to sign in or use their tokens
 under 0.2.1, and removes the 0.3.0 migration records. Starting 0.3.0 again
 restores those accounts as they were (still disabled).
 
+**Roles and rollback.** 0.2.1 knows only viewer, editor and admin, so the
+script never leaves anyone with more than 0.3.0 gave them:
+
+- Project admins from before the upgrade get their 0.2.1 `admin` label back
+  (an editor's rights). Members with a custom role become **viewers**. A
+  0.2.1 viewer can read the audit log, so a member whose custom role does not
+  include `audit.read` is **removed from the project** instead. They are
+  listed in `rollback_parked_project_members`.
+- 0.2.1 runs every scheduled change when it is due. Pending changes that
+  0.3.0 was holding (approval required, the author no longer allowed to
+  change flags there, or no recorded author in a protected environment) are
+  moved to `rollback_parked_scheduled_changes`. They are not applied.
+- While an environment is protected, the script stops unless you add
+  `-c "SET checkgate.environment_protection_dropped = 'yes'"`.
+- Starting 0.3.0 again maps every role from its 0.2.1 label (an `admin`
+  becomes an editor). Give Project admin and custom roles again.
+
 **Single sign-on and rollback.** 0.2.1 has no single sign-on: people sign in
 with their passwords. The rollback script keeps provider settings, linked
 identities and the encrypted client secrets; starting 0.3.0 again restores
