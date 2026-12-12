@@ -325,6 +325,31 @@ async fn audit_role(
     .map_err(internal("Failed to audit role change"))
 }
 
+/// The caller is still an enabled workspace admin at commit time. A
+/// concurrent demotion or disable of the caller waits for this transaction or
+/// is seen here, so a role cannot be widened by someone who just lost the
+/// right to (M3-F). Lock order: users → roles (as membership changes).
+async fn lock_caller(tx: &mut sqlx::PgTransaction<'_>, user_id: i64) -> Result<(), ApiError> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal("Failed to lock the caller"))?;
+    if role.is_some_and(|r| {
+        crate::authz::WorkspaceRole::from_stored(&r) == crate::authz::WorkspaceRole::Admin
+    }) {
+        Ok(())
+    } else {
+        Err(fail(
+            StatusCode::FORBIDDEN,
+            "Only workspace administrators can change roles.",
+            "forbidden",
+        ))
+    }
+}
+
 /// Inserts a custom role under the count limit.
 async fn insert_role(
     tx: &mut sqlx::PgTransaction<'_>,
@@ -385,6 +410,7 @@ async fn create_role(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    lock_caller(&mut tx, claims.user_id).await?;
     let role = insert_role(&mut tx, &name, &description, permissions).await?;
     audit_role(
         &mut tx,
@@ -421,6 +447,7 @@ async fn duplicate_role(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    lock_caller(&mut tx, claims.user_id).await?;
     let source = sqlx::query(
         "SELECT builtin_key, name, description, permissions FROM roles WHERE id = $1 FOR SHARE",
     )
@@ -514,6 +541,7 @@ async fn update_role(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    lock_caller(&mut tx, claims.user_id).await?;
     let before = row_to_role(&lock_custom(&mut tx, id).await?, true);
     sqlx::query(
         "UPDATE roles SET name = COALESCE($2, name), description = COALESCE($3, description), \
@@ -573,6 +601,7 @@ async fn delete_role(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    lock_caller(&mut tx, claims.user_id).await?;
     let role = row_to_role(&lock_custom(&mut tx, id).await?, true);
     // The role row is locked: no assignment can be added (it takes the row
     // FOR SHARE) before this commits. ON DELETE RESTRICT backs it up.

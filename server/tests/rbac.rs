@@ -1722,3 +1722,243 @@ async fn delegated_administration_cannot_bypass_controls() {
         403
     );
 }
+
+/// M3-F (review F12): the project list, streams and SDK health decide
+/// readability the way every other read does (`project.read` of the
+/// membership's role). A membership whose custom role lost `project.read`
+/// (only possible by writing the database) lists, streams and shows nothing.
+#[tokio::test]
+async fn membership_reads_need_project_read_everywhere() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let db_url = env.fresh_database("cg_m3f_reads").await;
+    let db = sqlx::PgPool::connect(&db_url).await.unwrap();
+    let server = Server::spawn(&db_url, &env.redis_url, &[]).await;
+    let (admin, sdk_key, prod) = complete_setup(&server).await;
+    let project = request(&admin, "GET", &server.url("/api/projects"), None, 200).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let role = request(
+        &admin,
+        "POST",
+        &server.url("/api/roles"),
+        Some(json!({ "name": "Auditor", "permissions": ["audit.read"] })),
+        201,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let user = request(
+        &admin,
+        "POST",
+        &server.url("/api/users"),
+        Some(
+            json!({ "name": "R", "email": "reader@acme.test", "role": "viewer",
+                     "password": ADMIN_PASSWORD }),
+        ),
+        200,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    request(
+        &admin,
+        "POST",
+        &server.url(&format!("/api/projects/{project}/members")),
+        Some(json!({ "user_id": user, "role_id": role })),
+        200,
+    )
+    .await;
+    let reader = login(&server, "reader@acme.test", ADMIN_PASSWORD).await;
+    // An SDK stream gives the health view something to show.
+    let sdk_stream = bearer_client(&sdk_key)
+        .get(server.url("/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sdk_stream.status(), 200);
+    let health = || async {
+        request(
+            &reader,
+            "GET",
+            &server.url("/api/health/environments"),
+            None,
+            200,
+        )
+        .await
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while health().await.as_array().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SDK stream never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(health().await[0]["environment_id"], prod.as_str());
+    let projects = request(&reader, "GET", &server.url("/api/projects"), None, 200).await;
+    assert_eq!(projects.as_array().unwrap().len(), 1);
+    let stream = reader.get(server.url("/stream")).send().await.unwrap();
+    assert_eq!(stream.status(), 200);
+    drop(stream);
+
+    sqlx::query("UPDATE roles SET permissions = ARRAY['audit.read'] WHERE id = $1")
+        .bind(role)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let projects = request(&reader, "GET", &server.url("/api/projects"), None, 200).await;
+    assert_eq!(
+        projects,
+        json!([]),
+        "the project list agrees with env_access"
+    );
+    assert_eq!(
+        reader
+            .get(server.url("/stream"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "no readable project: no stream"
+    );
+    assert_eq!(health().await, json!([]), "SDK health shows nothing");
+    assert_eq!(
+        status(
+            &reader,
+            "GET",
+            &server.url(&format!("/api/environments/{prod}/flags")),
+            None
+        )
+        .await,
+        403
+    );
+    drop(sdk_stream);
+}
+
+/// M3-F (independent review): flag and segment writes, and custom-role
+/// edits, re-read the caller's permissions under lock before they commit. A
+/// demotion that commits while the write is in flight decides it; before,
+/// these writes used permissions read before their transaction.
+#[tokio::test]
+async fn writes_in_flight_recheck_permissions_at_commit() {
+    let Some(fx) = fixture("cg_m3f_inflight").await else {
+        return;
+    };
+    let viewer_role: i64 = sqlx::query_scalar("SELECT id FROM roles WHERE builtin_key = 'viewer'")
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    let s = fx.staging.clone();
+    fx.flag(&s, "inflight").await;
+
+    // A demotion holds the membership row while each write is sent; it
+    // commits after the write has passed its entry check.
+    async fn race(
+        fx: &Fx,
+        lock_sql: &str,
+        bind: i64,
+        client: &reqwest::Client,
+        method: &'static str,
+        url: String,
+        body: Value,
+    ) -> u16 {
+        let mut tx = fx.db.begin().await.unwrap();
+        sqlx::query(lock_sql)
+            .bind(bind)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let pending = tokio::spawn({
+            let client = client.clone();
+            async move { status(&client, method, &url, Some(body)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+        pending.await.unwrap()
+    }
+    let demote = format!(
+        "UPDATE project_members SET role = 'viewer', role_id = {viewer_role} \
+         WHERE user_id = $1"
+    );
+
+    // 1. Flag patch by an editor being demoted.
+    let (e_id, e) = fx.user("e@acme.test").await;
+    fx.assign_builtin(&fx.project, e_id, "editor").await;
+    let code = race(
+        &fx,
+        &demote,
+        e_id,
+        &e,
+        "PATCH",
+        fx.url(&format!("/api/environments/{s}/flags/inflight")),
+        json!({ "description": "after demotion" }),
+    )
+    .await;
+    assert_eq!(code, 403, "the demotion committed first decides the patch");
+    let description: Option<String> = sqlx::query_scalar(
+        "SELECT data->>'description' FROM flags WHERE key = 'inflight' AND environment_id = $1::uuid",
+    )
+    .bind(&s)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_ne!(description.as_deref(), Some("after demotion"));
+
+    // 2. Segment create by a segment writer being demoted.
+    let seg_role = fx.role("Segment writer", &["segment.write"]).await;
+    let (g_id, g) = fx.user("g@acme.test").await;
+    fx.assign(&fx.project, g_id, seg_role).await;
+    let code = race(
+        &fx,
+        &demote,
+        g_id,
+        &g,
+        "POST",
+        fx.url(&format!("/api/environments/{s}/segments")),
+        json!({ "key": "raced-segment", "name": "Raced", "rules": [] }),
+    )
+    .await;
+    assert_eq!(
+        code, 403,
+        "the demotion committed first decides the segment write"
+    );
+
+    // 3. A custom-role edit by a workspace admin being demoted.
+    let target = fx.role("Narrow", &["audit.read"]).await;
+    let a2 = request(
+        &fx.admin,
+        "POST",
+        &fx.url("/api/users"),
+        Some(
+            json!({ "name": "A2", "email": "a2@acme.test", "role": "admin",
+                     "password": ADMIN_PASSWORD }),
+        ),
+        200,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let a2_client = login(&fx.server, "a2@acme.test", ADMIN_PASSWORD).await;
+    let code = race(
+        &fx,
+        "UPDATE users SET role = 'editor' WHERE id = $1",
+        a2,
+        &a2_client,
+        "PATCH",
+        fx.url(&format!("/api/roles/{target}")),
+        json!({ "permissions": ["audit.read", "flag.write", "project.manage"] }),
+    )
+    .await;
+    assert_eq!(code, 403, "a demoted admin cannot widen a role");
+    let stored: Vec<String> = sqlx::query_scalar("SELECT permissions FROM roles WHERE id = $1")
+        .bind(target)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert!(!stored.iter().any(|p| p == "project.manage"), "{stored:?}");
+}
