@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Smaller server binary.** The image's server is built with a new
+  `release-server` profile (thin LTO, one codegen unit): about 12 MB
+  stripped, smaller than 0.2.1 despite single sign-on and roles. To build
+  it from source: `cargo build --profile release-server -p server --bin
+  server` (output in `target/release-server/`). Other crates keep the
+  default `release` profile.
+
 ### Added
 
 - **Roles and permissions.** Every request is checked against a fixed

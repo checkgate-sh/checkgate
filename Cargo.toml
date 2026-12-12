@@ -43,3 +43,18 @@ cast_possible_wrap = "deny"
 mem_forget = "deny"
 todo = "deny"
 dbg_macro = "deny"
+
+# ---------------------------------------------------------------------------
+# The shipped server binary (Dockerfile; measured by .github/workflows/
+# binary-size.yml against release gate G3). Thin LTO with one codegen unit
+# lets the linker drop and merge code across crates: the v0.3.0 server is
+# smaller than v0.2.1 was with the default profile (M3-F measured -7.9 %
+# instead of +17 %). Release builds take longer. Every other crate (SDK
+# native builds, tests, benchmarks) keeps the default `release` profile.
+# Build with `cargo build --profile release-server -p server --bin server`;
+# the binary is target/release-server/server.
+# ---------------------------------------------------------------------------
+[profile.release-server]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
