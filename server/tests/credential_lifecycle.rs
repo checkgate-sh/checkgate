@@ -814,6 +814,11 @@ async fn emergency_access_does_not_revive_refused_tokens() {
     grant_admin(&url, ann).await;
     let ann_client = login(&a, "ann@acme.test", ADMIN_PASSWORD).await;
     let token = pat(&ann_client, &a, "read_only").await;
+    // The setup admin asks; Ann cannot approve her own: a third, tenured
+    // administrator approves.
+    let cy = user(&admin, &a, "cy@acme.test").await;
+    grant_admin(&url, cy).await;
+    let cy_client = login(&a, "cy@acme.test", ADMIN_PASSWORD).await;
     // Enforcement on for 60 days; Ann never signed in through single sign-on.
     sqlx::query(
         "UPDATE sso_policy SET mode = 'required', enforced_since = NOW() - interval '60 days', \
@@ -822,11 +827,6 @@ async fn emergency_access_does_not_revive_refused_tokens() {
     .execute(&db)
     .await
     .unwrap();
-    // The setup admin asks; Ann cannot approve her own: a third, tenured
-    // administrator approves.
-    let cy = user(&admin, &a, "cy@acme.test").await;
-    grant_admin(&url, cy).await;
-    let cy_client = login(&a, "cy@acme.test", ADMIN_PASSWORD).await;
     let (s, out) = send(
         &admin,
         "PUT",

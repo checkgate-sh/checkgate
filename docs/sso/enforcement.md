@@ -83,6 +83,14 @@ the **last** usable emergency administrator while single sign-on is required.
 It also refuses to turn off or delete the last verified provider, or change
 what decides identity on it, while enforcement is on.
 
+Giving emergency access needs a **second administrator's approval**
+<Since v="0.3.0" /> (see [Roles and permissions](/guide/roles-and-permissions)).
+In a workspace with a single administrator, nobody can approve: the server
+operator starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, the
+administrator gives themselves emergency access (or adds a second
+administrator), and the operator removes the variable. Requiring single
+sign-on needs a usable emergency administrator, so plan this step first.
+
 ## Sensitive changes need a recent sign-in
 
 Changing the policy, emergency access, invites, or provider settings needs a

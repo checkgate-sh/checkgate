@@ -49,6 +49,11 @@ fn sso_env() -> Vec<(&'static str, Option<&'static str>)> {
         ("CHECKGATE_SECRET_KEY", Some(SECRET_KEY)),
         ("RATE_LIMIT_AUTH_PER_MINUTE", Some("10000")),
         ("RATE_LIMIT_API_PER_MINUTE", Some("100000")),
+        // M5-3: these tests start from a single administrator who gives
+        // emergency access (to themselves, or to the administrators they
+        // add): the operator's bootstrap path. Two-person grants are tested
+        // in credential_lifecycle.rs.
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
     ]
 }
 
@@ -230,6 +235,22 @@ fn rsa_signing(idp: &MockIdp) {
 
 /// Admin linked, provider verified, admin has emergency access: enforcement
 /// can be turned on.
+/// Emergency access as an approved two-person grant would give it (M5-3).
+async fn approved_emergency(w: &World, user: i64) {
+    let pool = db(w).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET emergency_access = true WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 async fn make_ready(w: &World) {
     link(&w.admin, &w.server).await;
     let preview = test_sign_in(&w.admin, w).await;
@@ -735,12 +756,33 @@ async fn enforcement_end_to_end() {
             .0,
         401
     );
+    // M5: a token refused once stays refused, even when the limit no longer
+    // applies (here: enforcement restarted now).
     sqlx::query("UPDATE sso_policy SET enforced_since = NOW()")
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(
         status(&pat, "GET", &w.server.url("/api/tokens"), None)
+            .await
+            .0,
+        401
+    );
+    // Inactivity, on a new token.
+    let fresh = common::bearer_client(
+        request(
+            &w.admin,
+            "POST",
+            &w.server.url("/api/tokens"),
+            Some(json!({ "name": "fresh", "scope": "read_only" })),
+            200,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        status(&fresh, "GET", &w.server.url("/api/tokens"), None)
             .await
             .0,
         200
@@ -750,7 +792,7 @@ async fn enforcement_end_to_end() {
         .await
         .unwrap();
     assert_eq!(
-        status(&pat, "GET", &w.server.url("/api/tokens"), None)
+        status(&fresh, "GET", &w.server.url("/api/tokens"), None)
             .await
             .0,
         401
@@ -994,14 +1036,9 @@ async fn enforcement_end_to_end() {
     // A second emergency admin; then the first may give it up, which ends
     // the first one's password session at once.
     let ada = create_user(&w, "ada@acme.test", "adapassword123", "admin").await;
-    request(
-        &w.admin,
-        "PUT",
-        &w.server.url(&format!("/api/users/{ada}/emergency-access")),
-        Some(json!({ "enabled": true })),
-        200,
-    )
-    .await;
+    // A second administrator's emergency access is a two-person grant (M5-3):
+    // approved directly here (credential_lifecycle.rs tests the approval).
+    approved_emergency(&w, ada).await;
     let ada_b = password_browser(&w.server, "ada@acme.test", "adapassword123").await;
     // Ada cannot be disabled or deleted while she... can: admin is still
     // emergency. Admin gives up emergency access instead.
@@ -1352,14 +1389,9 @@ async fn concurrent_policy_changes_on_two_instances() {
     // Two emergency administrators remove each other at the same time.
     let ada = create_user(&w, "ada@acme.test", "adapassword123", "admin").await;
     let admin_id = user_id(&w, ADMIN_EMAIL).await;
-    request(
-        &w.admin,
-        "PUT",
-        &w.server.url(&format!("/api/users/{ada}/emergency-access")),
-        Some(json!({ "enabled": true })),
-        200,
-    )
-    .await;
+    // A second administrator's emergency access is a two-person grant (M5-3):
+    // approved directly here (credential_lifecycle.rs tests the approval).
+    approved_emergency(&w, ada).await;
     set_mode(&w.admin, &w.server, "required").await;
     let ada_b = password_browser(&second, "ada@acme.test", "adapassword123").await;
     let off = json!({ "enabled": false });
