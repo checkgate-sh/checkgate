@@ -24,6 +24,7 @@
 
 pub(crate) mod account;
 pub(crate) mod admin;
+pub(crate) mod admin_grants;
 pub(crate) mod config;
 pub(crate) mod discovery;
 pub(crate) mod flow;

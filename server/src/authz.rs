@@ -24,6 +24,12 @@
 //! - **Custom roles** hold project permissions only, always include
 //!   [`Permission::ProjectRead`], and may be assigned only by someone who
 //!   holds every permission they grant ([`may_grant`]).
+//! - **Service accounts** (M5, decision M5-1) hold project roles through
+//!   `service_account_project_roles`, read in the same
+//!   [`effective_grants_sql`] (their ids never equal a person's). Whatever
+//!   the role, their permissions are capped by [`SERVICE_CEILING`]: never
+//!   approve, never administer members, SDK keys, environments or the
+//!   project. They are never workspace admins.
 //! - **Protected environments**: flag and segment writes need
 //!   [`Permission::FlagWriteProtected`] there instead of
 //!   [`Permission::FlagWrite`]. Handlers check it again under the
@@ -215,6 +221,10 @@ impl Permission {
     }
 
     fn bit(self) -> u32 {
+        self.bit_const()
+    }
+
+    const fn bit_const(self) -> u32 {
         match self {
             Permission::WorkspaceUsersManage => 0x00001,
             Permission::WorkspaceRolesManage => 0x00002,
@@ -279,6 +289,12 @@ impl PermissionSet {
 
     pub(crate) fn is_subset_of(self, other: PermissionSet) -> bool {
         self.0 & !other.0 == 0
+    }
+
+    /// What both sets hold.
+    #[must_use]
+    pub(crate) fn intersect(self, other: PermissionSet) -> PermissionSet {
+        PermissionSet(self.0 & other.0)
     }
 
     /// Both sets: what a person holds through several grants.
@@ -387,9 +403,11 @@ macro_rules! role_reads_project_sql {
 pub(crate) use role_reads_project_sql;
 
 /// Every project grant as rows `(user_id, project_id, role_id, group_id)`:
-/// direct memberships (`group_id` NULL) and the group grants of every
+/// direct memberships (`group_id` NULL), the group grants of every
 /// unexpired group membership (manual, or from an identity provider until
-/// its `expires_at`). Use it as a derived table (`… FROM <this> g …`) and
+/// its `expires_at`), and service-account grants (M5: `user_id` is then the
+/// service account's id, from the same sequence as people's, so a filter on
+/// a person's id never matches one). Use it as a derived table (`… FROM <this> g …`) and
 /// filter on `g.user_id` and/or `g.project_id`: PostgreSQL pushes the
 /// conditions into both branches (indexes `project_members` PK,
 /// `group_members_user`, `group_project_roles` PK and `_project`). A person
@@ -403,7 +421,10 @@ macro_rules! effective_grants_sql {
           SELECT gm.user_id, gpr.project_id, gpr.role_id, gpr.group_id \
             FROM group_members gm \
             JOIN group_project_roles gpr ON gpr.group_id = gm.group_id \
-           WHERE gm.expires_at IS NULL OR gm.expires_at > NOW())"
+           WHERE gm.expires_at IS NULL OR gm.expires_at > NOW() \
+          UNION ALL \
+          SELECT sapr.service_account_id, sapr.project_id, sapr.role_id, NULL::bigint \
+            FROM service_account_project_roles sapr)"
     };
 }
 pub(crate) use effective_grants_sql;
@@ -464,9 +485,37 @@ impl WorkspaceRole {
     }
 }
 
-/// Whether the caller is a workspace admin (holds every permission).
+/// Whether the caller is a workspace admin (holds every permission). A
+/// service account never is.
 pub(crate) fn is_workspace_admin(claims: &SessionClaims) -> bool {
-    WorkspaceRole::from_stored(&claims.role) == WorkspaceRole::Admin
+    !claims.is_service() && WorkspaceRole::from_stored(&claims.role) == WorkspaceRole::Admin
+}
+
+/// The most a service account can hold in a project, whatever its role
+/// (decision M5-1): project permissions without
+/// [`Permission::ChangeApprove`] (automation never approves),
+/// [`Permission::MembersManage`] (no identity administration),
+/// [`Permission::SdkKeyManage`] (no minting credentials),
+/// [`Permission::EnvironmentManage`] and [`Permission::ProjectManage`] (no
+/// removing approval or protection, no deleting what they guard).
+pub(crate) const SERVICE_CEILING: PermissionSet = PermissionSet(
+    Permission::ProjectRead.bit_const()
+        | Permission::AuditRead.bit_const()
+        | Permission::FlagWrite.bit_const()
+        | Permission::FlagWriteProtected.bit_const()
+        | Permission::SegmentWrite.bit_const()
+        | Permission::ExperimentWrite.bit_const()
+        | Permission::AnalyticsIngest.bit_const(),
+);
+
+/// `permissions` as the principal may use them: capped by
+/// [`SERVICE_CEILING`] for a service account.
+pub(crate) fn for_principal(permissions: PermissionSet, service: bool) -> PermissionSet {
+    if service {
+        permissions.intersect(SERVICE_CEILING)
+    } else {
+        permissions
+    }
 }
 
 /// Workspace-scope check.
@@ -641,7 +690,7 @@ async fn env_access_of(
     let permissions = if admin {
         PermissionSet::all()
     } else {
-        fold_rows(&rows)
+        for_principal(fold_rows(&rows), claims.is_service())
     };
     Ok(EnvAccess {
         permissions,
@@ -677,7 +726,7 @@ pub(crate) async fn project_permissions(
     .fetch_all(db)
     .await
     .map_err(db_error("Permission lookup failed"))?;
-    Ok(fold_rows(&rows))
+    Ok(for_principal(fold_rows(&rows), claims.is_service()))
 }
 
 /// [`project_permissions`] and require `needed`.
@@ -710,20 +759,24 @@ pub(crate) async fn project_access(
 /// deleted account holds nothing.
 ///
 /// Lock order: users → project_members → group_members → group_project_roles
-/// → roles.
+/// → roles. For a service account (no `users` row; M5): service_accounts →
+/// service_account_project_roles → roles, capped by [`SERVICE_CEILING`].
 pub(crate) async fn project_permissions_locked(
     conn: &mut sqlx::PgConnection,
     user_id: i64,
     project_id: &str,
 ) -> Result<PermissionSet, sqlx::Error> {
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+    let role: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CASE WHEN disabled_at IS NULL THEN role END FROM users WHERE id = $1 FOR SHARE",
     )
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(role) = role else {
-        return Ok(PermissionSet::EMPTY);
+    let role = match role {
+        Some(Some(role)) => role,
+        // A disabled account holds nothing.
+        Some(None) => return Ok(PermissionSet::EMPTY),
+        None => return service_permissions_locked(conn, user_id, project_id).await,
     };
     if WorkspaceRole::from_stored(&role) == WorkspaceRole::Admin {
         return Ok(PermissionSet::all());
@@ -754,6 +807,35 @@ pub(crate) async fn project_permissions_locked(
     .fetch_all(&mut *conn)
     .await?;
     Ok(fold_rows(&direct).union(fold_rows(&groups)))
+}
+
+/// [`project_permissions_locked`] for a service account: nothing when it
+/// does not exist or is disabled.
+async fn service_permissions_locked(
+    conn: &mut sqlx::PgConnection,
+    service_account_id: i64,
+    project_id: &str,
+) -> Result<PermissionSet, sqlx::Error> {
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT disabled_at IS NULL FROM service_accounts WHERE id = $1 FOR SHARE",
+    )
+    .bind(service_account_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if enabled != Some(true) {
+        return Ok(PermissionSet::EMPTY);
+    }
+    let rows = sqlx::query(
+        "SELECT r.builtin_key, r.permissions FROM service_account_project_roles s \
+         JOIN roles r ON r.id = s.role_id \
+         WHERE s.service_account_id = $1 AND s.project_id = $2::uuid \
+         FOR SHARE OF s, r",
+    )
+    .bind(service_account_id)
+    .bind(project_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(fold_rows(&rows).intersect(SERVICE_CEILING))
 }
 
 /// Commit-time check for writes that change what an environment serves
@@ -1000,6 +1082,57 @@ mod tests {
         assert!(sql.contains("UNION ALL"));
         assert!(sql.contains("JOIN group_project_roles gpr ON gpr.group_id = gm.group_id"));
         assert!(sql.contains("gm.expires_at IS NULL OR gm.expires_at > NOW()"));
+    }
+
+    #[test]
+    fn service_accounts_are_capped() {
+        let admin = BuiltinRole::Admin.permissions();
+        let capped = for_principal(admin, true);
+        for p in [
+            Permission::ChangeApprove,
+            Permission::MembersManage,
+            Permission::SdkKeyManage,
+            Permission::EnvironmentManage,
+            Permission::ProjectManage,
+        ] {
+            assert!(!capped.contains(p), "{}", p.id());
+            assert!(!SERVICE_CEILING.contains(p), "{}", p.id());
+        }
+        for p in [
+            Permission::ProjectRead,
+            Permission::FlagWrite,
+            Permission::FlagWriteProtected,
+            Permission::SegmentWrite,
+        ] {
+            assert!(capped.contains(p), "{}", p.id());
+        }
+        // No workspace permission, ever.
+        assert!(
+            Permission::ALL
+                .iter()
+                .filter(|p| p.scope() == Scope::Workspace)
+                .all(|p| !SERVICE_CEILING.contains(*p))
+        );
+        // People are not capped.
+        assert_eq!(for_principal(admin, false), admin);
+        // A service account is never a workspace admin, even if the stored
+        // role said so.
+        let claims = SessionClaims {
+            user_id: 7,
+            expires_at: i64::MAX,
+            email: String::new(),
+            name: String::new(),
+            role: "admin".into(),
+            session_id: None,
+            principal: crate::auth::Principal::Service,
+        };
+        assert!(!is_workspace_admin(&claims));
+    }
+
+    #[test]
+    fn effective_grants_include_service_accounts() {
+        let sql = effective_grants_sql!();
+        assert!(sql.contains("FROM service_account_project_roles sapr"));
     }
 
     #[test]

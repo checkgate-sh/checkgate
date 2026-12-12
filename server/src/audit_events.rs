@@ -151,6 +151,38 @@ pub(crate) enum Action {
     RecoveryRequest,
     RecoveryApprove,
     RecoveryReject,
+    /// Service accounts (M5). `target_id` = the service account's id;
+    /// `details`: name (and before / after for an update; for a disable or
+    /// delete, tokens_revoked).
+    ServiceAccountCreate,
+    ServiceAccountUpdate,
+    ServiceAccountDisable,
+    ServiceAccountEnable,
+    ServiceAccountDelete,
+    /// A service account's role in a project given, changed or taken away.
+    /// `details`: project_id, role before / after.
+    ServiceAccountGrantSet,
+    ServiceAccountGrantRemove,
+    /// A service-account token created, rotated or revoked. `target_id` =
+    /// the service account; `details`: token_id, scope, expires_at (create),
+    /// replaced token_id and grace (rotate), count (revoke all). Never the
+    /// token value.
+    ServiceTokenCreate,
+    ServiceTokenRotate,
+    ServiceTokenRevoke,
+    /// An administrator revoked another person's personal access tokens
+    /// (M5). `target_id` = the account; `details`: token_id (or all) and
+    /// descendants_revoked.
+    AdminTokenRevoke,
+    /// Two-person administrator grants (M5, M4-12): a request to make an
+    /// account an administrator, give it emergency access or reactivate an
+    /// administrator; its approval (which applies it), rejection or
+    /// cancellation; and the operator's single-administrator bootstrap.
+    /// `target_id` = the account; `details`: request_id, kind.
+    AdminGrantRequest,
+    AdminGrantApprove,
+    AdminGrantReject,
+    AdminGrantBootstrap,
 }
 
 impl Action {
@@ -214,6 +246,21 @@ impl Action {
             Action::RecoveryRequest => "admin.sso_recovery.request",
             Action::RecoveryApprove => "admin.sso_recovery.approve",
             Action::RecoveryReject => "admin.sso_recovery.reject",
+            Action::ServiceAccountCreate => "admin.service_account.create",
+            Action::ServiceAccountUpdate => "admin.service_account.update",
+            Action::ServiceAccountDisable => "admin.service_account.disable",
+            Action::ServiceAccountEnable => "admin.service_account.enable",
+            Action::ServiceAccountDelete => "admin.service_account.delete",
+            Action::ServiceAccountGrantSet => "admin.service_account.grant.set",
+            Action::ServiceAccountGrantRemove => "admin.service_account.grant.remove",
+            Action::ServiceTokenCreate => "admin.service_account.token.create",
+            Action::ServiceTokenRotate => "admin.service_account.token.rotate",
+            Action::ServiceTokenRevoke => "admin.service_account.token.revoke",
+            Action::AdminTokenRevoke => "admin.user.token.revoke",
+            Action::AdminGrantRequest => "admin.admin_grant.request",
+            Action::AdminGrantApprove => "admin.admin_grant.approve",
+            Action::AdminGrantReject => "admin.admin_grant.reject",
+            Action::AdminGrantBootstrap => "admin.admin_grant.bootstrap",
         }
     }
 }
@@ -240,7 +287,7 @@ impl Outcome {
 pub(crate) struct Actor {
     pub user_id: Option<i64>,
     pub display: Option<String>,
-    /// `session` or `pat` for an authenticated caller, the sign-in method
+    /// `session`, `pat` or `service_token` for an authenticated caller, the sign-in method
     /// (`password`, `setup`) for a sign-in.
     pub auth_method: Option<&'static str>,
     pub credential_id: Option<i64>,
@@ -293,7 +340,10 @@ pub(crate) async fn record_at(
     event: Event<'_>,
     place: Place<'_>,
 ) -> Result<(), sqlx::Error> {
-    let actor_type = if event.actor.user_id.is_some() {
+    let actor_type = if event.actor.auth_method == Some("service_token") {
+        // A service account (M5): `actor_id` is its id.
+        "service"
+    } else if event.actor.user_id.is_some() {
         "user"
     } else {
         "anonymous"

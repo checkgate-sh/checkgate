@@ -190,6 +190,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              Remove the variable once access is restored."
         );
     }
+    if identity_config.admin_bootstrap {
+        warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP=allow — while only one workspace administrator is enabled, \
+             they may add another without a second administrator's approval. Every use is \
+             audited. Remove the variable once a second administrator exists."
+        );
+    }
     let sso_recovery = identity_config.sso_recovery;
     info!(
         public_url = identity_config.public_url.as_ref().map(|u| u.as_str()),

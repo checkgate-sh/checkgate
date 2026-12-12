@@ -219,7 +219,8 @@ fn random_connection_id() -> String {
 ///   user's role and effective grants (direct memberships and unexpired
 ///   group grants) and closes if any project it covers is no longer readable, if the account is disabled, if its session was revoked
 ///   or expired (absolute or idle), or if its personal access token has been
-///   revoked or expired. A lost signal
+///   revoked or expired, or (M5) the single sign-on policy now refuses it. A
+///   lost signal
 ///   therefore leaves access open for at most that interval. A database error
 ///   keeps the stream (it grants nothing new) and is retried next interval.
 ///
@@ -235,6 +236,10 @@ struct StreamScope {
     /// The personal access token the stream was opened with, if any: the
     /// recheck also closes the stream once the token is revoked.
     token_id: Option<i64>,
+    /// Opened by a service account (M5) with this token: `user_id` is the
+    /// service account's id, and the recheck reads the service account,
+    /// its grants and this token instead.
+    service_token_id: Option<i64>,
     /// The dashboard session the stream was opened with, if any: the recheck
     /// also closes the stream once the session ends.
     session_id: Option<i64>,
@@ -253,6 +258,32 @@ impl StreamScope {
             return Ok(false);
         }
         let projects: Vec<String> = self.projects.iter().cloned().collect();
+        if let Some(token_id) = self.service_token_id {
+            // A service account: enabled, its token live, and a readable
+            // grant in every project the stream covers.
+            let row: Option<(i64, bool)> = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_as(concat!(
+                    "SELECT (SELECT count(DISTINCT s.project_id) \
+                       FROM service_account_project_roles s JOIN roles r ON r.id = s.role_id \
+                      WHERE s.service_account_id = sa.id AND s.project_id::text = ANY($2) AND ",
+                    crate::authz::role_reads_project_sql!(),
+                    "), EXISTS (SELECT 1 FROM service_account_tokens t \
+                       WHERE t.id = $3 AND t.service_account_id = sa.id AND t.expires_at > NOW()) \
+                     FROM service_accounts sa WHERE sa.id = $1 AND sa.disabled_at IS NULL"
+                ))
+                .bind(self.user_id)
+                .bind(&projects)
+                .bind(token_id)
+                .fetch_optional(db),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+            return Ok(row.is_some_and(|(members, token_live)| {
+                token_live && usize::try_from(members).unwrap_or(0) >= self.projects.len()
+            }));
+        }
         let row: Option<(String, i64, bool)> = tokio::time::timeout(
             Duration::from_secs(2),
             sqlx::query_as(concat!(
@@ -262,9 +293,12 @@ impl StreamScope {
                    WHERE g.user_id = u.id AND g.project_id::text = ANY($2) AND ",
                 crate::authz::role_reads_project_sql!(),
                 "), \
-                 ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
-                   WHERE t.id = $3 AND t.user_id = u.id \
-                     AND (t.expires_at IS NULL OR t.expires_at > NOW()))) \
+                 ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens pat \
+                   LEFT JOIN sso_policy p ON p.mode = 'required' \
+                   WHERE pat.id = $3 AND pat.user_id = u.id \
+                     AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) AND ",
+                crate::auth::pat_policy_ok_sql!(),
+                ")) \
                  AND ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM user_sessions s \
                    WHERE s.id = $4 AND s.user_id = u.id AND s.revoked_at IS NULL \
                      AND s.expires_at > NOW() \
@@ -392,6 +426,8 @@ pub async fn sse_handler(
             projects: rows.iter().map(|(_, project)| project.clone()).collect(),
             expires_at: token_expires_at,
             token_id: crate::auth::pat_id(&ctx),
+            service_token_id: crate::auth::token(&ctx)
+                .and_then(|(kind, id)| (kind == crate::auth::Principal::Service).then_some(id)),
             session_id: crate::auth::session(&ctx).and_then(|c| c.session_id),
         });
         rows.into_iter().map(|(env, _)| env).collect()

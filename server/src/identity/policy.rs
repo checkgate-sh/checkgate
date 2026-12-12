@@ -90,6 +90,9 @@ pub(crate) struct Policy {
     pub enforced_since: Option<OffsetDateTime>,
     pub pat_max_days: i32,
     pub pat_idle_days: i32,
+    /// Decision M5-2 (D-10 reconciled): a person's token also needs a single
+    /// sign-on sign-in within this many days.
+    pub sso_fresh_days: i32,
 }
 
 impl Policy {
@@ -98,7 +101,7 @@ impl Policy {
     }
 }
 
-const POLICY_COLUMNS: &str = "mode, enforced_since, pat_max_days, pat_idle_days";
+const POLICY_COLUMNS: &str = "mode, enforced_since, pat_max_days, pat_idle_days, sso_fresh_days";
 
 fn policy_of(row: Option<sqlx::postgres::PgRow>) -> Policy {
     // Migration 035 inserts the row; without it, the default applies.
@@ -108,12 +111,14 @@ fn policy_of(row: Option<sqlx::postgres::PgRow>) -> Policy {
             enforced_since: None,
             pat_max_days: MAX_DAYS,
             pat_idle_days: 30,
+            sso_fresh_days: 30,
         },
         |r| Policy {
             mode: r.get("mode"),
             enforced_since: r.get("enforced_since"),
             pat_max_days: r.get("pat_max_days"),
             pat_idle_days: r.get("pat_idle_days"),
+            sso_fresh_days: r.get("sso_fresh_days"),
         },
     )
 }
@@ -333,6 +338,9 @@ pub struct PolicyView {
     enforced_since: Option<String>,
     pat_max_days: i32,
     pat_idle_days: i32,
+    /// Personal access tokens stop working once their owner has not signed
+    /// in through single sign-on for this many days (M5-2).
+    sso_fresh_days: i32,
     /// `CHECKGATE_SSO_RECOVERY` is set on the instance that answered.
     recovery_override_active: bool,
     verified_providers: Vec<VerifiedProvider>,
@@ -439,6 +447,7 @@ async fn view(
         enforced_since: policy.enforced_since.map(rfc3339),
         pat_max_days: policy.pat_max_days,
         pat_idle_days: policy.pat_idle_days,
+        sso_fresh_days: policy.sso_fresh_days,
         recovery_override_active: state.identity.cfg.sso_recovery,
         verified_providers: verified,
         emergency_admins: admins,
@@ -481,9 +490,14 @@ pub struct PolicyInput {
     mode: Option<String>,
     pat_max_days: Option<i32>,
     pat_idle_days: Option<i32>,
+    sso_fresh_days: Option<i32>,
 }
 
 /// `PUT /api/sso/policy`.
+///
+/// Before anything changes, every personal access token the current policy
+/// refuses is given an expiry of now (M5): relaxing a limit or turning
+/// enforcement off never brings a refused token back.
 pub async fn put_policy(
     State(state): State<AppState>,
     ctx: AuthContext,
@@ -513,7 +527,11 @@ pub async fn put_policy(
     };
     let max_days = input.pat_max_days.unwrap_or(before.pat_max_days);
     let idle_days = input.pat_idle_days.unwrap_or(before.pat_idle_days);
-    if !(1..=MAX_DAYS).contains(&max_days) || !(1..=MAX_DAYS).contains(&idle_days) {
+    let fresh_days = input.sso_fresh_days.unwrap_or(before.sso_fresh_days);
+    if !(1..=MAX_DAYS).contains(&max_days)
+        || !(1..=MAX_DAYS).contains(&idle_days)
+        || !(1..=MAX_DAYS).contains(&fresh_days)
+    {
         return Err(fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Token lifetimes must be 1 to 90 days.",
@@ -535,8 +553,13 @@ pub async fn put_policy(
             ));
         }
     }
+    // Under the policy row lock, with the policy still as it was.
+    let tokens_ended = crate::auth::expire_refused_tokens(&mut tx, None)
+        .await
+        .map_err(internal("Failed to end refused tokens"))?;
     sqlx::query(
         "UPDATE sso_policy SET mode = $1, pat_max_days = $2, pat_idle_days = $3, \
+             sso_fresh_days = $5, \
              enforced_since = CASE WHEN $1 = 'required' AND mode <> 'required' THEN NOW() \
                                    WHEN $1 = 'required' THEN enforced_since ELSE NULL END, \
              updated_at = NOW(), updated_by = $4",
@@ -545,6 +568,7 @@ pub async fn put_policy(
     .bind(max_days)
     .bind(idle_days)
     .bind(claims.user_id)
+    .bind(fresh_days)
     .execute(&mut *tx)
     .await
     .map_err(internal("Failed to update the sign-in policy"))?;
@@ -580,7 +604,9 @@ pub async fn put_policy(
             details: Some(serde_json::json!({
                 "mode": mode, "previous_mode": before.mode,
                 "pat_max_days": max_days, "pat_idle_days": idle_days,
+                "sso_fresh_days": fresh_days,
                 "accounts_signed_out": ended.len(),
+                "tokens_ended": tokens_ended,
             })),
         },
     )
@@ -597,6 +623,8 @@ pub async fn put_policy(
         "mode": mode,
         "pat_max_days": max_days,
         "pat_idle_days": idle_days,
+        "sso_fresh_days": fresh_days,
+        "tokens_ended": tokens_ended,
         "accounts_signed_out": ended.len(),
         "you_were_signed_out": ended.contains(&claims.user_id),
     })))
@@ -618,7 +646,7 @@ pub async fn set_emergency(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(input): Json<EmergencyInput>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let (claims, session_id) = require_recent_admin(&state, &ctx).await?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
     let mut tx = state
@@ -643,13 +671,52 @@ pub async fn set_emergency(
         return Err(fail(StatusCode::NOT_FOUND, "Not found."));
     };
     if input.enabled == current {
-        return Ok(Json(serde_json::json!({ "emergency_access": current })));
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({ "emergency_access": current })),
+        ));
     }
     if input.enabled && (!is_admin_role(&role) || !enabled || !has_password) {
         return Err(fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Emergency access is for enabled workspace administrators with a password.",
         ));
+    }
+    // M5-3: granting emergency access needs a second administrator (or the
+    // operator's bootstrap path).
+    if input.enabled {
+        let kind = super::admin_grants::GrantKind::EmergencyAccess;
+        let filed = super::admin_grants::file(&mut tx, &state, &claims, id, kind, true).await?;
+        super::admin_grants::audit_filed(
+            &mut tx,
+            &user_actor(&claims, session_id),
+            &client,
+            id,
+            kind,
+            &filed,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(internal("Failed to commit the emergency access request"))?;
+        return Ok(match filed {
+            super::admin_grants::Filed::Requested(_) => (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "emergency_access": false,
+                    "admin_grant_request": filed.request_json(kind),
+                })),
+            ),
+            super::admin_grants::Filed::Bootstrapped(applied) => {
+                if applied.identities_unlinked > 0 {
+                    signal_recheck(&state, id).await;
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "emergency_access": true, "bootstrap": true })),
+                )
+            }
+        });
     }
     if !input.enabled
         && policy.required()
@@ -670,15 +737,9 @@ pub async fn set_emergency(
         .execute(&mut *tx)
         .await
         .map_err(internal("Failed to update emergency access"))?;
-    // M4: getting emergency access unlinks identities one administrator's
-    // invite linked (see `account::unlink_invite_identities`).
-    let identities_unlinked = if input.enabled {
-        super::account::unlink_invite_identities(&mut tx, id)
-            .await
-            .map_err(internal("Failed to unlink invite identities"))?
-    } else {
-        0
-    };
+    // Granting goes through admin_grants (above), which unlinks invite
+    // identities (M4); removing unlinks nothing.
+    let identities_unlinked = 0_u64;
     // Losing emergency access under enforcement ends its password sessions.
     let ended: u64 = if !input.enabled && policy.required() {
         sqlx::query(
@@ -723,8 +784,9 @@ pub async fn set_emergency(
         enabled = input.enabled,
         "Emergency access changed"
     );
-    Ok(Json(
-        serde_json::json!({ "emergency_access": input.enabled }),
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "emergency_access": input.enabled })),
     ))
 }
 
@@ -993,27 +1055,17 @@ async fn lock_request(
 
 /// An approver must have been an administrator, unchanged, since well
 /// before the request: an account created, promoted, reactivated or given
-/// emergency access in the [`APPROVER_TENURE_HOURS`] before the request (or
-/// after it) is not independent of whoever made it.
-const APPROVER_TENURE_HOURS: i64 = 24;
-
+/// emergency access in the day before the request (or after it) is not
+/// independent of whoever made it. Since M5 this reads
+/// `users.privileged_since` (maintained by a database trigger), not the
+/// audit log, so audit retention can never make a new administrator look
+/// tenured.
 async fn recently_made_admin(
     conn: &mut sqlx::PgConnection,
     approver: i64,
     request_created: OffsetDateTime,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM audit_events \
-          WHERE target_type = 'user' AND target_id = $1 AND outcome = 'success' \
-            AND action IN ('admin.user.create', 'admin.user.role.update', \
-                           'admin.user.enable', 'admin.user.emergency_access', 'auth.setup') \
-            AND occurred_at > $2 - $3 * interval '1 hour')",
-    )
-    .bind(approver.to_string())
-    .bind(request_created)
-    .bind(APPROVER_TENURE_HOURS)
-    .fetch_one(&mut *conn)
-    .await
+    Ok(!super::admin_grants::tenured(conn, approver, request_created).await?)
 }
 
 /// `POST /api/sso-recovery-requests/{id}/approve`: another administrator
