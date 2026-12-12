@@ -429,14 +429,18 @@ export function SsoEnforcementSection() {
         <div>
           <p className="text-sm font-semibold text-gray-900 flex items-center gap-2"><KeyRound className="w-4 h-4 text-brand-600" aria-hidden="true" /> Personal access tokens</p>
           <p className="text-xs text-gray-500 mt-1">
-            While single sign-on is required, tokens expire after at most {policy.pat_max_days} days and stop working after {policy.pat_idle_days} days without use. Older tokens get {policy.pat_max_days} days from when enforcement starts. Turning someone off at your provider does not stop their tokens at once: disable the account in Users.
+            While single sign-on is required, tokens expire after at most {policy.pat_max_days} days, stop working after {policy.pat_idle_days} days without use, and stop working once their owner has not signed in through single sign-on for {policy.sso_fresh_days} days (emergency administrators excepted). Older tokens get {policy.pat_max_days} days from when enforcement starts. A token refused once stays refused, even if you relax these limits. Service-account tokens are not affected. Turning someone off at your provider does not stop their tokens at once: revoke them or disable the account in Users.
           </p>
           <form
-            className="flex items-end gap-2 mt-2"
+            className="flex flex-wrap items-end gap-2 mt-2"
             onSubmit={e => {
               e.preventDefault()
               const data = new FormData(e.currentTarget)
-              void change({ pat_max_days: Number(data.get('max')), pat_idle_days: Number(data.get('idle')) })
+              void change({
+                pat_max_days: Number(data.get('max')),
+                pat_idle_days: Number(data.get('idle')),
+                sso_fresh_days: Number(data.get('fresh')),
+              })
             }}
           >
             <label className="text-xs text-gray-600">Maximum days
@@ -444,6 +448,9 @@ export function SsoEnforcementSection() {
             </label>
             <label className="text-xs text-gray-600">Unused days
               <input name="idle" type="number" min={1} max={90} defaultValue={policy.pat_idle_days} className={`${inputClass} mt-1 w-24`} />
+            </label>
+            <label className="text-xs text-gray-600">Days without sign-in
+              <input name="fresh" type="number" min={1} max={90} defaultValue={policy.sso_fresh_days} className={`${inputClass} mt-1 w-24`} />
             </label>
             <button type="submit" disabled={busy} className="px-3 py-2.5 rounded-xl text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 disabled:opacity-50">Save</button>
           </form>

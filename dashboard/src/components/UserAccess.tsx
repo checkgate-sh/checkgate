@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
-import { LifeBuoy, X } from 'lucide-react'
-import { groupsApi, ssoApi, type ApiUser, type RecoveryRequest, type UserAccess } from '../api'
+import { KeyRound, LifeBuoy, ShieldCheck, Trash2, X } from 'lucide-react'
+import {
+  adminGrantsApi,
+  groupsApi,
+  ssoApi,
+  userApi,
+  type AdminGrantRequest,
+  type ApiUser,
+  type PersonalToken,
+  type RecoveryRequest,
+  type UserAccess,
+} from '../api'
 import { useConfirmed } from '../pages/SsoAdmin'
 import { memberSource } from '../pages/Groups'
 
@@ -10,13 +20,30 @@ export function UserAccessModal({ user, onClose }: { user: ApiUser; onClose: () 
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
+  const [tokens, setTokens] = useState<PersonalToken[]>([])
+
   const load = useCallback(async () => {
     try {
       setAccess(await groupsApi.userAccess(user.id))
+      setTokens(await userApi.tokens(user.id))
     } catch {
       setError('Could not load access.')
     }
   }, [user.id])
+
+  function revoke(token: PersonalToken | null) {
+    const text = token
+      ? `Revoke ${user.name}'s token "${token.name}" for good? Tokens it created are revoked with it.`
+      : `Revoke all of ${user.name}'s personal access tokens for good?`
+    if (!confirm(text)) return
+    const action = token ? userApi.revokeToken(user.id, token.id) : userApi.revokeTokens(user.id)
+    action
+      .then(() => {
+        setNotice(token ? 'Token revoked.' : 'All tokens revoked.')
+        return load()
+      })
+      .catch(err => setError(err instanceof Error ? err.message : 'That did not work.'))
+  }
 
   useEffect(() => { void load() }, [load])
   const external = access?.groups.filter(g => g.source === 'provider' && !g.expired).length ?? 0
@@ -91,6 +118,44 @@ export function UserAccessModal({ user, onClose }: { user: ApiUser; onClose: () 
                   Remove group access from sign-in
                 </button>
               )}
+            </section>
+            <section aria-label="Personal access tokens">
+              <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-2 flex items-center gap-1.5"><KeyRound className="w-3.5 h-3.5" aria-hidden="true" /> Personal access tokens</h3>
+              {tokens.length === 0 ? (
+                <p className="text-sm text-gray-500">None.</p>
+              ) : (
+                <ul className="space-y-1.5 text-sm">
+                  {tokens.map(t => (
+                    <li key={t.id} className="flex items-center gap-2">
+                      <span className="flex-1 min-w-0">
+                        <span className="text-gray-900">{t.name}</span> <code className="text-xs text-gray-500">{t.prefix}</code>{' '}
+                        <span className="text-xs text-gray-500">
+                          {t.scope.replace('_', ' ')}
+                          {t.parent_token_id ? ' · created by another of their tokens' : ''}
+                          {t.last_used_at ? ` · last used ${new Date(t.last_used_at).toLocaleDateString()}` : ' · never used'}
+                          {t.expires_at ? ` · expires ${new Date(t.expires_at).toLocaleDateString()}` : ' · no expiry'}
+                        </span>
+                      </span>
+                      <button
+                        aria-label={`Revoke ${t.name}`}
+                        onClick={() => revoke(t)}
+                        className="p-1.5 rounded-lg text-gray-500 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {tokens.length > 0 && (
+                <button onClick={() => revoke(null)} className="mt-2 px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50">
+                  Revoke all tokens
+                </button>
+              )}
+              <p className="text-xs text-gray-500 mt-1">
+                Revoking is permanent: reactivating the account or changing sign-in settings never brings a token back.
+                Turning someone off at your identity provider does not stop their tokens at once: revoke them here or disable the account.
+              </p>
             </section>
           </>
         )}
@@ -173,6 +238,94 @@ export function RecoveryRequests({ refreshKey }: { refreshKey: number }) {
             </button>
           </li>
         ))}
+      </ul>
+    </div>
+  )
+}
+
+const GRANT_TEXT: Record<AdminGrantRequest['kind'], string> = {
+  promote: 'Make a workspace administrator',
+  emergency_access: 'Give emergency access',
+  reactivate: 'Reactivate an administrator',
+}
+
+/** Administrator grants (M5): one administrator asks, another approves. */
+export function AdminGrantRequests({ refreshKey, myId }: { refreshKey: number; myId?: number }) {
+  const [requests, setRequests] = useState<AdminGrantRequest[]>([])
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const { run, prompt } = useConfirmed('/users', 'Administrator approvals')
+
+  const load = useCallback(async () => {
+    try {
+      setRequests(await adminGrantsApi.list())
+    } catch {
+      setRequests([])
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load, refreshKey])
+
+  async function act(action: () => Promise<void>, done: string) {
+    setError('')
+    setNotice('')
+    try {
+      await run(async () => {
+        await action()
+        await load()
+        setNotice(done)
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'That did not work.')
+    }
+  }
+
+  const pending = requests.filter(r => r.status === 'pending')
+  if (pending.length === 0 && !notice && !error && !prompt) return null
+
+  return (
+    <div className="p-4 rounded-xl border border-brand-100 bg-brand-50/40 space-y-3">
+      <p className="text-sm font-semibold text-gray-900 flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-brand-600" aria-hidden="true" /> Administrator approvals</p>
+      <p className="text-xs text-gray-600">
+        Making someone an administrator, giving emergency access and reactivating an administrator need a second
+        administrator: not the one who asked, not the account itself, and an administrator since at least a day before
+        the request. Approving applies the change at once.
+      </p>
+      {prompt}
+      <div aria-live="polite">
+        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+        {notice && <p role="status" className="text-xs text-emerald-700">{notice}</p>}
+      </div>
+      <ul className="space-y-2">
+        {pending.map(r => {
+          const mine = myId !== undefined && r.requested_by === myId
+          const self = myId !== undefined && r.user_id === myId
+          return (
+            <li key={r.id} className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="flex-1 min-w-0">
+                <span className="font-medium text-gray-900">{GRANT_TEXT[r.kind]}: {r.user_name ?? 'deleted account'}</span>{' '}
+                <span className="text-gray-400">{r.user_email}</span>
+                <span className="block text-xs text-gray-500">
+                  Asked by {mine ? 'you' : r.requested_by_name ?? 'a former administrator'}; open until {new Date(r.expires_at).toLocaleString()}
+                </span>
+              </span>
+              {!mine && !self && (
+                <button
+                  onClick={() => void act(() => adminGrantsApi.approve(r.id), 'Approved and applied.')}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-brand-600 hover:bg-brand-700"
+                >
+                  Approve
+                </button>
+              )}
+              <button
+                onClick={() => void act(() => adminGrantsApi.reject(r.id), mine ? 'Withdrawn.' : 'Rejected.')}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100"
+              >
+                {mine ? 'Withdraw' : 'Reject'}
+              </button>
+            </li>
+          )
+        })}
       </ul>
     </div>
   )

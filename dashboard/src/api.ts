@@ -431,12 +431,17 @@ export const userApi = {
     return request('/api/users')
   },
 
-  /** Workspace role: admin, or editor / viewer (member). Needs a recent sign-in. */
-  setRole(id: number, role: string): Promise<{ id: number; role: string }> {
+  /**
+   * Workspace role: admin, or editor / viewer (member). Needs a recent
+   * sign-in. Making someone an administrator is a request another
+   * administrator approves (`admin_grant_request` set; the role is unchanged).
+   */
+  setRole(id: number, role: string): Promise<{ id: number; role: string; admin_grant_request?: AdminGrantPending }> {
     return request(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify({ role }) })
   },
 
-  create(data: { name: string; email: string; role: string; password: string }): Promise<ApiUser> {
+  /** An administrator is created as a member with a pending request (`admin_grant_request`). */
+  create(data: { name: string; email: string; role: string; password: string }): Promise<ApiUser & { admin_grant_request?: AdminGrantPending }> {
     return request('/api/users', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -451,8 +456,24 @@ export const userApi = {
     return request(`/api/users/${id}/disable`, { method: 'POST' })
   },
 
-  enable(id: number): Promise<{ disabled: boolean }> {
+  /** Reactivating an administrator is a request another administrator approves. */
+  enable(id: number): Promise<{ disabled: boolean; admin_grant_request?: AdminGrantPending }> {
     return request(`/api/users/${id}/enable`, { method: 'POST' })
+  },
+
+  /** A person's personal access tokens (never their values). Workspace administrators. */
+  tokens(id: number): Promise<PersonalToken[]> {
+    return request(`/api/users/${id}/tokens`)
+  },
+
+  /** Revokes one of a person's tokens for good, with every token it created. */
+  revokeToken(id: number, tokenId: number): Promise<void> {
+    return request(`/api/users/${id}/tokens/${tokenId}`, { method: 'DELETE' })
+  },
+
+  /** Revokes all of a person's tokens for good. */
+  revokeTokens(id: number): Promise<void> {
+    return request(`/api/users/${id}/tokens`, { method: 'DELETE' })
   },
 
   sessions(id: number): Promise<SessionInfo[]> {
@@ -611,6 +632,8 @@ export interface SsoPolicy {
   enforced_since: string | null
   pat_max_days: number
   pat_idle_days: number
+  /** Tokens stop working once their owner has not signed in through single sign-on for this many days. */
+  sso_fresh_days: number
   recovery_override_active: boolean
   verified_providers: { id: number; slug: string; display_name: string }[]
   emergency_admins: { id: number; email: string; name: string; usable: boolean }[]
@@ -694,7 +717,7 @@ export const ssoApi = {
     return request('/api/sso/policy')
   },
 
-  setPolicy(input: Partial<Pick<SsoPolicy, 'mode' | 'pat_max_days' | 'pat_idle_days'>>): Promise<{
+  setPolicy(input: Partial<Pick<SsoPolicy, 'mode' | 'pat_max_days' | 'pat_idle_days' | 'sso_fresh_days'>>): Promise<{
     mode: string
     accounts_signed_out: number
     you_were_signed_out: boolean
@@ -702,7 +725,8 @@ export const ssoApi = {
     return request('/api/sso/policy', { method: 'PUT', body: JSON.stringify(input) })
   },
 
-  setEmergencyAccess(userId: number, enabled: boolean): Promise<{ emergency_access: boolean }> {
+  /** Granting is a request another administrator approves (`admin_grant_request`). */
+  setEmergencyAccess(userId: number, enabled: boolean): Promise<{ emergency_access: boolean; admin_grant_request?: AdminGrantPending }> {
     return request(`/api/users/${userId}/emergency-access`, { method: 'PUT', body: JSON.stringify({ enabled }) })
   },
 
@@ -1183,7 +1207,10 @@ export interface AccessRole { role_id: number; role_name: string }
 export interface AccessGroup extends AccessRole { group_id: number; group_name: string }
 
 export interface ProjectAccessRow {
+  /** A person's id, or a service account's when `service` is set. */
   user_id: number
+  /** A service account (v0.3.0 M5): its permissions are capped. */
+  service?: boolean
   name: string
   email: string
   disabled: boolean
@@ -1247,5 +1274,174 @@ export const groupsApi = {
   },
   clearExternal(userId: number): Promise<{ memberships_removed: number }> {
     return request(`/api/users/${userId}/external-groups`, { method: 'DELETE' })
+  },
+}
+
+// ---------------------------------------------------------------------------
+// Service accounts, token administration, administrator grants (v0.3.0 M5)
+// ---------------------------------------------------------------------------
+
+/** A person's personal access token, as an administrator sees it (no value). */
+export interface PersonalToken {
+  id: number
+  parent_token_id: number | null
+  name: string
+  prefix: string
+  scope: string
+  created_at: string
+  last_used_at: string | null
+  expires_at: string | null
+}
+
+export interface ServiceAccountSummary {
+  id: number
+  name: string
+  description: string
+  status: 'active' | 'disabled'
+  disabled_at: string | null
+  created_at: string
+  created_by: string | null
+  updated_at: string
+  projects: number
+  /** Live (unexpired) tokens. */
+  tokens: number
+  last_used_at: string | null
+  next_expiry: string | null
+}
+
+export interface ServiceAccountGrant {
+  project_id: string
+  project_name: string
+  role: string
+  role_id: number
+  role_name: string
+  /** What the account may do in the project. */
+  permissions: string[]
+  /** What the role holds that a service account never gets. */
+  withheld: string[]
+}
+
+export interface ServiceToken {
+  id: number
+  name: string
+  prefix: string
+  scope: 'read_only' | 'propose' | 'read_write'
+  created_at: string
+  created_by: string | null
+  expires_at: string
+  expired: boolean
+  last_used_at: string | null
+  rotated_from: number | null
+  /** Set once rotated: it keeps working until `expires_at` (the grace period). */
+  replaced_at: string | null
+}
+
+export interface ServiceAccountDetail extends ServiceAccountSummary {
+  grants: ServiceAccountGrant[]
+  token_list: ServiceToken[]
+  /** The most any role can give a service account. */
+  ceiling: string[]
+}
+
+/** Returned once, when a token is created or rotated. */
+export interface NewServiceToken {
+  id: number
+  service_account_id: number
+  name: string
+  token: string
+  prefix: string
+  scope: string
+  created_at: string
+  expires_at: string
+  rotated_from: number | null
+}
+
+export const serviceAccountsApi = {
+  list(): Promise<ServiceAccountSummary[]> {
+    return request('/api/service-accounts')
+  },
+  get(id: number): Promise<ServiceAccountDetail> {
+    return request(`/api/service-accounts/${id}`)
+  },
+  create(input: { name: string; description: string }): Promise<ServiceAccountSummary> {
+    return request('/api/service-accounts', { method: 'POST', body: JSON.stringify(input) })
+  },
+  update(id: number, input: { name?: string; description?: string }): Promise<ServiceAccountSummary> {
+    return request(`/api/service-accounts/${id}`, { method: 'PATCH', body: JSON.stringify(input) })
+  },
+  /** Disables the account and revokes every token it has. */
+  disable(id: number): Promise<{ status: 'disabled'; tokens_revoked: number }> {
+    return request(`/api/service-accounts/${id}/disable`, { method: 'POST' })
+  },
+  /** Reactivates it (recent sign-in). No token comes back. */
+  enable(id: number): Promise<{ status: 'active' }> {
+    return request(`/api/service-accounts/${id}/enable`, { method: 'POST' })
+  },
+  remove(id: number): Promise<void> {
+    return request(`/api/service-accounts/${id}`, { method: 'DELETE' })
+  },
+  /** Gives or changes its role in a project (recent sign-in). */
+  setGrant(id: number, projectId: string, roleId: number): Promise<ServiceAccountGrant> {
+    return request(`/api/service-accounts/${id}/projects/${projectId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ role_id: roleId }),
+    })
+  },
+  removeGrant(id: number, projectId: string): Promise<void> {
+    return request(`/api/service-accounts/${id}/projects/${projectId}`, { method: 'DELETE' })
+  },
+  /** A new token, shown once (recent sign-in). */
+  createToken(id: number, input: { name: string; scope: string; expires_in_days: number }): Promise<NewServiceToken> {
+    return request(`/api/service-accounts/${id}/tokens`, { method: 'POST', body: JSON.stringify(input) })
+  },
+  /** Replaces a token, shown once; the old one ends now or after the grace period. */
+  rotateToken(id: number, tokenId: number, graceMinutes: number): Promise<NewServiceToken> {
+    return request(`/api/service-accounts/${id}/tokens/${tokenId}/rotate`, {
+      method: 'POST',
+      body: JSON.stringify({ grace_minutes: graceMinutes }),
+    })
+  },
+  revokeToken(id: number, tokenId: number): Promise<void> {
+    return request(`/api/service-accounts/${id}/tokens/${tokenId}`, { method: 'DELETE' })
+  },
+  revokeTokens(id: number): Promise<void> {
+    return request(`/api/service-accounts/${id}/tokens`, { method: 'DELETE' })
+  },
+}
+
+/** A request answered `202`: another administrator must approve it. */
+export interface AdminGrantPending {
+  id: number
+  kind: 'promote' | 'emergency_access' | 'reactivate'
+  status: 'pending'
+  message: string
+}
+
+export interface AdminGrantRequest {
+  id: number
+  user_id: number
+  user_name: string | null
+  user_email: string | null
+  kind: 'promote' | 'emergency_access' | 'reactivate'
+  requested_by: number | null
+  requested_by_name: string | null
+  created_at: string
+  expires_at: string
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired'
+  decided_by_name: string | null
+  decided_at: string | null
+}
+
+export const adminGrantsApi = {
+  list(): Promise<AdminGrantRequest[]> {
+    return request('/api/admin-grant-requests')
+  },
+  /** Approves and applies it (another administrator, recent sign-in). */
+  approve(id: number): Promise<void> {
+    return request(`/api/admin-grant-requests/${id}/approve`, { method: 'POST' })
+  },
+  /** Rejects it, or withdraws your own. */
+  reject(id: number): Promise<void> {
+    return request(`/api/admin-grant-requests/${id}/reject`, { method: 'POST' })
   },
 }

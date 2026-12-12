@@ -236,7 +236,7 @@ describe('presets and verification (M2)', () => {
 
 describe('enforcement (M2)', () => {
   const POLICY: SsoPolicy = {
-    mode: 'optional', enforced_since: null, pat_max_days: 90, pat_idle_days: 30,
+    mode: 'optional', enforced_since: null, pat_max_days: 90, pat_idle_days: 30, sso_fresh_days: 30,
     recovery_override_active: false, verified_providers: [],
     emergency_admins: [], accounts_without_sso: 3,
     blockers: ['No enabled provider is verified. Run a test sign-in on a provider (after its last change).'],
