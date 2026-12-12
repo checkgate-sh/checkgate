@@ -225,7 +225,8 @@ jobs:
 
       # The real v0.2.1 server, copied out of the published image (pinned by
       # digest), for the upgrade -> rollback -> re-upgrade tests in
-      # identity_migration.rs (031) and credential_migration.rs (032, 033).
+      # identity_migration.rs (031), credential_migration.rs (032, 033) and
+      # rbac_migration.rs (036).
       - name: Fetch the v0.2.1 server for the rollback test
         run: |
           image=ghcr.io/checkgate-sh/checkgate:0.2.1@sha256:57c41aedcde288f2991395ee9d8a5396560f6b43ad857806195bee4874801c03
@@ -266,6 +267,12 @@ jobs:
           # enforcement, emergency access, token limits, invites, races on
           # two instances, the callback deadline, legacy cookies.
           cargo test -p server --test oidc_m2 -- --nocapture
+          # v0.3.0 M3: permissions, custom roles, protected environments,
+          # escalation rules, migration 036 and its rollback (with the v0.2.1
+          # binary). They skip without PostgreSQL/Redis, so the Rust job
+          # never ran them.
+          cargo test -p server --test rbac -- --nocapture
+          cargo test -p server --test rbac_migration -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.

@@ -1,0 +1,107 @@
+name: Binary size
+
+# Release gate G3: the stripped server binary may grow at most 15 % over the
+# v0.2.1 release. Both binaries are built here, on one Linux runner, from
+# clean target directories, with the same pinned toolchain (rust-toolchain.toml:
+# 1.98.0 in v0.2.1 and now), the same profile (`--release`, the workspace
+# defaults the Dockerfile ships), the same `--locked` lockfiles and the same
+# `strip`. Local macOS numbers are not comparable (different linker and
+# object format), which is why the baseline is measured here.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+    paths:
+      - "server/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/binary-size.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: binary-size-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BASELINE_TAG: v0.2.1
+  # 15 % of the baseline, in per-mille to stay in integer arithmetic.
+  LIMIT_PERMILLE: 1150
+
+jobs:
+  size:
+    name: Server binary size (G3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check out the baseline
+        run: git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE_TAG"
+
+      # rust-toolchain.toml pins the channel; both trees pin the same one,
+      # which the next step verifies instead of assuming.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Same toolchain in both trees
+        run: |
+          diff <(grep '^channel' rust-toolchain.toml) \
+               <(grep '^channel' "$RUNNER_TEMP/baseline/rust-toolchain.toml")
+          (cd "$RUNNER_TEMP/baseline" && rustc --version) | tee baseline-rustc.txt
+          rustc --version | tee head-rustc.txt
+          diff baseline-rustc.txt head-rustc.txt
+
+      # No build cache: a cached artifact from another tree must never stand
+      # in for this one (separate, clean target directories).
+      - name: Build the baseline
+        working-directory: ${{ runner.temp }}/baseline
+        run: cargo build --release --locked -p server --bin server
+
+      - name: Build this change
+        run: cargo build --release --locked -p server --bin server
+
+      - name: Measure
+        run: |
+          set -eu
+          cp "$RUNNER_TEMP/baseline/target/release/server" baseline.bin
+          cp target/release/server head.bin
+          strip baseline.bin head.bin
+          base=$(stat -c %s baseline.bin)
+          head=$(stat -c %s head.bin)
+          base_full=$(stat -c %s "$RUNNER_TEMP/baseline/target/release/server")
+          head_full=$(stat -c %s target/release/server)
+          limit=$(( base * LIMIT_PERMILLE / 1000 ))
+          growth=$(( head - base ))
+          headroom=$(( limit - head ))
+          {
+            echo "## Server binary size (G3)"
+            echo
+            echo "| Build | Stripped bytes | Unstripped bytes |"
+            echo "|---|---:|---:|"
+            echo "| $BASELINE_TAG | $base | $base_full |"
+            echo "| this change ($(git rev-parse --short HEAD)) | $head | $head_full |"
+            echo
+            echo "Growth: $growth bytes. Limit (+15 %): $limit bytes. Headroom: $headroom bytes."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '{"baseline_tag":"%s","baseline_stripped":%d,"head_stripped":%d,"baseline_unstripped":%d,"head_unstripped":%d,"limit":%d,"rustc":"%s"}\n' \
+            "$BASELINE_TAG" "$base" "$head" "$base_full" "$head_full" "$limit" "$(cat head-rustc.txt)" > binary-size.json
+          if [ "$head" -gt "$limit" ]; then
+            echo "::error::G3: the stripped server binary ($head bytes) exceeds 115 % of $BASELINE_TAG ($limit bytes)."
+            exit 1
+          fi
+
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: binary-size
+          path: binary-size.json
+          if-no-files-found: ignore
