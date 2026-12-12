@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Roles and permissions.** Every request is checked against a fixed
+  permission catalog. Project roles are **Viewer**, **Editor**, **Project
+  admin** (can now manage the project's members, environments and SDK keys)
+  and **custom roles** built from any set of project permissions (Roles page;
+  `GET /api/permissions`, `GET/POST /api/roles`, `PATCH/DELETE
+  /api/roles/{id}`, `POST /api/roles/{id}/duplicate`, `GET
+  /api/roles/{id}/assignments`; at most 50). Members take `role` or `role_id`.
+  Workspace roles can now be changed (`PATCH /api/users/{id}`). Changes apply
+  to the next request on every instance. Webhooks and chat alerts stay with
+  workspace administrators. See *Roles and permissions* in the docs.
+- **Protected environments** (`POST
+  /api/projects/{id}/environments/{env}/protected`). Flag and segment writes
+  there, approvals, and deleting such an environment or its project need the
+  `flag.write_protected` permission. Independent of require-approval. No
+  environment is protected by the upgrade.
+
 - **Revocable server-side sessions.** Dashboard sessions are stored in
   PostgreSQL and the cookie (`__Host-cg_session`, or `cg_session` with
   `COOKIE_SECURE=false`) holds only a random id. Signing out ends the session
@@ -52,6 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   id is ever recorded. The flag audit log and its API are unchanged.
 
 ### Security
+
+- **Privilege escalation.** Members can be given or relieved of a role only by
+  someone who holds all of its permissions in that project, and nobody but a
+  workspace administrator changes their own membership. Turning approval or
+  protection off needs the permission the control guards. Membership,
+  workspace-role and environment-policy changes re-check the caller's
+  permissions inside their transaction, and are audited with before and
+  after values (previously the approval toggle was only logged). Role and
+  workspace-role changes need a dashboard session with a recent sign-in.
+  Scheduled changes run with their author's permissions at run time. A dead
+  branch that would have given a workspace `editor` every project on a future
+  route is gone. Malformed ids in paths answer `404` instead of `500`.
 
 - **Access decisions use the account id, not the email address.** Who owns a
   change request (and may withdraw it), who may approve it, which tokens are
@@ -110,6 +138,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   says.
 
 ### Database
+
+- Migration `20261215000036_rbac_roles` adds `roles` (three built-in rows),
+  `project_members.role_id`, `environments.protected` (default false) and
+  `scheduled_changes.created_by_user_id`. **Existing project admins become
+  editors**: in 0.2.x a project `admin` had exactly an editor's rights, so
+  nobody's rights change (they are listed in `rbac_d07_project_admins`). To
+  give someone the new Project admin role, assign it again. A trigger maps
+  rows written by 0.2.x instances during a rolling upgrade (their `admin`
+  is stored as an editor). The rollback script restores the labels and
+  refuses to run while an environment is protected unless you confirm
+  (`checkgate.environment_protection_dropped`).
 
 - Migration `20261212000032_credential_lifecycle` adds `user_sessions`,
   `users.disabled_at`, `users.sessions_valid_after`,

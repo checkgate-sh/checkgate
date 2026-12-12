@@ -326,6 +326,8 @@ Content-Type: application/json
 { "name": "Mobile App v2" }
 ```
 
+Needs `project.manage`.
+
 **Response** `200 OK` — returns the updated project.
 
 ---
@@ -336,7 +338,7 @@ Content-Type: application/json
 DELETE /api/projects/{project_id}
 ```
 
-Admin only. Cascades to all environments, flags, SDK keys, and impressions in the project.
+Needs `project.manage`, plus, for every environment of the project, the permission to change its flags (`flag.write`, or `flag.write_protected` if protected) and `change.approve` where approval is required; see [Roles and permissions](/guide/roles-and-permissions). Cascades to all environments, flags, SDK keys, and impressions in the project.
 
 **Response** `204 No Content`
 
@@ -360,10 +362,14 @@ GET /api/projects/{project_id}/members
     "user_id": 1,
     "name": "Juan Dela Cruz",
     "email": "juan.delacruz@example.com",
-    "role": "admin"
+    "role": "admin",
+    "role_id": 3,
+    "role_name": "Project admin"
   }
 ]
 ```
+
+`role` is the built-in key (`viewer`, `editor`, `admin` = Project admin) or `custom`. `role_id` and `role_name` are new in 0.3.0.
 
 ---
 
@@ -378,11 +384,20 @@ Content-Type: application/json
 { "user_id": 2, "role": "editor" }
 ```
 
-- `role` must be `"admin"`, `"editor"`, or `"viewer"`
+- Give either `role` (`"admin"`, `"editor"` or `"viewer"`) or `role_id` (any role, custom roles included, from [List Roles](#list-roles)).
+- Needs `project.members.manage`. You can give only roles whose permissions you hold yourself in the project (workspace admins hold all), and you can't change your own membership unless you are a workspace admin.
+- If the user is already a member, their role is changed (the old role must also be within your permissions).
+- Giving or taking away a role that holds `project.members.manage`, `environment.manage`, `sdk_key.manage` or `project.manage` needs a dashboard session with a sign-in in the last 15 minutes (`403`, `session_required` / `reauthentication_required`); tokens can still assign other roles.
 
-**Response** `200 OK` — returns the added member.
+**Response** `200 OK` — returns the member.
 
-**Response** `409 Conflict` — user is already a member.
+**Response** `403 Forbidden` — `code`: `grant_ceiling` or `self_change`.
+
+**Response** `422 Unprocessable Entity` — unknown role, or neither / both of `role` and `role_id`.
+
+::: info Since 0.3.0
+`role: "admin"` gives the built-in **Project admin**, which can manage members, environments and SDK keys. In 0.2.x it gave an editor's rights. Existing project admins were migrated to editors.
+:::
 
 ---
 
@@ -397,7 +412,9 @@ Content-Type: application/json
 { "role": "viewer" }
 ```
 
-**Response** `200 OK` — returns the updated member.
+Same rules as [Add Member](#add-member) (`role` or `role_id`; the old and the new role must be within your permissions).
+
+**Response** `204 No Content`
 
 ---
 
@@ -406,6 +423,8 @@ Content-Type: application/json
 ```http
 DELETE /api/projects/{project_id}/members/{user_id}
 ```
+
+Needs `project.members.manage`, and the member's role must be within your permissions.
 
 **Response** `204 No Content`
 
@@ -477,6 +496,8 @@ Content-Type: application/json
 DELETE /api/projects/{project_id}/environments/{env_id}
 ```
 
+Needs `environment.manage`, plus the permission to change the environment's flags (`flag.write`, or `flag.write_protected` if protected) and, if it requires approval, `change.approve`. Audited (`env.delete`).
+
 **Response** `204 No Content`
 
 **Response** `422 Unprocessable Entity` — cannot delete the default or the last environment.
@@ -506,7 +527,84 @@ Content-Type: application/json
 
 When enabled, `PATCH` requests against flags in this environment no longer apply immediately — see [Partially Update a Flag](#partially-update-a-flag) and [Change Requests](#change-requests).
 
+Needs `environment.manage`. Turning it off also needs `change.approve`; in a protected environment any change needs `flag.write_protected`. Every change is recorded in the audit log (`env.policy.update`).
+
 **Response** `200 OK` — returns the updated environment.
+
+---
+
+### Set Protection <Since v="0.3.0" />
+
+```http
+POST /api/projects/{project_id}/environments/{env_id}/protected
+Content-Type: application/json
+```
+
+```json
+{ "protected": true }
+```
+
+In a protected environment, flag and segment writes (create, change, delete, archive, promote into, schedule, approve) need `flag.write_protected` instead of `flag.write`. Independent of approval. Needs `environment.manage`; turning it off also needs `flag.write_protected`. Audited (`env.policy.update`). Environments list a `protected` field.
+
+**Response** `200 OK` — returns the updated environment.
+
+---
+
+## Roles <Since v="0.3.0" />
+
+See [Roles and permissions](/guide/roles-and-permissions).
+
+### List Permissions
+
+```http
+GET /api/permissions
+```
+
+The permission catalog: `id`, `scope` (`workspace` or `project`), `grantable` (whether a role may contain it), `description`.
+
+### List Roles
+
+```http
+GET /api/roles
+```
+
+Built-in and custom roles: `id`, `key` (`viewer`, `editor`, `admin`, or `null` for a custom role), `builtin`, `name`, `description`, `permissions`, `updated_at`; for workspace admins also `assignments` (how many memberships use it).
+
+### Role Assignments
+
+```http
+GET /api/roles/{id}/assignments
+```
+
+Workspace admin. Who has the role, in which project: `project_id`, `project_name`, `user_id`, `email`, `name`.
+
+### Create, Duplicate, Change and Delete Roles
+
+```http
+POST   /api/roles                  { "name": "Release manager", "description": "", "permissions": ["flag.write_protected", "change.approve"] }
+POST   /api/roles/{id}/duplicate   { "name": "Copy of Editor" }   (name optional)
+PATCH  /api/roles/{id}             { "name"?, "description"?, "permissions"? }
+DELETE /api/roles/{id}
+```
+
+Workspace admin, from a dashboard session with a sign-in or re-authentication in the last 15 minutes (`403`, `code` `session_required` or `reauthentication_required`). Rules:
+
+- `permissions` must be project permissions from the catalog; `project.read` is always added.
+- Names are 1–64 characters and unique.
+- At most 50 custom roles (`409`, `role_limit`).
+- Built-in roles can't be changed or deleted (`409`, `builtin_role`). Duplicate one instead.
+- A role that is still assigned can't be deleted (`409`, `role_in_use`, with `assignments`).
+- A change applies to the next request of everyone with the role.
+
+Responses: `201 Created` with the role (create, duplicate), `200 OK` (change), `204 No Content` (delete).
+
+### Member Candidates
+
+```http
+GET /api/projects/{project_id}/member-candidates
+```
+
+Needs `project.members.manage`. Enabled accounts that are not members yet (`id`, `name`, `email`), for adding members without access to the user list.
 
 ---
 
@@ -1570,7 +1668,7 @@ DELETE /api/tokens/{id}
 
 ## Users
 
-Users are workspace-level. Role here is the workspace role; per-project access is managed via Project Members.
+Users are workspace-level. Role here is the workspace role (`admin`, or `editor` / `viewer` = member, which grants nothing by itself); per-project access is managed via Project Members. See [Roles and permissions](/guide/roles-and-permissions).
 
 ### List Users
 
@@ -1623,6 +1721,23 @@ Content-Type: application/json
 ```
 
 **Response** `422 Unprocessable Entity` — invalid input or password too short.
+
+---
+
+### Change Workspace Role <Since v="0.3.0" />
+
+```http
+PATCH /api/users/{id}
+Content-Type: application/json
+```
+
+```json
+{ "role": "admin" }
+```
+
+`admin`, or `editor` / `viewer` (both are workspace members). Workspace admin, from a dashboard session with a sign-in or re-authentication in the last 15 minutes; tokens are refused. Refused (`422`) for your own account (`self_change`) and for the last active administrator (`last_admin`). While single sign-on is required, refused (`409`, `last_emergency_admin`) for the last usable emergency administrator. A demotion removes emergency access. Audited (`admin.user.role.update`).
+
+**Response** `200 OK` — `{ "id": 7, "role": "admin" }`
 
 ---
 
