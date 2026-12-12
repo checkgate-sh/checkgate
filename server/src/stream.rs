@@ -277,7 +277,7 @@ impl StreamScope {
         if !credential_valid {
             return Ok(false); // the session or token ended
         }
-        if role == "admin" {
+        if crate::authz::WorkspaceRole::from_stored(&role) == crate::authz::WorkspaceRole::Admin {
             return Ok(true);
         }
         if self.admin {
@@ -366,7 +366,7 @@ pub async fn sse_handler(
              SELECT 1 FROM project_members pm WHERE pm.project_id = e.project_id AND pm.user_id = $1)",
         ).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
             .map_err(|_| internal())?;
-        let admin = claims.role == "admin";
+        let admin = crate::authz::is_workspace_admin(claims);
         if rows.is_empty() && !admin {
             metrics.reject(RejectReason::forbidden);
             return Err(forbidden());

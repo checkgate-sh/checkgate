@@ -49,7 +49,17 @@ async fn list_audit(
     Path(env_id): Path<String>,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Vec<AuditEntry>>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
+    if crate::auth::get_session_claims(&jar).is_some() {
+        crate::authz::env_access(
+            &state.db,
+            &jar,
+            &env_id,
+            crate::authz::Permission::AuditRead,
+        )
+        .await?;
+    } else {
+        check_env_access(&state.db, &jar, &env_id).await?;
+    }
     // Clamped like the flag list: an unbounded `limit` returned the whole
     // audit history (with before/after JSON) in one response, and a negative
     // value reached PostgreSQL as an invalid LIMIT/OFFSET (500).

@@ -126,14 +126,16 @@ async fn create_scheduled(
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<ScheduledChange>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
+    let access = super::flags::flag_write_access(&state.db, &jar, &env_id).await?;
 
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if super::flags::lock_environment(&mut tx, &env_id).await? {
+    let env = super::flags::lock_environment_state(&mut tx, &env_id).await?;
+    access.require_flag_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
     super::flags::merge_and_validate(&mut *tx, &env_id, &key, body.patch.clone()).await?;
@@ -150,8 +152,9 @@ async fn create_scheduled(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let row = sqlx::query(
-        "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch) \
-         VALUES ($1::uuid, $2, $3, $4) \
+        "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch, \
+                                        created_by_user_id) \
+         VALUES ($1::uuid, $2, $3, $4, $5) \
          RETURNING id::text, environment_id::text, flag_key, \
                    scheduled_at::text, patch, executed_at::text, created_at::text, attempts, last_error",
     )
@@ -159,6 +162,7 @@ async fn create_scheduled(
     .bind(&key)
     .bind(scheduled_at)
     .bind(&body.patch)
+    .bind(get_session_claims(&jar).map(|c| c.user_id))
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -186,7 +190,7 @@ async fn delete_scheduled(
     jar: AuthContext,
     Path((env_id, id)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
+    super::flags::flag_write_access(&state.db, &jar, &env_id).await?;
 
     let result = sqlx::query(
         "DELETE FROM scheduled_changes \

@@ -12,6 +12,7 @@ pub mod integrations;
 pub mod keys;
 pub mod playground;
 pub mod projects;
+pub mod roles;
 pub mod scheduled;
 pub mod segments;
 pub mod session;
@@ -147,6 +148,7 @@ pub fn read_router() -> Router<AppState> {
         .merge(tokens::read_router())
         .merge(change_requests::read_router())
         .merge(playground::read_router())
+        .merge(roles::read_router())
         .route("/identity-providers", get(crate::identity::admin::list))
         .route(
             "/identity-providers/presets",
@@ -182,12 +184,20 @@ pub fn experiment_write_router() -> Router<AppState> {
     experiments::write_router()
 }
 
-/// Admin-only write routes: environments, SDK keys, users, projects (layer added in main.rs).
-pub fn admin_write_router() -> Router<AppState> {
+/// Project administration routes: environments, SDK keys, projects and
+/// their members (layer added in main.rs; the handlers check the delegated
+/// permission, `crate::authz`).
+pub fn project_admin_write_router() -> Router<AppState> {
     environments::write_router()
         .merge(keys::write_router())
-        .merge(users::write_router())
         .merge(projects::write_router())
+}
+
+/// Workspace-admin write routes: users, roles, single sign-on (layer added
+/// in main.rs).
+pub fn admin_write_router() -> Router<AppState> {
+    users::write_router()
+        .merge(roles::write_router())
         .route("/identity-providers", post(crate::identity::admin::create))
         .route(
             "/identity-providers/{id}",

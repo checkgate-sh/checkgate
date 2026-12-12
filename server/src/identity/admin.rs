@@ -65,7 +65,7 @@ fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 
 fn admin_of(ctx: &AuthContext) -> Result<crate::auth::SessionClaims, ApiError> {
     get_session_claims(ctx)
-        .filter(|c| c.role == "admin")
+        .filter(crate::authz::is_workspace_admin)
         .ok_or_else(|| {
             fail(
                 StatusCode::FORBIDDEN,

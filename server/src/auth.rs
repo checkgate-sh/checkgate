@@ -515,7 +515,9 @@ pub(crate) fn has_csrf_header(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|v| !v.is_empty())
 }
 
-/// Role checks consume only identities validated by require_auth.
+/// Workspace-admin routes (users, single sign-on, webhooks, integrations):
+/// every workspace-scope permission is held by workspace admins only
+/// ([`crate::authz`]). Never open to a `propose` token.
 pub async fn require_admin(
     State(_state): State<AppState>,
     req: Request<axum::body::Body>,
@@ -525,10 +527,9 @@ pub async fn require_admin(
         return Err(StatusCode::FORBIDDEN);
     }
     let claims = request_claims(&req)?;
-    if claims.role != "admin" {
+    if !crate::authz::is_workspace_admin(claims) {
         return Err(StatusCode::FORBIDDEN);
     }
-    // Admin routes are never open to a `propose` token.
     check_write_scope(&req, false)?;
     Ok(next.run(req).await)
 }
@@ -571,48 +572,46 @@ fn check_write_scope(
     }
 }
 
-pub(crate) async fn check_env_role(
-    db: &sqlx::PgPool,
-    claims: &SessionClaims,
-    env_id: &str,
-    write: bool,
-) -> Result<(), StatusCode> {
-    if claims.role == "admin" {
-        return Ok(());
-    }
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT pm.role FROM project_members pm JOIN environments e ON e.project_id = pm.project_id \
-         WHERE e.id = $1::uuid AND pm.user_id = $2",
-    ).bind(env_id).bind(claims.user_id).fetch_optional(db).await
-        .map_err(|e| { warn!(error = %e, "Project role lookup failed"); StatusCode::INTERNAL_SERVER_ERROR })?;
-    match role.as_deref() {
-        Some("admin" | "editor") => Ok(()),
-        Some("viewer") if !write => Ok(()),
-        _ => Err(StatusCode::FORBIDDEN),
-    }
-}
-
-/// Scoped writes use the project membership role; workspace admins bypass it.
-pub async fn require_editor(
-    State(state): State<AppState>,
+/// Project-scoped write routes (flags, change requests, segments, schedules,
+/// experiments). Refuses SDK keys and checks the token scope (a `propose`
+/// token only on [`propose_route_allowed`] routes); the handler then checks
+/// the permission the route needs in that project ([`crate::authz`]), so a
+/// custom role is honoured route by route. Before v0.3.0 M3 this layer
+/// decided by the membership role and gave a workspace `editor` every
+/// project on routes without an environment in the path (S-06): that branch
+/// is gone.
+pub async fn require_project_write(
+    State(_state): State<AppState>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    check_project_write(&req, true)?;
+    Ok(next.run(req).await)
+}
+
+/// Project administration routes (members, environments, SDK keys, the
+/// project): like [`require_project_write`], but never open to a `propose`
+/// token. Workspace admins and holders of the delegated permissions pass;
+/// the handler checks which.
+pub async fn require_project_admin_write(
+    State(_state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    check_project_write(&req, false)?;
+    Ok(next.run(req).await)
+}
+
+fn check_project_write(
+    req: &Request<axum::body::Body>,
+    allow_propose: bool,
+) -> Result<(), StatusCode> {
     if req.extensions().get::<SdkKeyEntry>().is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    check_write_scope(&req, true)?;
-    let claims = request_claims(&req)?;
-    let mut parts = req.uri().path().split('/');
-    if let Some(env_id) = parts
-        .find(|p| *p == "environments")
-        .and_then(|_| parts.next())
-    {
-        check_env_role(&state.db, claims, env_id, true).await?;
-    } else if !matches!(claims.role.as_str(), "admin" | "editor") {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(next.run(req).await)
+    check_write_scope(req, allow_propose)?;
+    request_claims(req)?;
+    Ok(())
 }
 
 #[cfg(test)]

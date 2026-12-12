@@ -8,6 +8,7 @@
 //! `super::flags::create_flag` for the queueing side.
 
 use crate::auth::{Actor, AuthContext, get_session_claims};
+use crate::authz::{self, EnvAccess, Permission};
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -189,6 +190,51 @@ fn may_review(requested_by_user_id: Option<i64>, requested_by: &str, reviewer: A
     requested_by_user_id.is_some_and(|id| id != reviewer.user_id) && requested_by != reviewer.email
 }
 
+/// Who may approve or reject: holders of [`Permission::ChangeApprove`],
+/// and in a protected environment also [`Permission::FlagWriteProtected`]
+/// (approving applies the change). A `propose` token never reaches these
+/// routes (`require_project_write`).
+async fn review_access(
+    db: &sqlx::PgPool,
+    jar: &AuthContext,
+    env_id: &str,
+) -> Result<EnvAccess, StatusCode> {
+    let access = authz::env_access(db, jar, env_id, Permission::ChangeApprove).await?;
+    require_review(&access, access.protected)?;
+    Ok(access)
+}
+
+/// [`require_review`] with the reviewer's permissions read inside `tx`
+/// (locking the account, membership and role rows).
+async fn require_review_locked(
+    tx: &mut sqlx::PgTransaction<'_>,
+    user_id: i64,
+    env_id: &str,
+    protected: bool,
+) -> Result<(), StatusCode> {
+    let permissions = authz::env_permissions_locked(tx, user_id, env_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Permission re-check failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    require_review(
+        &EnvAccess {
+            permissions,
+            protected,
+        },
+        protected,
+    )
+}
+
+fn require_review(access: &EnvAccess, protected: bool) -> Result<(), StatusCode> {
+    access.require(Permission::ChangeApprove)?;
+    if protected {
+        access.require(Permission::FlagWriteProtected)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -233,7 +279,7 @@ pub async fn approve_change_request(
     jar: AuthContext,
     Path((env_id, id)): Path<(String, i64)>,
 ) -> Result<Json<super::flags::FlagWithMetadata>, StatusCode> {
-    super::flags::check_env_access(&state.db, &jar, &env_id).await?;
+    let access = review_access(&state.db, &jar, &env_id).await?;
     let claims = get_session_claims(&jar).ok_or(StatusCode::UNAUTHORIZED)?;
     let reviewer = claims.actor();
 
@@ -242,6 +288,13 @@ pub async fn approve_change_request(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    // Protection is checked again under the environment lock (taken before
+    // the request's, the order every approval uses).
+    let env = super::flags::lock_environment_state(&mut tx, &env_id).await?;
+    require_review(&access, env.protected)?;
+    // And the reviewer's permissions, read again under lock: a concurrent
+    // demotion waits for this approval or is seen here.
+    require_review_locked(&mut tx, claims.user_id, &env_id, env.protected).await?;
     let row = lock_pending(&mut tx, &env_id, id).await?;
     let status: String = row.get("status");
     if status != "pending" {
@@ -350,9 +403,15 @@ pub async fn reject_change_request(
     Path((env_id, id)): Path<(String, i64)>,
     Json(req): Json<RejectRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    super::flags::check_env_access(&state.db, &jar, &env_id).await?;
+    review_access(&state.db, &jar, &env_id).await?;
     let claims = get_session_claims(&jar).ok_or(StatusCode::UNAUTHORIZED)?;
     let reviewer = claims.actor();
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let env = super::flags::lock_environment_state(&mut tx, &env_id).await?;
+    require_review_locked(&mut tx, claims.user_id, &env_id, env.protected).await?;
 
     // RETURNING the flag key so the rejection notification can name the flag —
     // "change request rejected" alone isn't actionable in a chat channel.
@@ -367,7 +426,7 @@ pub async fn reject_change_request(
     .bind(&req.reason)
     .bind(id)
     .bind(&env_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to reject change request");
@@ -377,6 +436,10 @@ pub async fn reject_change_request(
     let Some(row) = row else {
         return Err(StatusCode::NOT_FOUND);
     };
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit rejection");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let flag_key: String = row.get("flag_key");
 
     crate::notify::notify(
@@ -410,10 +473,19 @@ pub async fn cancel_change_request(
     jar: AuthContext,
     Path((env_id, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, StatusCode> {
-    super::flags::check_env_access(&state.db, &jar, &env_id).await?;
+    // Withdrawing is for people who can change flags here (as before 0.3.0,
+    // when the route needed an editor): any flag write permission, so a
+    // request filed before the environment became protected can still be
+    // withdrawn.
+    let access = authz::env_access(&state.db, &jar, &env_id, Permission::ProjectRead).await?;
+    if !access.has(Permission::FlagWrite) && !access.has(Permission::FlagWriteProtected) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let claims = get_session_claims(&jar);
-    let is_admin =
-        claims.as_ref().is_some_and(|c| c.role == "admin") && !crate::auth::is_propose_token(&jar);
+    let is_admin = claims
+        .as_ref()
+        .is_some_and(crate::authz::is_workspace_admin)
+        && !crate::auth::is_propose_token(&jar);
     let Some(caller_id) = claims.map(|c| c.user_id) else {
         return Err(StatusCode::FORBIDDEN);
     };

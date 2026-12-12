@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,7 +63,7 @@ pub async fn list_users(
     jar: AuthContext,
 ) -> Result<Json<Vec<UserInfo>>, StatusCode> {
     // Only workspace admins — editors/viewers cannot enumerate all workspace accounts.
-    if get_session_claims(&jar).is_none_or(|claims| claims.role != "admin") {
+    if get_session_claims(&jar).is_none_or(|claims| !crate::authz::is_workspace_admin(&claims)) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -258,7 +258,10 @@ pub async fn delete_user(
     let role: String = user_row.get("role");
     let disabled: bool = user_row.get("disabled");
 
-    if role == "admin" && !disabled && !another_enabled_admin(&mut tx, id).await? {
+    if crate::authz::WorkspaceRole::from_stored(&role) == crate::authz::WorkspaceRole::Admin
+        && !disabled
+        && !another_enabled_admin(&mut tx, id).await?
+    {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -297,6 +300,152 @@ pub async fn delete_user(
     // Its sessions and tokens were deleted with it; close its streams now.
     super::account::signal_recheck(&state, id).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct UpdateUserRoleRequest {
+    /// `admin`, or `editor` / `viewer` (both: workspace member).
+    pub role: String,
+}
+
+/// `PATCH /api/users/{id}`: changes a workspace role (v0.3.0 M3, S-04).
+///
+/// Workspace admin, from a dashboard session with a password sign-in or
+/// re-authentication in the last 15 minutes (not a token): granting or
+/// removing workspace admin is the most sensitive change there is. Refused
+/// for yourself, for the last enabled workspace admin, and (while single
+/// sign-on is required) for the last usable emergency administrator. A
+/// demotion takes away emergency access, closes the account's
+/// workspace-wide streams on every instance, and applies to its next
+/// request everywhere (roles are read per request). Audited in the same
+/// transaction.
+pub async fn update_user_role(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateUserRoleRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let fail = |status: StatusCode, msg: &str, code: &str| {
+        (status, Json(json!({ "error": msg, "code": code })))
+    };
+    let (claims, _) =
+        crate::identity::policy::require_recent_admin_for(&state, &ctx, "workspace roles").await?;
+    let role = req.role.trim();
+    if !matches!(role, "admin" | "editor" | "viewer") {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Role must be admin, editor or viewer.",
+            "unknown_role",
+        ));
+    }
+    if claims.user_id == id {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "You cannot change your own workspace role. Ask another administrator.",
+            "self_change",
+        ));
+    }
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let status_only = |status: StatusCode| (status, Json(json!({ "error": "Internal error." })));
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| status_only(StatusCode::INTERNAL_SERVER_ERROR))?;
+
+    // Lock order: policy row → users (as disable and delete).
+    if role != "admin" {
+        crate::identity::policy::protect_last_emergency(&mut tx, id).await?;
+    }
+    // The caller is still an enabled workspace admin at commit time: a
+    // concurrent demotion of the caller waits for this transaction or is
+    // seen here (lock order: policy row → caller → target → other admins).
+    let caller: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+    )
+    .bind(claims.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| status_only(lock_error("Failed to lock the caller")(e)))?;
+    if !caller.is_some_and(|r| {
+        crate::authz::WorkspaceRole::from_stored(&r) == crate::authz::WorkspaceRole::Admin
+    }) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Only workspace administrators can change workspace roles.",
+            "not_admin",
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT role, disabled_at IS NOT NULL AS disabled FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| status_only(lock_error("Failed to fetch user for role change")(e)))?
+    .ok_or_else(|| fail(StatusCode::NOT_FOUND, "No such account.", "not_found"))?;
+    let before: String = row.get("role");
+    let disabled: bool = row.get("disabled");
+    if before == role {
+        return Ok(Json(json!({ "id": id, "role": role })));
+    }
+    let demotion =
+        crate::authz::WorkspaceRole::from_stored(&before) == crate::authz::WorkspaceRole::Admin;
+    if demotion
+        && !disabled
+        && !another_enabled_admin(&mut tx, id)
+            .await
+            .map_err(status_only)?
+    {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This is the last active workspace administrator.",
+            "last_admin",
+        ));
+    }
+    sqlx::query(
+        "UPDATE users SET role = $1, \
+             emergency_access = CASE WHEN $1 = 'admin' THEN emergency_access ELSE false END \
+         WHERE id = $2",
+    )
+    .bind(role)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to update workspace role");
+        status_only(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::UserRoleUpdate,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            details: Some(json!({ "before": before, "after": role })),
+        },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to audit workspace role change");
+        status_only(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit workspace role change");
+        status_only(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
+    info!(user_id = id, before = %before, after = %role, "Workspace role changed");
+    if demotion {
+        // Workspace-wide streams of a former admin close now on every
+        // instance (they would at the next recheck otherwise).
+        super::account::signal_recheck(&state, id).await;
+    }
+    Ok(Json(json!({ "id": id, "role": role })))
 }
 
 /// A database error while locking account rows. Two concurrent removals of
@@ -377,7 +526,10 @@ pub async fn disable_user(
     if row.get::<bool, _>("disabled") {
         return Ok(Json(json!({ "disabled": true, "sessions_ended": 0 })));
     }
-    if row.get::<String, _>("role") == "admin" && !another_enabled_admin(&mut tx, id).await? {
+    if crate::authz::WorkspaceRole::from_stored(&row.get::<String, _>("role"))
+        == crate::authz::WorkspaceRole::Admin
+        && !another_enabled_admin(&mut tx, id).await?
+    {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     sqlx::query("UPDATE users SET disabled_at = NOW() WHERE id = $1")
@@ -494,7 +646,7 @@ pub async fn list_user_sessions(
     Path(id): Path<i64>,
 ) -> Result<Json<Vec<sessions::SessionInfo>>, StatusCode> {
     let claims = admin_claims(&ctx)?;
-    if claims.role != "admin" {
+    if !crate::authz::is_workspace_admin(&claims) {
         return Err(StatusCode::FORBIDDEN);
     }
     let current = (claims.user_id == id)
@@ -637,6 +789,7 @@ pub fn write_router() -> Router<AppState> {
     Router::new()
         .route("/users", post(create_user))
         .route("/users/{id}", delete(delete_user))
+        .route("/users/{id}", patch(update_user_role))
         .route("/users/{id}/disable", post(disable_user))
         .route("/users/{id}/enable", post(enable_user))
         .route("/users/{id}/sessions", delete(revoke_user_sessions))

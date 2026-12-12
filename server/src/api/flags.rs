@@ -1,4 +1,5 @@
 use crate::auth::{Actor, AuthContext, SessionClaims, get_session_claims};
+use crate::authz::{self, EnvAccess, Permission};
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -70,16 +71,16 @@ pub struct EnvFlagPath {
 // Project access helper
 // ---------------------------------------------------------------------------
 
-/// Verifies the caller can access the project that owns `env_id`.
-/// Workspace admins always pass, an SDK key only for its bound environment,
-/// and everyone else must be a project member.
+/// Verifies the caller can read the project that owns `env_id`
+/// ([`Permission::ProjectRead`]). Workspace admins always pass, an SDK key
+/// only for its bound environment.
 pub(super) async fn check_env_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
     env_id: &str,
 ) -> Result<(), StatusCode> {
-    if let Some(claims) = get_session_claims(jar) {
-        crate::auth::check_env_role(db, &claims, env_id, false).await?;
+    if get_session_claims(jar).is_some() {
+        authz::env_access(db, jar, env_id, Permission::ProjectRead).await?;
     } else {
         check_sdk_key_env(jar, env_id)?;
     }
@@ -96,8 +97,9 @@ pub(super) fn check_sdk_key_env(jar: &AuthContext, env_id: &str) -> Result<(), S
 }
 
 /// Authorizes analytics ingest (impressions and goal events). SDK keys may
-/// report only for their own environment; users and PATs need write access to
-/// the environment, so a viewer or `read_only` token cannot skew experiments.
+/// report only for their own environment; users and PATs need
+/// [`Permission::AnalyticsIngest`] (and a writing token), so a viewer or
+/// `read_only` token cannot skew experiments.
 pub(super) async fn check_ingest_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
@@ -105,20 +107,56 @@ pub(super) async fn check_ingest_access(
 ) -> Result<(), StatusCode> {
     if get_session_claims(jar).is_some() {
         crate::auth::check_write_scope_ctx(jar)?;
-        return check_env_write_access(db, jar, env_id).await;
+        authz::env_access(db, jar, env_id, Permission::AnalyticsIngest).await?;
+        return Ok(());
     }
     check_sdk_key_env(jar, env_id)
 }
 
-pub(super) async fn check_env_write_access(
+/// The caller's access for a flag write in `env_id`: [`Permission::FlagWrite`],
+/// or [`Permission::FlagWriteProtected`] when the environment is protected.
+/// The protection is read again under the environment lock
+/// ([`lock_environment_state`]) before the write commits.
+pub(crate) async fn flag_write_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
     env_id: &str,
-) -> Result<(), StatusCode> {
-    if let Some(claims) = get_session_claims(jar) {
-        crate::auth::check_env_role(db, &claims, env_id, true).await?;
-    }
-    Ok(())
+) -> Result<EnvAccess, StatusCode> {
+    let access = authz::env_access(db, jar, env_id, Permission::ProjectRead).await?;
+    access.require_flag_write(access.protected)?;
+    Ok(access)
+}
+
+/// The environment's policy, read under a lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EnvLock {
+    pub require_approval: bool,
+    pub protected: bool,
+}
+
+/// [`lock_environment`], returning protection too: write handlers re-check
+/// [`EnvAccess::require_flag_write`] with it, so a protection change
+/// committed after the first check cannot let the write through (the
+/// policy update needs a row lock this shared lock excludes).
+pub(crate) async fn lock_environment_state(
+    tx: &mut sqlx::PgTransaction<'_>,
+    env_id: &str,
+) -> Result<EnvLock, StatusCode> {
+    let row: (bool, bool) = sqlx::query_as(
+        "SELECT require_approval, protected FROM environments WHERE id = $1::uuid FOR SHARE",
+    )
+    .bind(env_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Environment lock failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(EnvLock {
+        require_approval: row.0,
+        protected: row.1,
+    })
 }
 
 /// Serialize approval-policy changes with mutations of this environment.
@@ -151,9 +189,9 @@ pub(crate) async fn lock_environment(
 pub(crate) async fn lock_environment_for_segment_write(
     tx: &mut sqlx::PgTransaction<'_>,
     env_id: &str,
-) -> Result<bool, StatusCode> {
-    sqlx::query_scalar(
-        "SELECT require_approval FROM environments WHERE id = $1::uuid FOR NO KEY UPDATE",
+) -> Result<EnvLock, StatusCode> {
+    let row: (bool, bool) = sqlx::query_as(
+        "SELECT require_approval, protected FROM environments WHERE id = $1::uuid FOR NO KEY UPDATE",
     )
     .bind(env_id)
     .fetch_optional(&mut **tx)
@@ -162,7 +200,11 @@ pub(crate) async fn lock_environment_for_segment_write(
         error!(error = %e, "Environment lock failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?
-    .ok_or(StatusCode::NOT_FOUND)
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(EnvLock {
+        require_approval: row.0,
+        protected: row.1,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -395,8 +437,8 @@ async fn create_flag(
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
 
-    check_env_access(&state.db, &jar, &env_id).await?;
-    // A `propose` token never creates flags (`require_editor` already refuses
+    let access = flag_write_access(&state.db, &jar, &env_id).await?;
+    // A `propose` token never creates flags (`require_project_write` already refuses
     // the route; this is defence in depth). A created flag is served to SDKs at
     // once, and even a disabled one changes what code that already reads the
     // key gets (`false` instead of its own default) — with no review. Creating
@@ -412,11 +454,12 @@ async fn create_flag(
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let protected = lock_environment(&mut tx, &env_id).await?;
+    let env = lock_environment_state(&mut tx, &env_id).await?;
+    access.require_flag_write(env.protected)?;
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
 
-    if protected && !is_inert(&req.flag) {
+    if env.require_approval && !is_inert(&req.flag) {
         let requested_by = actor.ok_or(StatusCode::UNAUTHORIZED)?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM flags WHERE key = $1 AND environment_id = $2::uuid)",
@@ -465,9 +508,9 @@ async fn create_flag(
         return Ok((StatusCode::ACCEPTED, Json(cr)).into_response());
     }
 
-    // An existing key is never overwritten in a protected environment (that
+    // An existing key is never overwritten in an approval-gated environment (that
     // would bypass approval).
-    let created = insert_flag_in_tx(&mut tx, &env_id, req, !protected).await?;
+    let created = insert_flag_in_tx(&mut tx, &env_id, req, !env.require_approval).await?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -626,14 +669,16 @@ async fn delete_flag(
     jar: AuthContext,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &path.env_id).await?;
+    let access = flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if lock_environment(&mut tx, &path.env_id).await? {
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    access.require_flag_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -925,14 +970,18 @@ async fn patch_flag(
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
 
-    check_env_access(&state.db, &jar, &path.env_id).await?;
+    // Queuing a change request needs the same permission as applying the
+    // change: an approver applies it, but the request is the caller's.
+    let access = flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let require_approval = lock_environment(&mut tx, &path.env_id).await?;
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    access.require_flag_write(env.protected)?;
+    let require_approval = env.require_approval;
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
     if !require_approval && !crate::auth::is_propose_token(&jar) {
@@ -995,14 +1044,17 @@ async fn promote_flag(
         .and_then(|v| v.as_str())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?
         .to_string();
-    check_env_write_access(&state.db, &jar, &target_env_id).await?;
+    // The target may be in another project: its own permissions decide.
+    let target = flag_write_access(&state.db, &jar, &target_env_id).await?;
 
     let mut db_tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    if lock_environment(&mut db_tx, &target_env_id).await? {
+    let env = lock_environment_state(&mut db_tx, &target_env_id).await?;
+    target.require_flag_write(env.protected)?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -1095,7 +1147,7 @@ async fn set_archived(
     path: &EnvFlagPath,
     archived: bool,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    check_env_access(&state.db, jar, &path.env_id).await?;
+    flag_write_access(&state.db, jar, &path.env_id).await?;
 
     let row = sqlx::query(
         "UPDATE flags SET archived_at = CASE WHEN $3 THEN NOW() ELSE NULL END \

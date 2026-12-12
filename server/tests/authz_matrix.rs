@@ -54,10 +54,144 @@ const BASELINE_FILE: &str = "tests/authz_matrix_v0.2.1.txt";
 const ADDITIONS_FILE: &str = "tests/authz_matrix_additions.txt";
 
 /// Cells whose status differs from v0.2.1 on purpose:
-/// `(row, principal, v0.2.1 status, current status, reason)`. Empty: M1.0
-/// changes who owns a historical request (deleted and re-created accounts,
-/// tested in `identity.rs`), and no route-level outcome for live accounts.
-const INTENDED_CHANGES: &[(&str, &str, &str, &str, &str)] = &[];
+/// `(row, principal, v0.2.1 status, current status, reason)`.
+///
+/// M3 (decision D-07): a project `admin` assigned **after** the upgrade is
+/// the new built-in Project admin, which may manage the project's members,
+/// environments and SDK keys. In v0.2.1 the same assignment gave an editor's
+/// rights (S-05). Existing project admins are migrated to `editor` and keep
+/// exactly their v0.2.1 rights (`rbac_migration.rs`); the matrix assigns
+/// `admin` through the API, so it sees the new role.
+const INTENDED_CHANGES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "POST /api/projects/{id}/members",
+        "p_admin",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{id}/members",
+        "pa_rw",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "PATCH /api/projects/{id}/members/{user_id}",
+        "p_admin",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "PATCH /api/projects/{id}/members/{user_id}",
+        "pa_rw",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{id}/members/{user_id}",
+        "p_admin",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{id}/members/{user_id}",
+        "pa_rw",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments",
+        "p_admin",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments",
+        "pa_rw",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{project_id}/environments/{env_id}",
+        "p_admin",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{project_id}/environments/{env_id}",
+        "pa_rw",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/default",
+        "p_admin",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/default",
+        "pa_rw",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/require-approval",
+        "p_admin",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/environments/{env_id}/require-approval",
+        "pa_rw",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/keys",
+        "p_admin",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "POST /api/projects/{project_id}/keys",
+        "pa_rw",
+        "403",
+        "200",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{project_id}/keys/{id}",
+        "p_admin",
+        "403",
+        "204",
+        D07,
+    ),
+    (
+        "DELETE /api/projects/{project_id}/keys/{id}",
+        "pa_rw",
+        "403",
+        "204",
+        D07,
+    ),
+];
+
+const D07: &str = "D-07: a project admin assigned after 0.3.0 is the delegated Project admin";
 
 // ---------------------------------------------------------------------------
 // Principals
@@ -296,6 +430,17 @@ const CASES: &[Case] = &[
     c("POST", "/account/reauthenticate", Api),
     c("POST", "/account/reauthenticate/sso", Api),
     c("POST", "/sso-invite/start", ApiAuth),
+    // v0.3.0 M3: workspace roles, custom roles, protection, the member
+    // picker (expected codes in ADDITIONS_FILE).
+    c("PATCH", "/users/{id}", Api),
+    c("GET", "/permissions", Api),
+    c("GET", "/roles", Api),
+    c("GET", "/roles/{id}/assignments", Api),
+    c("POST", "/roles", Api),
+    c("PATCH", "/roles/{id}", Api),
+    c("DELETE", "/roles/{id}", Api),
+    c("POST", "/roles/{id}/duplicate", Api),
+    c("GET", "/projects/{id}/member-candidates", Api),
     c("GET", "/tokens", Api),
     c("POST", "/tokens", Api),
     v("DELETE", "/tokens/{id}", "editor's token"),
@@ -324,6 +469,13 @@ const CASES: &[Case] = &[
     c(
         "POST",
         "/projects/{project_id}/environments/{env_id}/require-approval",
+        Api,
+    ),
+    // v0.3.0 M3 (expected codes in ADDITIONS_FILE). After the list row: it
+    // creates environments.
+    c(
+        "POST",
+        "/projects/{project_id}/environments/{env_id}/protected",
         Api,
     ),
     c("GET", "/projects/{project_id}/keys", Api),
@@ -1020,6 +1172,44 @@ impl Fx {
             .to_string()
     }
 
+    /// A custom role made by the workspace admin from a fresh sign-in (role
+    /// changes need one from the last 15 minutes).
+    async fn fresh_role(&self, n: u32) -> String {
+        let admin = login(&self.server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+        let role = request(
+            &admin,
+            "POST",
+            &self.server.url("/api/roles"),
+            Some(json!({ "name": format!("Fresh {n}"), "permissions": ["segment.write"] })),
+            201,
+        )
+        .await;
+        id_of(&role)
+    }
+
+    /// One custom role the non-deleting role rows share.
+    async fn shared_role(&self) -> String {
+        let admin = login(&self.server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+        let roles = request(&admin, "GET", &self.server.url("/api/roles"), None, 200).await;
+        if let Some(role) = roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "Shared role")
+        {
+            return id_of(role);
+        }
+        let role = request(
+            &admin,
+            "POST",
+            &self.server.url("/api/roles"),
+            Some(json!({ "name": "Shared role", "permissions": ["segment.write"] })),
+            201,
+        )
+        .await;
+        id_of(&role)
+    }
+
     async fn fresh_env(&self, n: u32) -> String {
         self.post(
             &format!("/api/projects/{}/environments", self.project),
@@ -1204,6 +1394,42 @@ impl Fx {
                 None
             }
             ("POST", "/projects", _) => Some(json!({ "name": format!("Project {n}") })),
+            ("PATCH", "/users/{id}", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                params.push(("{id}", self.fresh_user(n).await));
+                Some(json!({ "role": "editor" }))
+            }
+            ("GET", "/permissions" | "/roles", _) => None,
+            ("POST", "/roles", _) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                Some(json!({ "name": format!("Role {n}"), "permissions": ["flag.write"] }))
+            }
+            (_, "/roles/{id}" | "/roles/{id}/duplicate" | "/roles/{id}/assignments", _) => {
+                if p.is_session() && case.method != "GET" {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                // At most 50 custom roles: a fresh one only where the row
+                // deletes it.
+                let role = if case.method == "DELETE" {
+                    self.fresh_role(n).await
+                } else {
+                    self.shared_role().await
+                };
+                params.push(("{id}", role));
+                match (case.method, case.route.ends_with("duplicate")) {
+                    ("PATCH", _) => Some(json!({ "description": "changed" })),
+                    ("POST", true) => Some(json!({ "name": format!("Copy {n}") })),
+                    _ => None,
+                }
+            }
+            ("GET", "/projects/{id}/member-candidates", _) => {
+                params.push(("{id}", self.project.clone()));
+                None
+            }
             ("GET", "/projects/{id}" | "/projects/{id}/members", _) => {
                 params.push(("{id}", self.project.clone()));
                 None
@@ -1244,15 +1470,18 @@ impl Fx {
                 _,
                 "/projects/{project_id}/environments/{env_id}"
                 | "/projects/{project_id}/environments/{env_id}/default"
-                | "/projects/{project_id}/environments/{env_id}/require-approval",
+                | "/projects/{project_id}/environments/{env_id}/require-approval"
+                | "/projects/{project_id}/environments/{env_id}/protected",
                 _,
             ) => {
                 let env = self.fresh_env(n).await;
                 params.retain(|(k, _)| *k != "{env_id}");
                 params.push(("{env_id}", env));
-                case.route
-                    .ends_with("require-approval")
-                    .then(|| json!({ "require_approval": true }))
+                match case.route.rsplit('/').next().unwrap() {
+                    "require-approval" => Some(json!({ "require_approval": true })),
+                    "protected" => Some(json!({ "protected": true })),
+                    _ => None,
+                }
             }
             ("POST", "/projects/{project_id}/keys", _) => {
                 Some(json!({ "name": format!("k{n}"), "environment_id": self.env }))
