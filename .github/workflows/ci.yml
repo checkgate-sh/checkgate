@@ -273,6 +273,9 @@ jobs:
           # never ran them.
           cargo test -p server --test rbac -- --nocapture
           cargo test -p server --test rbac_migration -- --nocapture
+          # v0.3.0 M4: groups, provider group mapping, provisioning.
+          cargo test -p server --test groups -- --nocapture
+          cargo test -p server --test oidc_groups -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.

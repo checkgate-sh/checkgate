@@ -743,6 +743,13 @@ pub(crate) async fn run_cleanup(db: PgPool, cancel: CancellationToken) {
                 if let Err(e) = crate::identity::cleanup_consumed(&db).await {
                     warn!(error = %e, "Cleanup of completed sign-in transactions failed");
                 }
+                // External group memberships expired over a week ago (M4;
+                // expired ones already grant nothing).
+                match crate::identity::groups::cleanup_expired(&db).await {
+                    Ok(n) if n > 0 => info!(deleted = n, "Expired group memberships cleaned up"),
+                    Ok(_) => {}
+                    Err(e) => warn!(error = %e, "Cleanup of expired group memberships failed"),
+                }
             }
             Err(e) => warn!(error = %e, "Session cleanup failed; retrying next hour"),
         }

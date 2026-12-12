@@ -107,13 +107,13 @@ pub struct AddMemberRequest {
     pub choice: RoleChoice,
 }
 
-type ApiError = (StatusCode, Json<serde_json::Value>);
+pub(crate) type ApiError = (StatusCode, Json<serde_json::Value>);
 
-fn fail(status: StatusCode, msg: &str, code: &str) -> ApiError {
+pub(crate) fn fail(status: StatusCode, msg: &str, code: &str) -> ApiError {
     (status, Json(json!({ "error": msg, "code": code })))
 }
 
-fn bare(status: StatusCode) -> ApiError {
+pub(crate) fn bare(status: StatusCode) -> ApiError {
     let msg = match status {
         StatusCode::FORBIDDEN => "You do not have permission to do this in this project.",
         StatusCode::NOT_FOUND => "Not found.",
@@ -125,7 +125,7 @@ fn bare(status: StatusCode) -> ApiError {
 
 /// A database error. A deadlock between two concurrent membership changes
 /// (two admins changing each other) aborts one of them: `409`, try again.
-fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
+pub(crate) fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
     move |e| {
         if e.as_database_error()
             .and_then(|d| d.code())
@@ -256,18 +256,22 @@ async fn list_projects(
             StatusCode::INTERNAL_SERVER_ERROR
         })?
     } else {
-        // Non-admin: only projects where the user has membership.
+        // Non-admin: projects the user can read through a direct membership
+        // or a group grant. One row per readable grant; rows of one project
+        // are adjacent (ordered by project) and merged below.
         sqlx::query(concat!(
             "SELECT p.id::text, p.name, p.slug, p.created_at::text, \
              (SELECT COUNT(*) FROM environments e WHERE e.project_id = p.id) AS environment_count, \
              (SELECT COUNT(*) FROM project_members pm2 WHERE pm2.project_id = p.id) AS member_count, \
              r.builtin_key, r.permissions \
              FROM projects p \
-             JOIN project_members pm ON pm.project_id = p.id \
-             JOIN roles r ON r.id = pm.role_id \
-             WHERE pm.user_id = $1 AND ",
+             JOIN ",
+            authz::effective_grants_sql!(),
+            " g ON g.project_id = p.id \
+             JOIN roles r ON r.id = g.role_id \
+             WHERE g.user_id = $1 AND ",
             authz::role_reads_project_sql!(),
-            " ORDER BY p.created_at ASC"
+            " ORDER BY p.created_at ASC, p.id"
         ))
         .bind(claims.user_id)
         .fetch_all(&state.db)
@@ -278,25 +282,41 @@ async fn list_projects(
         })?
     };
 
-    let projects = rows
-        .iter()
-        .map(|r| {
-            let permissions = if admin {
-                PermissionSet::all()
-            } else {
-                let builtin: Option<String> = r.get("builtin_key");
-                let stored: Option<Vec<String>> = r.get("permissions");
-                authz::role_permissions(builtin.as_deref(), &stored.unwrap_or_default())
-            };
+    let mut projects: Vec<(ProjectSummary, PermissionSet)> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let permissions = if admin {
+            PermissionSet::all()
+        } else {
+            let builtin: Option<String> = r.get("builtin_key");
+            let stored: Option<Vec<String>> = r.get("permissions");
+            authz::role_permissions(builtin.as_deref(), &stored.unwrap_or_default())
+        };
+        let id: String = r.get("id");
+        if let Some((last, held)) = projects.last_mut()
+            && last.id == id
+        {
+            // Another grant in the same project (a group's): OR it in.
+            *held = held.union(permissions);
+            continue;
+        }
+        projects.push((
             ProjectSummary {
-                id: r.get("id"),
+                id,
                 name: r.get("name"),
                 slug: r.get("slug"),
                 environment_count: r.get("environment_count"),
                 member_count: r.get("member_count"),
                 created_at: r.get("created_at"),
-                permissions: project_permission_ids(permissions),
-            }
+                permissions: Vec::new(),
+            },
+            permissions,
+        ));
+    }
+    let projects = projects
+        .into_iter()
+        .map(|(mut summary, permissions)| {
+            summary.permissions = project_permission_ids(permissions);
+            summary
         })
         .collect();
 
@@ -624,14 +644,14 @@ async fn member_candidates(
 
 /// A role row, locked `FOR SHARE` so it cannot be edited or deleted before
 /// the assignment commits.
-struct ResolvedRole {
-    id: i64,
-    builtin_key: Option<String>,
-    name: String,
-    permissions: PermissionSet,
+pub(crate) struct ResolvedRole {
+    pub(crate) id: i64,
+    pub(crate) builtin_key: Option<String>,
+    pub(crate) name: String,
+    pub(crate) permissions: PermissionSet,
 }
 
-async fn resolve_role(
+pub(crate) async fn resolve_role(
     conn: &mut sqlx::PgConnection,
     choice: &RoleChoice,
 ) -> Result<ResolvedRole, ApiError> {
@@ -712,7 +732,7 @@ async fn current_member_role(
     }))
 }
 
-fn role_json(role: &ResolvedRole) -> serde_json::Value {
+pub(crate) fn role_json(role: &ResolvedRole) -> serde_json::Value {
     json!({ "role_id": role.id, "role": role.name })
 }
 
@@ -754,7 +774,7 @@ const ADMINISTRATION: [Permission; 4] = [
     Permission::ProjectManage,
 ];
 
-async fn require_recent_for_admin_roles(
+pub(crate) async fn require_recent_for_admin_roles(
     state: &AppState,
     jar: &AuthContext,
     roles: &[&ResolvedRole],
@@ -785,7 +805,7 @@ async fn mark_writer(tx: &mut sqlx::PgTransaction<'_>) -> Result<(), ApiError> {
 }
 
 /// The grant ceiling over every role the change gives or takes away.
-fn check_ceiling(
+pub(crate) fn check_ceiling(
     claims: &SessionClaims,
     project_id: &str,
     actor: PermissionSet,

@@ -49,6 +49,17 @@
 --     Those pending changes are moved to rollback_parked_scheduled_changes,
 --     so 0.2.1 does not apply them. (Changes in approval environments stay:
 --     0.2.1 holds them too.)
+--   * Groups (M4). 0.2.1 reads direct project memberships only, so group
+--     grants give nothing there (never more). They are not left in place
+--     either: starting 0.3.0 again must not bring back a group grant that
+--     someone lost meanwhile (a project deleted and recreated, a person
+--     removed while 0.2.1 ran). Every group grant is moved to
+--     rollback_parked_group_grants (an administrator gives them again), and
+--     memberships from identity providers are deleted (the next sign-in
+--     gives them again from current claims). Groups, manual members and
+--     provider mappings stay. Pending scheduled changes whose author may
+--     write only through a group are parked like the other held changes
+--     (0.2.1 would run them with nobody allowed to make them).
 --   * Protected environments (M3). 0.2.1 cannot protect an environment:
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you
@@ -168,6 +179,9 @@ BEGIN
         -- write permission the environment needs (built-in Editor and Project
         -- admin hold both; Viewer neither; a custom role needs project.read and
         -- the permission).
+        -- Judged on direct memberships only: group grants are parked below
+        -- (M4), so a change only a group grant allows would run under 0.2.1
+        -- with nobody allowed to make it. It is parked instead.
         CREATE TABLE IF NOT EXISTS rollback_parked_scheduled_changes (LIKE scheduled_changes);
         WITH held AS (
             DELETE FROM scheduled_changes s
@@ -237,8 +251,47 @@ BEGIN
         relabeled, protected_envs;
 END $$;
 
+DO $$
+DECLARE
+    parked_grants bigint := 0;
+    external_members bigint := 0;
+BEGIN
+    IF to_regclass('public.group_project_roles') IS NULL THEN
+        RETURN;  -- 0.3.0 before M4
+    END IF;
+    -- Only while 0.3.0's state is current (037 recorded).
+    IF EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 20261216000037) THEN
+        CREATE TABLE IF NOT EXISTS rollback_parked_group_grants (
+            group_id   BIGINT      NOT NULL,
+            group_name TEXT        NOT NULL,
+            project_id UUID        NOT NULL,
+            role_id    BIGINT      NOT NULL,
+            role_name  TEXT        NOT NULL,
+            parked_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (group_id, project_id)
+        );
+        WITH moved AS (
+            DELETE FROM group_project_roles gpr
+             USING groups g, roles r
+             WHERE g.id = gpr.group_id AND r.id = gpr.role_id
+            RETURNING gpr.group_id, g.name AS group_name, gpr.project_id, gpr.role_id,
+                      r.name AS role_name
+        )
+        INSERT INTO rollback_parked_group_grants (group_id, group_name, project_id, role_id, role_name)
+        SELECT group_id, group_name, project_id, role_id, role_name FROM moved
+        ON CONFLICT (group_id, project_id) DO UPDATE
+            SET role_id = EXCLUDED.role_id, role_name = EXCLUDED.role_name,
+                group_name = EXCLUDED.group_name, parked_at = NOW();
+        GET DIAGNOSTICS parked_grants = ROW_COUNT;
+        DELETE FROM group_members WHERE provider_id IS NOT NULL;
+        GET DIAGNOSTICS external_members = ROW_COUNT;
+    END IF;
+    RAISE NOTICE 'Group grants moved to rollback_parked_group_grants: %. Memberships from identity providers removed: %.',
+        parked_grants, external_members;
+END $$;
+
 DELETE FROM _sqlx_migrations
  WHERE version IN (20261211000031, 20261212000032, 20261212000033, 20261213000034,
-                   20261214000035, 20261215000036);
+                   20261214000035, 20261215000036, 20261216000037);
 
 COMMIT;

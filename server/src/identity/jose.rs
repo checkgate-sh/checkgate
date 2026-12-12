@@ -516,12 +516,22 @@ struct RawClaims {
     nonce: Option<String>,
     auth_time: Option<serde_json::Number>,
     email: Option<String>,
+    /// Some providers send it as a string; only a JSON `true` counts.
+    #[serde(default, deserialize_with = "bool_or_none")]
+    email_verified: Option<bool>,
     name: Option<String>,
     preferred_username: Option<String>,
     /// Every other claim (bounded by [`MAX_TOKEN_LEN`]), for the preset rules
     /// (`tid`, `oid`, `hd`) and group or role claims.
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `Some(b)` for a JSON boolean, `None` for anything else (never an error:
+/// a malformed `email_verified` only means "not verified").
+fn bool_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(v.as_bool())
 }
 
 /// The claims Checkgate keeps from a valid ID token.
@@ -535,6 +545,9 @@ pub(crate) struct IdClaims {
     pub extra: serde_json::Map<String, serde_json::Value>,
     /// `auth_time`, when the provider sent it (Unix seconds).
     pub auth_time: Option<i64>,
+    /// `email_verified` is `true` in the ID token itself (not `/userinfo`).
+    /// Just-in-time accounts need it (M4); nothing else reads it.
+    pub email_verified: bool,
 }
 
 fn seconds(n: &serde_json::Number) -> Option<i64> {
@@ -666,6 +679,7 @@ pub(crate) fn verify(
             .and_then(|n| display_text(n, 200)),
         extra: c.extra,
         auth_time: c.auth_time.as_ref().and_then(seconds),
+        email_verified: c.email_verified == Some(true) && c.email.is_some(),
     })
 }
 

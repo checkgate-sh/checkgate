@@ -353,6 +353,10 @@ pub async fn unlink(
         .execute(&mut *tx)
         .await
         .map_err(internal("Failed to unlink identity"))?;
+    // Group memberships that identity gave end with it (M4).
+    super::groups::drop_user_memberships(&mut tx, claims.user_id, Some(provider_id))
+        .await
+        .map_err(internal("Failed to remove external group memberships"))?;
     let ended = sqlx::query_scalar::<_, i64>(
         "WITH ended AS (UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = $3 \
            WHERE user_id = $1 AND provider_id = $2 AND revoked_at IS NULL RETURNING id) \
@@ -398,4 +402,37 @@ pub async fn unlink(
         jar
     };
     Ok((jar, StatusCode::NO_CONTENT))
+}
+
+/// When an account becomes a workspace administrator or gets emergency
+/// access (M4): unlinks its identities that were linked by redeeming an
+/// ordinary invite (`via_invite`, one administrator's word), ends their
+/// sessions and removes that provider's group memberships. Otherwise one
+/// administrator could link their own identity to someone's account through
+/// an invite and wait for a promotion. The person links again from My
+/// account (or through an approved recovery). Returns how many identities
+/// went. In the caller's transaction, after the account row is locked.
+pub(crate) async fn unlink_invite_identities(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let providers: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM user_identities WHERE user_id = $1 AND via_invite RETURNING provider_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for provider in &providers {
+        sqlx::query(
+            "UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = $3 \
+             WHERE user_id = $1 AND provider_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(crate::sessions::RevokeReason::IdentityUnlinked.as_str())
+        .execute(&mut *conn)
+        .await?;
+        super::groups::drop_user_memberships(conn, user_id, Some(*provider)).await?;
+    }
+    Ok(u64::try_from(providers.len()).unwrap_or(u64::MAX))
 }

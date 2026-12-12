@@ -1,5 +1,5 @@
 # Authorization matrix: routes added after v0.2.1 (HTTP status per route and principal).
-# Recorded by server/tests/authz_matrix.rs against v0.3.0 M3 (M1a, M1b, M2 and M3 rows), then reviewed row by row.
+# Recorded by server/tests/authz_matrix.rs against v0.3.0 M4 (M1a, M1b, M2, M3 and M4 rows), then reviewed row by row.
 # "-" = the row does not apply to the principal. v0.2.1 rows live in authz_matrix_v0.2.1.txt.
 # row                                                              anon sdk_env sdk_other sdk_foreign sdk_legacy viewer outsider ws_editor editor p_admin admin ed_ro ed_prop ed_rw ad_ro ad_prop ad_rw vw_rw out_rw pa_rw
 POST /api/users/{id}/disable                                      401     403       403         403        403    403      403       403    403     403   200   403     403   403   403     403   200   403    403   403
@@ -40,6 +40,27 @@ PATCH /api/roles/{id}                                             401     403   
 DELETE /api/roles/{id}                                            401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   403   403    403   403
 POST /api/roles/{id}/duplicate                                    401     403       403         403        403    403      403       403    403     403   201   403     403   403   403     403   403   403    403   403
 GET /api/projects/{id}/member-candidates                          401     403       403         403        403    403      403       403    403     200   200   403     403   403   403     403   403   403    403   403
+GET /api/groups                                                   401     403       403         403        403    403      403       403    403     403 200#0   403     403   403 200#0   200#0 200#0   403    403   403
+POST /api/groups                                                  401     403       403         403        403    403      403       403    403     403   201   403     403   403   403     403   201   403    403   403
+GET /api/groups/{id}                                              401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+PATCH /api/groups/{id}                                            401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   204   403    403   403
+DELETE /api/groups/{id}                                           401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   204   403    403   403
+POST /api/groups/{id}/members                                     401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   204   403    403   403
+DELETE /api/groups/{id}/members/{user_id}                         401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   204   403    403   403
+GET /api/users/{id}/access                                        401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+DELETE /api/users/{id}/external-groups                            401     403       403         403        403    403      403       403    403     403   200   403     403   403   403     403   200   403    403   403
+GET /api/projects/{id}/groups                                     401     403       403         403        403  200#0      403       403  200#0   200#0 200#0 200#0   200#0 200#0 200#0   200#0 200#0 200#0    403 200#0
+PUT /api/projects/{id}/groups/{group_id}                          401     403       403         403        403    403      403       403    403     204   204   403     403   403   403     403   204   403    403   204
+DELETE /api/projects/{id}/groups/{group_id}                       401     403       403         403        403    403      403       403    403     204   204   403     403   403   403     403   204   403    403   204
+GET /api/projects/{id}/group-candidates                           401     403       403         403        403    403      403       403    403     200   200   403     403   403   403     403   403   403    403   403
+GET /api/projects/{id}/access                                     401     403       403         403        403    403      403       403    403   200#4 200#4   403     403   403 200#4   200#4 200#4   403    403 200#4
+GET /api/identity-providers/{id}/provisioning                     401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+PUT /api/identity-providers/{id}/provisioning                     401     403       403         403        403    403      403       403    403     403   200   403     403   403   403     403   403   403    403   403
+POST /api/identity-providers/{id}/group-mappings                  401     403       403         403        403    403      403       403    403     403   201   403     403   403   403     403   403   403    403   403
+DELETE /api/identity-providers/{id}/group-mappings/{mapping_id}   401     403       403         403        403    403      403       403    403     403   204   403     403   403   403     403   403   403    403   403
+GET /api/sso-recovery-requests                                    401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+POST /api/sso-recovery-requests/{id}/approve                      401     403       403         403        403    403      403       403    403     403   404   403     403   403   403     403   403   403    403   403
+POST /api/sso-recovery-requests/{id}/reject                       401     403       403         403        403    403      403       403    403     403   404   403     403   403   403     403   404   403    403   403
 POST /api/projects/{project_id}/environments/{env_id}/protected   401     403       403         403        403    403      403       403    403     200   200   403     403   403   403     403   200   403    403   200
 POST /api/account/password                                        401     403       403         403        403    200      200       200    200     200   200   403     403   403   403     403   403   403    403   403
 POST /api/account/sessions/revoke-all                             401     403       403         403        403    200      200       200    200     200   200   403     403   403   403     403   403   403    403   403

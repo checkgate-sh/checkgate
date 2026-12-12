@@ -219,7 +219,42 @@ enum P {
     ViewerRw,
     OutsiderRw,
     ProjectAdminRw,
+    // M4: access only through a group's role in the project. Not columns of
+    // the recorded tables: `group_grants_answer_like_direct_roles` compares
+    // each with its direct twin ([`GROUP_TWINS`]).
+    GroupViewer,
+    GroupEditor,
+    GroupProjectAdmin,
+    GroupEditorRw,
 }
+
+/// Group-derived principals and the direct-membership principal each must
+/// answer exactly like.
+const GROUP_TWINS: [(P, P); 4] = [
+    (P::GroupViewer, P::Viewer),
+    (P::GroupEditor, P::Editor),
+    (P::GroupProjectAdmin, P::ProjectAdmin),
+    (P::GroupEditorRw, P::EditorRw),
+];
+
+/// Cells where a group twin answers differently on purpose:
+/// `(row, group principal, reason)`.
+const GROUP_DIFFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "DELETE /api/tokens/{id} [editor's token]",
+        "g_ed_rw",
+        "the token belongs to the direct editor: their own for ed_rw, someone else's (404) for the group twin",
+    ),
+    (
+        "DELETE /api/tokens/{id} [editor's token]",
+        "g_editor",
+        "the same: the direct editor deletes their own token, the group twin someone else's (404)",
+    ),
+];
+
+/// Rows whose `200` list holds the caller's own items (not access to shared
+/// data): twins compare the status only, not the count.
+const OWN_ITEM_LISTS: &[&str] = &["GET /api/tokens"];
 
 const PRINCIPALS: [P; 20] = [
     P::Anon,
@@ -275,6 +310,10 @@ impl P {
             P::ViewerRw => "vw_rw",
             P::OutsiderRw => "out_rw",
             P::ProjectAdminRw => "pa_rw",
+            P::GroupViewer => "g_viewer",
+            P::GroupEditor => "g_editor",
+            P::GroupProjectAdmin => "g_padmin",
+            P::GroupEditorRw => "g_ed_rw",
         }
     }
 
@@ -296,6 +335,9 @@ impl P {
             P::Editor | P::EditorRo | P::EditorPropose | P::EditorRw => Some("editor@acme.test"),
             P::ProjectAdmin | P::ProjectAdminRw => Some("padmin@acme.test"),
             P::Admin | P::AdminRo | P::AdminPropose | P::AdminRw => Some("admin2@acme.test"),
+            P::GroupViewer => Some("gviewer@acme.test"),
+            P::GroupEditor | P::GroupEditorRw => Some("geditor@acme.test"),
+            P::GroupProjectAdmin => Some("gpadmin@acme.test"),
             _ => None,
         }
     }
@@ -303,7 +345,15 @@ impl P {
     fn is_session(self) -> bool {
         matches!(
             self,
-            P::Viewer | P::Outsider | P::WsEditor | P::Editor | P::ProjectAdmin | P::Admin
+            P::Viewer
+                | P::Outsider
+                | P::WsEditor
+                | P::Editor
+                | P::ProjectAdmin
+                | P::Admin
+                | P::GroupViewer
+                | P::GroupEditor
+                | P::GroupProjectAdmin
         )
     }
 }
@@ -444,6 +494,34 @@ const CASES: &[Case] = &[
     c("GET", "/tokens", Api),
     c("POST", "/tokens", Api),
     v("DELETE", "/tokens/{id}", "editor's token"),
+    // v0.3.0 M4: groups, group grants, effective access, provider group
+    // mappings and provisioning, administrator recovery (expected codes in
+    // ADDITIONS_FILE).
+    c("GET", "/groups", Api),
+    c("POST", "/groups", Api),
+    c("GET", "/groups/{id}", Api),
+    c("PATCH", "/groups/{id}", Api),
+    c("DELETE", "/groups/{id}", Api),
+    c("POST", "/groups/{id}/members", Api),
+    c("DELETE", "/groups/{id}/members/{user_id}", Api),
+    c("GET", "/users/{id}/access", Api),
+    c("DELETE", "/users/{id}/external-groups", Api),
+    c("GET", "/projects/{id}/groups", Api),
+    c("PUT", "/projects/{id}/groups/{group_id}", Api),
+    c("DELETE", "/projects/{id}/groups/{group_id}", Api),
+    c("GET", "/projects/{id}/group-candidates", Api),
+    c("GET", "/projects/{id}/access", Api),
+    c("GET", "/identity-providers/{id}/provisioning", Api),
+    c("PUT", "/identity-providers/{id}/provisioning", Api),
+    c("POST", "/identity-providers/{id}/group-mappings", Api),
+    c(
+        "DELETE",
+        "/identity-providers/{id}/group-mappings/{mapping_id}",
+        Api,
+    ),
+    c("GET", "/sso-recovery-requests", Api),
+    c("POST", "/sso-recovery-requests/{id}/approve", Api),
+    c("POST", "/sso-recovery-requests/{id}/reject", Api),
     // Projects, members, environments, SDK keys.
     c("GET", "/projects", Api),
     c("POST", "/projects", Api),
@@ -935,6 +1013,12 @@ fn id_of(v: &Value) -> String {
 }
 
 async fn fixture(name: &str) -> Option<Fx> {
+    fixture_with(name, false).await
+}
+
+/// `with_groups`: also the group-derived principals (M4). Only for the
+/// twin test: their accounts would change the recorded `GET /users` count.
+async fn fixture_with(name: &str, with_groups: bool) -> Option<Fx> {
     let env = test_env()?;
     let db = env.fresh_database(name).await;
     let server = Server::spawn(
@@ -1077,6 +1161,49 @@ async fn fixture(name: &str) -> Option<Fx> {
     ] {
         principals.insert(p, bearer_client(&mint(owner, &server, scope).await));
     }
+    if with_groups {
+        // One group per built-in role, holding it in the project; each
+        // account is in its group only (no direct membership).
+        for (p, email, role) in [
+            (P::GroupViewer, "gviewer@acme.test", "viewer"),
+            (P::GroupEditor, "geditor@acme.test", "editor"),
+            (P::GroupProjectAdmin, "gpadmin@acme.test", "admin"),
+        ] {
+            let user = create_user(&admin, &server, email, "viewer").await;
+            let group = id_of(
+                &request(
+                    &admin,
+                    "POST",
+                    &server.url("/api/groups"),
+                    Some(json!({ "name": format!("Matrix {role}s") })),
+                    201,
+                )
+                .await,
+            );
+            let r = admin
+                .put(server.url(&format!("/api/projects/{project}/groups/{group}")))
+                .header("X-Checkgate-Request", "true")
+                .json(&json!({ "role": role }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 204);
+            let r = admin
+                .post(server.url(&format!("/api/groups/{group}/members")))
+                .header("X-Checkgate-Request", "true")
+                .json(&json!({ "user_id": user }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 204);
+            principals.insert(p, session_principal(&server, email).await);
+        }
+        let geditor_self = login(&server, "geditor@acme.test", PASSWORD).await;
+        principals.insert(
+            P::GroupEditorRw,
+            bearer_client(&mint(&geditor_self, &server, "read_write").await),
+        );
+    }
 
     // Shared read targets.
     let flags = format!("/api/environments/{env_id}/flags");
@@ -1148,6 +1275,44 @@ async fn fixture(name: &str) -> Option<Fx> {
 impl Fx {
     async fn post(&self, path: &str, body: Value) -> Value {
         request(&self.admin, "POST", &self.server.url(path), Some(body), 200).await
+    }
+
+    async fn post_status(&self, path: &str, body: Value, want: u16) {
+        let r = self
+            .admin
+            .post(self.server.url(path))
+            .header("X-Checkgate-Request", "true")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), want, "POST {path}");
+    }
+
+    async fn put_status(&self, path: &str, body: Value, want: u16) {
+        let r = self
+            .admin
+            .put(self.server.url(path))
+            .header("X-Checkgate-Request", "true")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), want, "PUT {path}");
+    }
+
+    /// A new group (M4), made by the workspace admin.
+    async fn fresh_group(&self, n: u32) -> String {
+        id_of(
+            &request(
+                &self.admin,
+                "POST",
+                &self.server.url("/api/groups"),
+                Some(json!({ "name": format!("Target group {n}") })),
+                201,
+            )
+            .await,
+        )
     }
 
     async fn fresh_flag(&self, n: u32) -> String {
@@ -1430,6 +1595,112 @@ impl Fx {
                 params.push(("{id}", self.project.clone()));
                 None
             }
+            // M4. Groups are workspace-admin only; changing one with no
+            // administering role needs no recent sign-in.
+            ("POST", "/groups", _) => Some(json!({ "name": format!("Group {n}") })),
+            (_, "/groups/{id}" | "/groups/{id}/members", _) => {
+                let group = self.fresh_group(n).await;
+                params.push(("{id}", group));
+                match case.method {
+                    "PATCH" => Some(json!({ "description": "changed" })),
+                    "POST" => {
+                        let user: i64 = self.fresh_user(n).await.parse().unwrap();
+                        Some(json!({ "user_id": user }))
+                    }
+                    _ => None,
+                }
+            }
+            ("DELETE", "/groups/{id}/members/{user_id}", _) => {
+                let group = self.fresh_group(n).await;
+                let user = self.fresh_user(n).await;
+                self.post_status(
+                    &format!("/api/groups/{group}/members"),
+                    json!({ "user_id": user.parse::<i64>().unwrap() }),
+                    204,
+                )
+                .await;
+                params.push(("{id}", group));
+                params.push(("{user_id}", user));
+                None
+            }
+            (_, "/users/{id}/access" | "/users/{id}/external-groups", _) => {
+                params.push(("{id}", self.fresh_user(n).await));
+                None
+            }
+            (
+                "GET",
+                "/projects/{id}/groups"
+                | "/projects/{id}/group-candidates"
+                | "/projects/{id}/access",
+                _,
+            ) => {
+                params.push(("{id}", self.project.clone()));
+                None
+            }
+            (_, "/projects/{id}/groups/{group_id}", _) => {
+                let group = self.fresh_group(n).await;
+                if case.method == "DELETE" {
+                    self.put_status(
+                        &format!("/api/projects/{}/groups/{group}", self.project),
+                        json!({ "role": "viewer" }),
+                        204,
+                    )
+                    .await;
+                }
+                params.push(("{id}", self.project.clone()));
+                params.push(("{group_id}", group));
+                (case.method == "PUT").then(|| json!({ "role": "viewer" }))
+            }
+            (
+                _,
+                "/identity-providers/{id}/provisioning"
+                | "/identity-providers/{id}/group-mappings"
+                | "/identity-providers/{id}/group-mappings/{mapping_id}",
+                _,
+            ) => {
+                if p.is_session() && case.method != "GET" {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                let provider = self.fresh_provider(n).await;
+                params.push(("{id}", provider.clone()));
+                match (case.method, case.route.ends_with("{mapping_id}")) {
+                    ("PUT", _) => Some(json!({ "jit_mode": "off", "group_grant_hours": 24 })),
+                    ("POST", _) => {
+                        let group: i64 = self.fresh_group(n).await.parse().unwrap();
+                        Some(
+                            json!({ "claim": "groups", "value": format!("/m{n}"), "group_id": group }),
+                        )
+                    }
+                    ("DELETE", true) => {
+                        let group: i64 = self.fresh_group(n).await.parse().unwrap();
+                        let mapping = request(
+                            &self.admin,
+                            "POST",
+                            &self.server.url(&format!(
+                                "/api/identity-providers/{provider}/group-mappings"
+                            )),
+                            Some(json!({ "claim": "groups", "value": format!("/d{n}"),
+                                         "group_id": group })),
+                            201,
+                        )
+                        .await;
+                        params.push(("{mapping_id}", id_of(&mapping)));
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            (
+                "POST",
+                "/sso-recovery-requests/{id}/approve" | "/sso-recovery-requests/{id}/reject",
+                _,
+            ) => {
+                if p.is_session() {
+                    client_override = Some(self.fresh_session(p.account()?).await.0);
+                }
+                params.push(("{id}", "999999".to_string()));
+                None
+            }
             ("GET", "/projects/{id}" | "/projects/{id}/members", _) => {
                 params.push(("{id}", self.project.clone()));
                 None
@@ -1694,6 +1965,7 @@ impl Fx {
                 Some(json!({
                     "slug": format!("t{n}"), "display_name": "Target",
                     "issuer": format!("https://127.0.0.1:9/t{n}"), "client_id": "c",
+                    "groups_claim": "groups",
                 })),
                 201,
             )
@@ -1736,6 +2008,9 @@ const COUNTED: &[&str] = &[
     "/tokens",
     "/projects",
     "/projects/{id}/members",
+    "/groups",
+    "/projects/{id}/groups",
+    "/projects/{id}/access",
     "/projects/{project_id}/environments",
     "/projects/{project_id}/keys",
     "/health/environments",
@@ -1961,6 +2236,70 @@ async fn authorization_matches_v0_2_1() {
     assert!(
         differences.is_empty(),
         "authorization differs from v0.2.1 (fix it, or document it in INTENDED_CHANGES):\n{}",
+        differences.join("\n")
+    );
+}
+
+/// M4: a person whose project access comes only from a group answers every
+/// route exactly like a person with the same role directly (viewer, editor,
+/// project admin, and an editor's read-write token). Cells are taken one
+/// right after the other, on fresh targets each, so list counts compare
+/// too. The only differences are listed in [`GROUP_DIFFERENCES`].
+#[tokio::test]
+async fn group_grants_answer_like_direct_roles() {
+    let Some(fx) = fixture_with("cg_authz_matrix_groups", true).await else {
+        return;
+    };
+    let mut n = 0_u32;
+    let mut compared = 0_usize;
+    let mut differences = Vec::new();
+    for case in CASES {
+        for (group, direct) in GROUP_TWINS {
+            let mut cells = Vec::with_capacity(2);
+            for p in [direct, group] {
+                n += 1;
+                let cell = match fx.prepare(case, p, n).await {
+                    Some((path, body, client)) => {
+                        let client = client.as_ref().unwrap_or(&fx.principals[&p]);
+                        call(&fx, client, case, &path, body).await
+                    }
+                    None => "-".to_string(),
+                };
+                cells.push(cell);
+            }
+            if cells.contains(&"-".to_string()) {
+                continue;
+            }
+            compared += 1;
+            let row = case.row();
+            let intended = GROUP_DIFFERENCES
+                .iter()
+                .any(|(r, g, _)| *r == row && *g == group.name());
+            let status_only = |c: &str| c.split('#').next().unwrap_or(c).to_string();
+            let differs = if OWN_ITEM_LISTS.contains(&row.as_str()) {
+                status_only(&cells[0]) != status_only(&cells[1])
+            } else {
+                cells[0] != cells[1]
+            };
+            if differs && !intended {
+                differences.push(format!(
+                    "{row}: {} {} but {} {}",
+                    direct.name(),
+                    cells[0],
+                    group.name(),
+                    cells[1]
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "group twins: {compared} cell pairs compared, {} differences",
+        differences.len()
+    );
+    assert!(compared > 400, "too few comparisons: {compared}");
+    assert!(
+        differences.is_empty(),
+        "group-derived access differs from the same role given directly:\n{}",
         differences.join("\n")
     );
 }
