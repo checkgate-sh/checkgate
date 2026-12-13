@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The dashboard's per-environment **Audit Log** is now called **Flag
   history** (same page, same `GET /api/environments/{id}/audit`).
+- A flag change writes its flag-history row and its workspace audit event
+  in one statement (one database round trip, as before 0.3.0). Migration
+  040 adds a small index of failed and refused events, so filtering the
+  audit log by result stays fast on large logs.
 - Migration 039 adds indexes on `audit_events` (and replaces
   `audit_events_time` with `audit_events_time_id`). Additive; the rollback
   script needs no change.

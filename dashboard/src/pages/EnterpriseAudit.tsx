@@ -511,6 +511,9 @@ export default function EnterpriseAudit() {
           </button>
         </div>
       </form>
+      {draft.q.trim() && !draft.from && (
+        <p className="text-xs text-amber-700">Text search reads every event in the range: on a large log, choose a start date (for example the last 24 hours) to keep it fast.</p>
+      )}
       <p className="text-xs text-gray-500">
         Exports use these filters and cover at most {settings?.export_max_days ?? 31} days (the last 7 days if no start is chosen).
       </p>
