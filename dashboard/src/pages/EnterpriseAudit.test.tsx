@@ -244,8 +244,12 @@ describe('Audit log page', () => {
     vi.mocked(auditLogApi.exportToFile).mockRejectedValue(new ApiError('too big', 422, 'export_too_large'))
     renderPage()
     await screen.findByText('Flag changed')
-    await userEvent.click(screen.getByRole('button', { name: /^Export$/ }))
-    expect(await screen.findByText(/export is too large/)).toBeInTheDocument()
+    const exportButton = screen.getByRole('button', { name: /^Export$/ })
+    await userEvent.click(exportButton)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/export is too large/)
+    // The button that started it keeps focus.
+    expect(screen.getByRole('button', { name: /^Export$/ })).toBe(exportButton)
+    expect(exportButton).toHaveFocus()
     expect(auditLogApi.exportToFile).toHaveBeenCalledWith(
       expect.objectContaining({ from: expect.any(String) }),
       'csv',
@@ -264,5 +268,31 @@ describe('Audit log page', () => {
     await userEvent.click(screen.getByRole('button', { name: /^Export$/ }))
     expect(await screen.findByText('Export saved (3.0 MB).')).toBeInTheDocument()
     expect(auditLogApi.exportToFile).toHaveBeenCalledWith(expect.anything(), 'ndjson', expect.objectContaining({ suggestedName: expect.stringMatching(/\.ndjson$/) }))
+  })
+
+  it('puts Export next to Apply, in the filters', async () => {
+    renderPage()
+    await screen.findByText('Flag changed')
+    const filters = screen.getByRole('form', { name: 'Filters' })
+    const apply = within(filters).getByRole('button', { name: 'Apply' })
+    const exportGroup = within(filters).getByRole('group', { name: 'Export' })
+    expect(within(exportGroup).getByRole('button', { name: /^Export$/ })).toBeInTheDocument()
+    expect(apply.parentElement?.parentElement).toBe(exportGroup.parentElement)
+  })
+
+  it('cancels a running export and gives focus back to the Export button', async () => {
+    vi.mocked(auditLogApi.exportToFile).mockImplementation((_f, _fmt, opts) => new Promise(resolve => {
+      opts?.onProgress?.(4096)
+      opts?.signal?.addEventListener('abort', () => resolve({ mode: 'cancelled', bytes: 4096 }))
+    }))
+    renderPage()
+    await screen.findByText('Flag changed')
+    const exportButton = screen.getByRole('button', { name: /^Export$/ })
+    await userEvent.click(exportButton)
+    expect(await screen.findByRole('button', { name: /Exporting… 4 KB/ })).toHaveAttribute('aria-busy', 'true')
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel export' }))
+    expect(await screen.findByText('Export canceled; the partial file was discarded.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cancel export' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Export$/ })).toHaveFocus()
   })
 })
