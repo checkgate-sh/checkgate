@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- **A shorter audit retention period needs a second administrator.** In the
+  dashboard (`PUT /api/audit/settings`), shortening how long audit events
+  are kept is a request (`202`, `retention_request`) that another
+  administrator approves through `/api/admin-grant-requests` (kind
+  `audit_retention`; migration 041). A longer period, "forever" and the
+  operator's `CHECKGATE_AUDIT_RETENTION_DAYS` still apply at once. One request
+  waits at a time; a direct change cancels it. With a single administrator,
+  the operator sets the period.
 - **Flag changes are audited atomically.** A flag change, its flag-history
   row (`flag_audit_log`) and its workspace audit event are written in one
   transaction: if the audit write fails, the change fails too (before, a
@@ -86,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   default `release` profile.
 
 ### Added
+
+- **Paged administration listings.** `GET /api/users` accepts `q`, `limit`
+  and `offset` (with `X-Total-Count`), and `GET /api/groups/{id}` accepts
+  `member_q`, `member_limit` and `member_offset` (with `member_count`). Without
+  them both answer as before. `GET /api/projects/{id}/access` sends
+  `X-Checkgate-Truncated: true` when it reached its 10,000-grant cap.
 
 - **Enterprise audit log** (v0.3.0 M6). `GET /api/audit/events` (search
   with filters by category, action, outcome, actor, project, environment,
@@ -299,6 +313,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Database
 
+- Migration `20261219000041_retention_approval` lets `admin_grant_requests`
+  hold a retention request (`user_id` nullable, `retention_days`, kind
+  `audit_retention`, at most one pending). Additive and idempotent.
 - Migration `20261215000036_rbac_roles` adds `roles` (three built-in rows),
   `project_members.role_id`, `environments.protected` (default false) and
   `scheduled_changes.created_by_user_id`. **Existing project admins become
