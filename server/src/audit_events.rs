@@ -14,7 +14,7 @@
 //!   credential: `credential_id` is the row id of the session or token
 //!   (`user_sessions.id`, `personal_access_tokens.id`), which grants nothing.
 //!   `details` holds only the fields listed per action below, and every
-//!   write passes through [`bound_details`]: keys that name a secret and
+//!   write passes through [`details_text`]: keys that name a secret and
 //!   values shaped like a Checkgate credential are replaced, nesting is
 //!   capped, and a payload over [`DETAILS_MAX`] bytes keeps only its small
 //!   top-level fields.
