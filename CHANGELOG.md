@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   operator's `CHECKGATE_AUDIT_RETENTION_DAYS` still apply at once. One request
   waits at a time; a direct change cancels it. With a single administrator,
   the operator sets the period.
+- `POST /api/auth/login`, `GET /api/auth/me` and `POST /api/setup/complete`
+  also return the account's `user_id`. Closing an expired retention request
+  is audited (`admin.admin_grant.reject`, `reason: expired`).
 - **Flag changes are audited atomically.** A flag change, its flag-history
   row (`flag_audit_log`) and its workspace audit event are written in one
   transaction: if the audit write fails, the change fails too (before, a

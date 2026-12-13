@@ -122,7 +122,7 @@ Clears the session cookie.
 GET /api/auth/me
 ```
 
-**Response** `200 OK` — returns the authenticated user (same shape as login response, includes `is_setup_complete`).
+**Response** `200 OK` — returns the authenticated user (same shape as login response, includes `is_setup_complete`). <Since v="0.3.0" /> Login, setup and this route also return the account's `user_id`.
 
 **Response** `401 Unauthorized` — no valid session.
 

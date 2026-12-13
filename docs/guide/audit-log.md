@@ -67,8 +67,8 @@ To feed a SIEM, run the export on a schedule with a token (see the [API referenc
 By default events are **kept forever**, as before 0.3.0. To delete old events:
 
 - **In the dashboard:** a workspace administrator chooses a period of 30 to 3650 days, or forever (**Audit log → How long events are kept**). A **longer** period applies at once. A **shorter** one is a request that another workspace administrator approves under **Approvals** (someone other than the requester, an administrator since at least a day before the request, after a recent sign-in); until then nothing changes. Only one shorter period waits at a time: asking for another, or changing the period directly, cancels it. Every step is audited.
-- **With a single administrator** there is no one to approve a shorter period: the operator sets it instead (below).
-- **As the operator:** set `CHECKGATE_AUDIT_RETENTION_DAYS` (`0` keeps events forever, otherwise 1 to 3650 days). It overrides the dashboard, which then shows the period read-only.
+- **With a single administrator** there is no one to approve a shorter period: the operator sets it instead (below). (If the operator also allows `CHECKGATE_ADMIN_BOOTSTRAP`, that administrator can add a second administrator, who may approve once they have been one for a day. Both steps are audited; remove the bootstrap variable once a second administrator exists.)
+- **As the operator:** set `CHECKGATE_AUDIT_RETENTION_DAYS` (`0` keeps events forever, otherwise 1 to 3650 days). It overrides the dashboard, which then shows the period read-only. Set the same value on every server: each server applies its own setting.
 
 About once an hour, one server deletes events older than the period, in small batches, while the others wait. A pass that deleted events records one `audit.retention.purge` event by Checkgate itself. Deleted events are gone for good; nothing is rewritten or summarized.
 

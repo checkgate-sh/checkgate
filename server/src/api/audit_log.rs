@@ -1219,6 +1219,18 @@ async fn put_settings(
         && audit_retention::is_reduction(before, input.retention_days)
     {
         let filed = admin_grants::file_retention(&mut tx, &claims, days).await?;
+        for old in &filed.expired {
+            audit::record(
+                &mut tx,
+                record(
+                    Action::AdminGrantReject,
+                    json!({ "request_id": old, "kind": "audit_retention",
+                            "outcome": "cancelled", "reason": "expired" }),
+                ),
+            )
+            .await
+            .map_err(internal("Failed to audit the retention request"))?;
+        }
         if let Some(old) = filed.superseded {
             audit::record(&mut tx, record(Action::AdminGrantReject, superseded(old)))
                 .await
