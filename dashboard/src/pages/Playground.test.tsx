@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
+import { renderWithProviders as render } from '../test/render'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import Playground, { exampleContext, parseAttributes } from './Playground'
@@ -79,8 +80,9 @@ describe('Playground', () => {
     await user.click(screen.getByRole('button', { name: /Example from this flag/ }))
     await user.click(screen.getByRole('button', { name: /Evaluate/ }))
     expect(api.evaluateFlag).toHaveBeenCalledWith('env-1', 'new-checkout', 'user-123', { plan: 'pro', country: 'PH' })
-    expect(await screen.findByTestId('result-reason')).toHaveTextContent('TARGETING_MATCH')
-    expect(screen.getByTestId('result-state')).toHaveTextContent('ENABLED')
+    expect(await screen.findByTestId('result-reason')).toHaveTextContent('Targeting rule matched')
+    expect(screen.getByTestId('result-reason')).not.toHaveTextContent('TARGETING_MATCH')
+    expect(screen.getByTestId('result-state')).toHaveTextContent('On')
     expect(screen.getByText(/#1: plan equals pro, team/)).toBeInTheDocument()
     expect(screen.getByText('17')).toBeInTheDocument()
   })
@@ -92,8 +94,9 @@ describe('Playground', () => {
     const editor = screen.getByLabelText('Attributes')
     await user.clear(editor)
     await user.type(editor, '{{"o": [1]}')
-    expect(screen.getByRole('alert')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Evaluate/ })).toBeDisabled()
+    expect(screen.getByLabelText('Attributes')).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText(/must be a JSON object|valid JSON|must be a string/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Evaluate/ })).toHaveAttribute('aria-disabled', 'true')
     expect(api.evaluateFlag).not.toHaveBeenCalled()
   })
 
@@ -105,5 +108,13 @@ describe('Playground', () => {
     await user.click(screen.getByRole('button', { name: /Evaluate/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent('<img src=x onerror=alert(1)>')
     expect(container.querySelector('img')).toBeNull()
+  })
+
+  it('guides to creating a flag when the environment has none', async () => {
+    vi.mocked(api.listFlags).mockResolvedValue([])
+    render(<Playground />)
+    expect(await screen.findByText('No flags in this environment yet')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Create a flag' })).toHaveAttribute('href', '/flags?new=1')
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
   })
 })

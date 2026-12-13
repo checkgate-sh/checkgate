@@ -4,7 +4,7 @@
 
 @layer base {
   html {
-    @apply bg-gray-50 text-gray-900 antialiased scroll-smooth;
+    @apply bg-gray-50 text-gray-900 antialiased;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
@@ -16,9 +16,22 @@
     @apply bg-brand-100 text-brand-900;
   }
 
+  /* A visible focus ring for keyboard users on every control that does not
+     draw its own (WCAG 2.4.7 / 2.4.11). */
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid theme('colors.brand.600');
+    outline-offset: 2px;
+  }
+
+  /* Native controls follow the brand colour. */
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: theme('colors.brand.600');
+  }
+
   ::-webkit-scrollbar {
-    width: 5px;
-    height: 5px;
+    width: 8px;
+    height: 8px;
   }
 
   ::-webkit-scrollbar-track {
@@ -26,20 +39,29 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    @apply bg-gray-200 rounded-full transition-colors;
+    @apply rounded-full bg-gray-300;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    @apply bg-gray-300;
+    @apply bg-gray-400;
   }
 
-  input, button, textarea, select {
-    @apply transition-all duration-200 ease-in-out;
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
 @layer components {
+  /* Legacy surface class, kept for pages not yet on <Card>/<SectionCard>:
+     the same look as the shared card. */
   .premium-card {
-    @apply bg-white border border-gray-100 shadow-premium rounded-2xl overflow-hidden;
+    @apply overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm;
   }
 }

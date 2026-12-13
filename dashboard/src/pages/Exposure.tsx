@@ -1,8 +1,10 @@
-import { useEffect, useState, useCallback, useMemo } from 'react'
+import { useEffect, useState, useCallback, useMemo, type ElementType } from 'react'
+import { Link } from 'react-router-dom'
 import { PieChart, Users, Activity, Layers } from 'lucide-react'
 import { api } from '../api'
 import type { ExposureResponse, ImpressionStats } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
+import { Card, EmptyState, ErrorBanner, Loading, PageHeader, SectionCard, buttonClass, labelClass, selectClass } from '../components/ui'
 
 // A fixed, reasonably color-blind-safe categorical palette. Variants are
 // assigned colors by their exposure rank (index into the ordered variants
@@ -20,22 +22,17 @@ const PALETTE = [
   '#64748b', // slate
 ]
 
-function StatCard({
-  label, value, icon: Icon, sub,
-}: {
-  label: string; value: string | number; icon: React.ElementType; sub?: string
-}) {
+function StatCard({ label, value, icon: Icon }: { label: string; value: string | number; icon: ElementType }) {
   return (
-    <div className="premium-card bg-white p-5 flex items-start gap-4">
-      <div className="p-2.5 bg-brand-50 rounded-xl">
-        <Icon className="w-5 h-5 text-brand-600" />
-      </div>
+    <Card className="flex items-start gap-4 p-5">
+      <span className="rounded-lg bg-brand-50 p-2.5 text-brand-700" aria-hidden="true">
+        <Icon className="h-5 w-5" />
+      </span>
       <div className="min-w-0">
-        <p className="text-[11px] font-bold uppercase tracking-widest text-gray-400 mb-0.5">{label}</p>
-        <p className="text-2xl font-display font-bold text-gray-900 leading-none">{value}</p>
-        {sub && <p className="text-xs text-gray-400 mt-1">{sub}</p>}
+        <p className="mb-0.5 text-sm font-medium text-gray-600">{label}</p>
+        <p className="font-display text-2xl font-semibold leading-none text-gray-900">{value}</p>
       </div>
-    </div>
+    </Card>
   )
 }
 
@@ -59,7 +56,7 @@ function Timeline({
 
   const days = useMemo(() => [...byDay.keys()].sort(), [byDay])
   if (days.length === 0) {
-    return <div className="flex items-center justify-center h-40 text-gray-400 text-sm">No timeline data in this window.</div>
+    return <p className="py-10 text-center text-sm text-gray-600">No evaluations were reported in the last 14 days.</p>
   }
 
   const dayTotals = days.map(d => [...byDay.get(d)!.values()].reduce((a, b) => a + b, 0))
@@ -72,7 +69,13 @@ function Timeline({
 
   return (
     <div className="overflow-x-auto">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full min-w-[520px]" preserveAspectRatio="xMidYMid meet">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full min-w-[520px]"
+        preserveAspectRatio="xMidYMid meet"
+        role="img"
+        aria-label={`Evaluations per day by variant, ${days[0]} to ${days[days.length - 1]}. Hover a column for counts.`}
+      >
         {days.map((day, i) => {
           const counts = byDay.get(day)!
           const total = dayTotals[i]
@@ -109,8 +112,8 @@ function Timeline({
                   x={x + colW / 2}
                   y={H - 8}
                   textAnchor="middle"
-                  className="fill-gray-400"
-                  style={{ fontSize: 9 }}
+                  className="fill-gray-600"
+                  style={{ fontSize: 11 }}
                 >
                   {day.slice(5)}
                 </text>
@@ -125,7 +128,9 @@ function Timeline({
 
 export default function Exposure() {
   const { activeEnv } = useEnvironment()
-  const [flagKeys, setFlagKeys] = useState<string[]>([])
+  const [flagKeys, setFlagKeys] = useState<string[] | null>(null)
+  const [keysError, setKeysError] = useState<string | null>(null)
+  const [keysReload, setKeysReload] = useState(0)
   const [selected, setSelected] = useState<string>('')
   const [data, setData] = useState<ExposureResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -135,6 +140,7 @@ export default function Exposure() {
   useEffect(() => {
     if (!activeEnv) return
     let cancelled = false
+    setKeysError(null)
     api.impressionStats(activeEnv.id)
       .then((stats: ImpressionStats[]) => {
         if (cancelled) return
@@ -142,24 +148,29 @@ export default function Exposure() {
         setFlagKeys(keys)
         setSelected(prev => (prev && keys.includes(prev) ? prev : keys[0] ?? ''))
       })
-      .catch(() => { if (!cancelled) setFlagKeys([]) })
+      .catch(e => {
+        if (cancelled) return
+        setFlagKeys([])
+        setKeysError(e instanceof Error ? e.message : 'Could not load the flags with exposure data.')
+      })
     return () => { cancelled = true }
-  }, [activeEnv])
+  }, [activeEnv, keysReload])
 
-  const load = useCallback(async () => {
-    if (!activeEnv || !selected) { setData(null); setLoading(false); return }
-    try {
-      setLoading(true)
-      setError(null)
-      setData(await api.exposure(activeEnv.id, selected))
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load exposure')
-    } finally {
+  useEffect(() => {
+    if (!activeEnv || !selected) {
+      setData(null)
       setLoading(false)
+      return
     }
-  }, [activeEnv, selected])
-
-  useEffect(() => { void load() }, [load])
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    api.exposure(activeEnv.id, selected)
+      .then(d => { if (!cancelled) setData(d) })
+      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load exposure for this flag.') })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [activeEnv, selected, keysReload])
 
   const order = useMemo(() => data?.variants.map(v => v.value) ?? [], [data])
   const colorFor = useCallback(
@@ -170,92 +181,102 @@ export default function Exposure() {
     [order],
   )
 
-  return (
-    <div className="w-full space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-display font-bold text-gray-900">Exposure</h1>
-          <p className="text-sm text-gray-400 mt-0.5">Which users are being exposed to which variant.</p>
-        </div>
-        {flagKeys.length > 0 && (
-          <select
-            value={selected}
-            onChange={e => setSelected(e.target.value)}
-            className="px-4 py-2 rounded-xl border border-gray-200 bg-white text-sm font-mono font-semibold text-gray-700 focus:outline-none focus:ring-2 focus:ring-brand-200"
-          >
-            {flagKeys.map(k => <option key={k} value={k}>{k}</option>)}
-          </select>
-        )}
-      </div>
+  const retry = () => setKeysReload(k => k + 1)
 
-      {flagKeys.length === 0 ? (
-        <div className="premium-card bg-white flex flex-col items-center justify-center h-48 gap-2">
-          <PieChart className="w-8 h-8 text-gray-300" />
-          <p className="text-gray-400 text-sm">No exposure data yet — flags need reported evaluations first.</p>
-        </div>
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        icon={PieChart}
+        title="Exposure"
+        description="Which users see which variant of a flag, from the evaluations your SDKs report."
+        actions={
+          flagKeys && flagKeys.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label htmlFor="exposure-flag" className={labelClass}>
+                Flag
+              </label>
+              <select
+                id="exposure-flag"
+                value={selected}
+                onChange={e => setSelected(e.target.value)}
+                className={`${selectClass} w-auto font-mono`}
+              >
+                {flagKeys.map(k => <option key={k} value={k}>{k}</option>)}
+              </select>
+            </div>
+          )
+        }
+      />
+
+      {flagKeys === null ? (
+        <Loading label="Loading flags with exposure data…" />
+      ) : keysError ? (
+        <ErrorBanner message={keysError} onRetry={retry} />
+      ) : flagKeys.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={PieChart}
+            title="No exposure data yet"
+            description="Exposure appears once your SDKs report flag evaluations (impressions) for this environment. Turn on impression reporting in the SDK, then evaluate a flag."
+            action={
+              <Link to="/impressions" className={buttonClass('secondary')}>
+                Open Impressions
+              </Link>
+            }
+          />
+        </Card>
       ) : loading ? (
-        <div className="flex items-center justify-center h-48 text-gray-400 text-sm">Loading…</div>
+        <Loading label="Loading exposure…" />
       ) : error ? (
-        <div className="flex items-center justify-center h-48 text-red-500 text-sm">{error}</div>
+        <ErrorBanner message={error} onRetry={retry} />
       ) : data ? (
         <>
           {/* Stats */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <StatCard label="Total evaluations" value={data.total_impressions.toLocaleString()} icon={Activity} />
             <StatCard label="Unique users" value={data.total_users.toLocaleString()} icon={Users} />
             <StatCard label="Distinct variants" value={data.variants.length} icon={Layers} />
           </div>
 
           {/* Variant breakdown */}
-          <div className="premium-card bg-white">
-            <div className="px-6 py-4 border-b border-gray-50">
-              <h2 className="text-gray-900 font-display font-bold text-base">Variant distribution</h2>
-            </div>
-            <div className="p-6 space-y-4">
+          <SectionCard title="Variant distribution" description="Share of evaluations that returned each value.">
+            <ul className="space-y-4">
               {data.variants.map(v => {
                 const pct = data.total_impressions > 0 ? (v.impressions / data.total_impressions) * 100 : 0
                 return (
-                  <div key={v.value}>
-                    <div className="flex items-center justify-between mb-1.5 text-sm">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-3 h-3 rounded-sm shrink-0" style={{ backgroundColor: colorFor(v.value) }} />
-                        <span className="font-mono font-semibold text-gray-800 truncate">{v.value}</span>
+                  <li key={v.value}>
+                    <div className="mb-1.5 flex items-center justify-between text-sm">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="h-3 w-3 shrink-0 rounded-sm" style={{ backgroundColor: colorFor(v.value) }} aria-hidden="true" />
+                        <span className="truncate font-mono font-semibold text-gray-800">{v.value}</span>
                       </div>
-                      <div className="flex items-center gap-4 shrink-0 text-xs text-gray-500 tabular-nums">
-                        <span className="font-bold text-gray-900">{pct.toFixed(1)}%</span>
-                        <span>{v.impressions.toLocaleString()} evals</span>
+                      <div className="flex shrink-0 items-center gap-4 text-xs tabular-nums text-gray-600">
+                        <span className="font-semibold text-gray-900">{pct.toFixed(1)}%</span>
+                        <span>{v.impressions.toLocaleString()} evaluations</span>
                         <span className="hidden sm:inline">{v.unique_users.toLocaleString()} users</span>
                       </div>
                     </div>
-                    <div className="h-2.5 bg-gray-100 rounded-full overflow-hidden">
+                    <div className="h-2.5 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">
                       <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: colorFor(v.value) }} />
                     </div>
-                  </div>
+                  </li>
                 )
               })}
-            </div>
-          </div>
+            </ul>
+          </SectionCard>
 
           {/* Timeline */}
-          <div className="premium-card bg-white">
-            <div className="px-6 py-4 border-b border-gray-50 flex items-center justify-between">
-              <h2 className="text-gray-900 font-display font-bold text-base">Exposure over time</h2>
-              <span className="text-xs text-gray-400">Last 14 days</span>
-            </div>
-            <div className="p-6">
-              <Timeline data={data.timeline} colorFor={colorFor} order={order} />
-              {/* Legend */}
-              <div className="flex flex-wrap gap-x-4 gap-y-1.5 mt-4">
-                {data.variants.map(v => (
-                  <div key={v.value} className="flex items-center gap-1.5 text-xs text-gray-500">
-                    <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: colorFor(v.value) }} />
-                    <span className="font-mono">{v.value}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+          <SectionCard title="Exposure over time" description="Evaluations per day, last 14 days.">
+            <Timeline data={data.timeline} colorFor={colorFor} order={order} />
+            <ul className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5" aria-label="Legend">
+              {data.variants.map(v => (
+                <li key={v.value} className="flex items-center gap-1.5 text-xs text-gray-700">
+                  <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: colorFor(v.value) }} aria-hidden="true" />
+                  <span className="font-mono">{v.value}</span>
+                </li>
+              ))}
+            </ul>
+          </SectionCard>
         </>
       ) : null}
     </div>

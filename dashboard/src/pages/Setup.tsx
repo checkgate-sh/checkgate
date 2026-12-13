@@ -1,16 +1,69 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, type ReactNode } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
-import { Flag, ArrowRight, CheckCircle2, Shield, Zap, Globe, Copy, Check, AlertCircle, Eye, EyeOff, Building2, KeyRound } from 'lucide-react'
+import { Flag, ArrowRight, CheckCircle2, Shield, Zap, Globe, Eye, EyeOff, Building2, KeyRound } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import QuickstartSnippets from '../components/QuickstartSnippets'
+import { Button, ErrorBanner, Field, Loading, SecretReveal, hintClass, inputClass } from '../components/ui'
 
 const STEPS = ['Welcome', 'Workspace', 'Your account', 'SDK key', 'Done'] as const
 
 const FEATURES = [
-  { icon: Zap, title: 'In-process evaluation', desc: 'Flags evaluated in-process — no network calls.' },
-  { icon: Globe, title: 'Real-time updates', desc: 'SSE push propagates changes in tens of milliseconds.' },
-  { icon: Shield, title: 'Self-hosted & private', desc: 'Your data never leaves your infrastructure.' },
+  { icon: Zap, title: 'In-process evaluation', desc: 'Flags are evaluated inside your application, without a network call.' },
+  { icon: Globe, title: 'Real-time updates', desc: 'Changes reach connected SDKs within moments.' },
+  { icon: Shield, title: 'Self-hosted and private', desc: 'Your data stays on your infrastructure.' },
 ]
+
+const bigButton = 'h-11 w-full'
+
+/** A password input with a labelled show/hide button. */
+function PasswordInput({
+  inputProps,
+  value,
+  onChange,
+  shown,
+  onToggle,
+  what,
+  autoComplete,
+}: {
+  inputProps: { id: string; 'aria-describedby'?: string; 'aria-invalid'?: boolean }
+  value: string
+  onChange: (v: string) => void
+  shown: boolean
+  onToggle: () => void
+  what: string
+  autoComplete: string
+}) {
+  return (
+    <div className="relative">
+      <input
+        {...inputProps}
+        type={shown ? 'text' : 'password'}
+        autoComplete={autoComplete}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        className={`${inputClass} pr-11`}
+      />
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-label={`Show ${what}`}
+        aria-pressed={shown}
+        title={shown ? `Hide ${what}` : `Show ${what}`}
+        className="absolute right-1 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-gray-600 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+      >
+        {shown ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+      </button>
+    </div>
+  )
+}
+
+function StepIcon({ children }: { children: ReactNode }) {
+  return (
+    <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-xl border border-brand-100 bg-brand-50 text-brand-700" aria-hidden="true">
+      {children}
+    </div>
+  )
+}
 
 export default function Setup() {
   const { completeSetup } = useAuth()
@@ -40,7 +93,6 @@ export default function Setup() {
   const [keyEnvironment, setKeyEnvironment] = useState('')
   const [keyLoading, setKeyLoading] = useState(false)
   const [keyError, setKeyError] = useState('')
-  const [copied, setCopied] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
 
   const [error, setError] = useState('')
@@ -71,7 +123,7 @@ export default function Setup() {
         return
       }
       if (!res.ok) {
-        setTokenError(`Server returned ${res.status}.`)
+        setTokenError(`The token could not be checked (the server answered ${res.status}). Try again.`)
         return
       }
       const data = await res.json() as { key: string; environment_name?: string }
@@ -101,12 +153,6 @@ export default function Setup() {
       .finally(() => setKeyLoading(false))
   }, [step, sdkKey, setupToken])
 
-  async function handleCopy() {
-    await navigator.clipboard.writeText(sdkKey)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-
   async function handleFinish() {
     setError('')
     setLoading(true)
@@ -127,81 +173,88 @@ export default function Setup() {
     passwordsMatch
 
   return (
-    <div className="min-h-screen bg-gray-50 flex">
-      {/* Left panel */}
-      <div className="hidden lg:flex lg:w-1/2 flex-col justify-between p-12 xl:p-20 bg-white border-r border-gray-200">
+    <div className="flex min-h-screen bg-gray-50">
+      {/* Left panel (large screens) */}
+      <div className="hidden flex-col justify-between border-r border-gray-200 bg-white p-12 lg:flex lg:w-1/2 xl:p-20">
         <div className="flex items-center gap-3">
-          <div className="bg-white p-1 rounded-xl shadow-sm border border-gray-50 overflow-hidden">
-            <img src="/logo.svg" alt="" className="h-7 w-7 object-contain" />
-          </div>
-          <span className="text-gray-900 font-display font-bold text-2xl tracking-tight">Checkgate</span>
+          <img src="/logo.svg" alt="" className="h-8 w-8 object-contain" />
+          <span className="font-display text-2xl font-bold tracking-tight text-gray-900">Checkgate</span>
         </div>
 
         <div className="max-w-lg">
-          <h1 className="text-4xl font-display font-bold text-gray-900 leading-[1.15] mb-6 tracking-tight">
-            Feature flags built for the <span className="text-brand-600">modern web.</span>
-          </h1>
-          <p className="text-gray-500 text-lg font-medium leading-relaxed mb-10">
-            Self-hosted, open-source, and built in Rust. Ship faster — without the vendor tax.
+          <p className="mb-6 font-display text-4xl font-bold leading-[1.15] tracking-tight text-gray-900">
+            Feature flags built for the <span className="text-brand-700">modern web.</span>
           </p>
-          <div className="space-y-5">
+          <p className="mb-10 text-lg leading-relaxed text-gray-600">
+            Self-hosted, open source, and built in Rust.
+          </p>
+          <ul className="space-y-5">
             {FEATURES.map(({ icon: Icon, title, desc }) => (
-              <div key={title} className="flex gap-4">
-                <div className="w-9 h-9 rounded-lg bg-brand-50 border border-brand-100 flex items-center justify-center shrink-0">
-                  <Icon className="w-4 h-4 text-brand-600" />
+              <li key={title} className="flex gap-4">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-100 bg-brand-50" aria-hidden="true">
+                  <Icon className="h-4 w-4 text-brand-700" />
                 </div>
                 <div>
-                  <p className="text-gray-900 font-medium text-sm">{title}</p>
-                  <p className="text-gray-500 text-sm">{desc}</p>
+                  <p className="text-sm font-medium text-gray-900">{title}</p>
+                  <p className="text-sm text-gray-600">{desc}</p>
                 </div>
-              </div>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
 
-        <p className="text-gray-400 text-sm">Apache 2.0 Licensed · Open Source</p>
+        <p className="text-sm text-gray-600">Apache 2.0 licensed · Open source</p>
       </div>
 
       {/* Right panel */}
-      <div className="flex-1 flex flex-col items-center justify-center p-8">
-        {/* Step indicators */}
-        <div className="flex items-center gap-2 mb-10">
-          {STEPS.map((label, i) => (
-            <div key={label} className="flex items-center gap-2">
-              <div className={`w-8 h-8 rounded-xl flex items-center justify-center text-xs font-bold transition-all shadow-sm ${
-                i < step ? 'bg-brand-600 text-white shadow-brand-200' :
-                i === step ? 'bg-brand-50 text-brand-600 ring-2 ring-brand-500/20' :
-                'bg-gray-100 text-gray-400'
-              }`}>
-                {i < step ? <CheckCircle2 className="w-4 h-4" /> : i + 1}
-              </div>
-              {i < STEPS.length - 1 && (
-                <div className={`w-10 h-1 ${i < step ? 'bg-brand-600' : 'bg-gray-100'} rounded-full`} />
-              )}
-            </div>
-          ))}
+      <main className="flex flex-1 flex-col items-center justify-center p-4 sm:p-8">
+        <div className="mb-6 flex items-center gap-3 lg:hidden">
+          <img src="/logo.svg" alt="" className="h-7 w-7 object-contain" />
+          <span className="font-display text-xl font-bold tracking-tight text-gray-900">Checkgate</span>
         </div>
 
-        <div className="w-full max-w-lg bg-white p-12 rounded-3xl shadow-premium-xl border border-gray-50">
+        {/* Progress */}
+        <ol aria-label="Setup progress" className="mb-8 flex items-center gap-2">
+          {STEPS.map((label, i) => (
+            <li key={label} aria-current={i === step ? 'step' : undefined} className="flex items-center gap-2">
+              <span
+                className={`flex h-8 w-8 items-center justify-center rounded-lg text-xs font-bold ${
+                  i < step ? 'bg-brand-600 text-white' : i === step ? 'bg-brand-50 text-brand-800 ring-2 ring-brand-600/30' : 'bg-gray-100 text-gray-600'
+                }`}
+              >
+                {i < step ? <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> : <span aria-hidden="true">{i + 1}</span>}
+                <span className="sr-only">
+                  Step {i + 1} of {STEPS.length}: {label}
+                  {i < step ? ' (done)' : i === step ? ' (current)' : ''}
+                </span>
+              </span>
+              {i < STEPS.length - 1 && (
+                <span aria-hidden="true" className={`h-1 w-6 rounded-full sm:w-10 ${i < step ? 'bg-brand-600' : 'bg-gray-200'}`} />
+              )}
+            </li>
+          ))}
+        </ol>
+
+        <div className="w-full max-w-lg rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-10">
           {/* Step 0: Welcome */}
           {step === 0 && (
             <div className="text-center">
-              <div className="w-14 h-14 rounded-2xl bg-brand-50 border border-brand-100 flex items-center justify-center mx-auto mb-6">
-                <Flag className="w-7 h-7 text-brand-600" />
+              <div className="mx-auto mb-6 flex h-14 w-14 items-center justify-center rounded-2xl border border-brand-100 bg-brand-50 text-brand-700" aria-hidden="true">
+                <Flag className="h-7 w-7" />
               </div>
-              <h2 className="text-2xl font-bold text-gray-900 mb-2">Welcome to Checkgate</h2>
-              <p className="text-gray-500 mb-6">
-                Let's set up your control plane in under a minute. You'll configure your workspace, create an admin account, and get your SDK key.
+              <h1 className="mb-2 text-2xl font-bold text-gray-900">Welcome to Checkgate</h1>
+              <p className="mb-6 text-gray-600">
+                Set up your workspace in under a minute: name it, create an administrator account, and get your first SDK key.
               </p>
               <form
-                className="text-left mb-6"
+                className="mb-6 text-left"
                 onSubmit={e => { e.preventDefault(); void handleVerifyToken() }}
               >
-                <label htmlFor="setup-token" className="block text-sm font-medium text-gray-700 mb-1.5">
+                <label htmlFor="setup-token" className="mb-1.5 block text-sm font-medium text-gray-800">
                   Setup token
                 </label>
                 <div className="relative">
-                  <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                  <KeyRound className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500" aria-hidden="true" />
                   <input
                     id="setup-token"
                     autoFocus
@@ -211,29 +264,31 @@ export default function Setup() {
                     value={setupToken}
                     onChange={e => { setSetupToken(e.target.value); setTokenError('') }}
                     placeholder="Paste the one-time setup token"
-                    className="w-full bg-white border border-gray-100 rounded-xl pl-9 pr-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm font-mono focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
+                    aria-describedby="setup-token-hint"
+                    aria-invalid={tokenError ? true : undefined}
+                    className={`${inputClass} pl-9 font-mono`}
                   />
                 </div>
-                <p className="mt-1.5 text-xs text-gray-400">
+                <p id="setup-token-hint" className={hintClass}>
                   The value of <code>SETUP_TOKEN</code>, or the token the server wrote to its{' '}
                   <code>checkgate-setup-token</code> file on first start (see the server log for the path).
                 </p>
                 {tokenError && (
-                  <p role="alert" className="mt-2 text-sm text-rose-500">{tokenError}</p>
+                  <p role="alert" className="mt-2 text-sm font-medium text-red-700">{tokenError}</p>
                 )}
-                <button
+                <Button
                   type="submit"
-                  disabled={!setupToken.trim() || tokenChecking}
-                  className="mt-6 w-full flex items-center justify-center gap-2 py-3.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5"
+                  variant="primary"
+                  className={`mt-6 ${bigButton}`}
+                  loading={tokenChecking}
+                  disabled={!setupToken.trim()}
                 >
-                  {tokenChecking
-                    ? <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    : <>Get started <ArrowRight className="w-4 h-4" /></>}
-                </button>
+                  Get started <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Button>
               </form>
-              <p className="mt-6 text-sm text-gray-500">
+              <p className="mt-6 text-sm text-gray-600">
                 Already set up?{' '}
-                <Link to="/login" className="text-brand-600 hover:text-brand-700 font-medium transition-colors">
+                <Link to="/login" className="font-medium text-brand-700 hover:underline">
                   Sign in
                 </Link>
               </p>
@@ -242,222 +297,147 @@ export default function Setup() {
 
           {/* Step 1: Workspace */}
           {step === 1 && (
-            <div>
-              <div className="w-12 h-12 rounded-xl bg-brand-50 border border-brand-100 flex items-center justify-center mb-5">
-                <Building2 className="w-6 h-6 text-brand-600" />
-              </div>
-              <h2 className="text-2xl font-bold text-gray-900 mb-1">Name your workspace</h2>
-              <p className="text-gray-500 mb-6 text-sm">This is usually your company or team name. It'll appear in the dashboard header.</p>
+            <form onSubmit={e => { e.preventDefault(); if (workspaceName.trim()) setStep(2) }}>
+              <StepIcon><Building2 className="h-6 w-6" /></StepIcon>
+              <h1 className="mb-1 text-2xl font-bold text-gray-900">Name your workspace</h1>
+              <p className="mb-6 text-sm text-gray-600">Usually your company or team name. It appears in the dashboard.</p>
               <div className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Company / workspace name</label>
-                  <input
-                    autoFocus
-                    type="text"
-                    value={workspaceName}
-                    onChange={e => setWorkspaceName(e.target.value)}
-                    placeholder="Acme Corp"
-                    className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">First project name</label>
-                  <input
-                    type="text"
-                    value={projectName}
-                    onChange={e => setProjectName(e.target.value)}
-                    placeholder="My App"
-                    className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
-                  />
-                  <p className="mt-1.5 text-xs text-gray-400">You can add more projects later. Leave blank to use "My App".</p>
-                </div>
+                <Field label="Company or workspace name">
+                  {props => (
+                    <input {...props} autoFocus type="text" value={workspaceName} onChange={e => setWorkspaceName(e.target.value)} placeholder="Acme Corp" className={inputClass} />
+                  )}
+                </Field>
+                <Field label="First project name" optional hint={'You can add more projects later. Leave it empty to use "My App".'}>
+                  {props => (
+                    <input {...props} type="text" value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="My App" className={inputClass} />
+                  )}
+                </Field>
               </div>
-              <div className="flex gap-3 mt-6">
-                <button onClick={() => setStep(0)} className="flex-1 py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-lg transition-colors text-sm">
-                  Back
-                </button>
-                <button
-                  onClick={() => { if (workspaceName.trim()) setStep(2) }}
-                  disabled={!workspaceName.trim()}
-                  className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all"
-                >
-                  Continue <ArrowRight className="w-4 h-4" />
-                </button>
+              <div className="mt-6 flex gap-3">
+                <Button className="h-10 flex-1" onClick={() => setStep(0)}>Back</Button>
+                <Button type="submit" variant="primary" className="h-10 flex-1" disabled={!workspaceName.trim()}>
+                  Continue <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Button>
               </div>
-            </div>
+            </form>
           )}
 
           {/* Step 2: Account details */}
           {step === 2 && (
-            <div>
-              <h2 className="text-2xl font-bold text-gray-900 mb-1">Create your admin account</h2>
-              <p className="text-gray-500 mb-6 text-sm">Use your work email. Your password must be at least 8 characters.</p>
+            <form onSubmit={e => { e.preventDefault(); if (accountValid) setStep(3) }}>
+              <h1 className="mb-1 text-2xl font-bold text-gray-900">Create your administrator account</h1>
+              <p className="mb-6 text-sm text-gray-600">Use your work email. Your password must be at least 8 characters.</p>
               <div className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Full name</label>
-                  <input
-                    type="text"
-                    value={name}
-                    onChange={e => setName(e.target.value)}
-                    placeholder="Jane Smith"
-                    className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Work email</label>
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={e => setEmail(e.target.value)}
-                    placeholder="jane@acme.com"
-                    className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Password</label>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder="Min. 8 characters"
-                      className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 pr-10 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(s => !s)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 transition-colors"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Confirm password</label>
-                  <div className="relative">
-                    <input
-                      type={showConfirm ? 'text' : 'password'}
-                      value={confirmPassword}
-                      onChange={e => setConfirmPassword(e.target.value)}
-                      placeholder="Repeat your password"
-                      className={`w-full bg-white border rounded-xl px-4 py-2.5 pr-10 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 transition-all shadow-premium ${
-                        confirmPassword && !passwordsMatch
-                          ? 'border-rose-300 focus:ring-rose-500/10 focus:border-rose-400'
-                          : 'border-gray-100 focus:ring-brand-500/10 focus:border-brand-500/30'
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowConfirm(s => !s)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 transition-colors"
-                    >
-                      {showConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                  {confirmPassword && !passwordsMatch && (
-                    <p className="mt-1.5 text-xs text-rose-500">Passwords don't match.</p>
+                <Field label="Full name">
+                  {props => (
+                    <input {...props} autoFocus type="text" autoComplete="name" value={name} onChange={e => setName(e.target.value)} placeholder="Jane Smith" className={inputClass} />
                   )}
-                </div>
+                </Field>
+                <Field label="Work email">
+                  {props => (
+                    <input {...props} type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="jane@acme.com" className={inputClass} />
+                  )}
+                </Field>
+                <Field label="Password" hint="At least 8 characters.">
+                  {props => (
+                    <PasswordInput
+                      inputProps={props}
+                      value={password}
+                      onChange={setPassword}
+                      shown={showPassword}
+                      onToggle={() => setShowPassword(s => !s)}
+                      what="password"
+                      autoComplete="new-password"
+                    />
+                  )}
+                </Field>
+                <Field label="Confirm password" error={confirmPassword && !passwordsMatch ? "Passwords don't match." : undefined}>
+                  {props => (
+                    <PasswordInput
+                      inputProps={props}
+                      value={confirmPassword}
+                      onChange={setConfirmPassword}
+                      shown={showConfirm}
+                      onToggle={() => setShowConfirm(s => !s)}
+                      what="password confirmation"
+                      autoComplete="new-password"
+                    />
+                  )}
+                </Field>
               </div>
-              <div className="flex gap-3 mt-6">
-                <button onClick={() => setStep(1)} className="flex-1 py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-lg transition-colors text-sm">
-                  Back
-                </button>
-                <button
-                  onClick={() => { if (accountValid) setStep(3) }}
-                  disabled={!accountValid}
-                  className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all"
-                >
-                  Continue <ArrowRight className="w-4 h-4" />
-                </button>
+              <div className="mt-6 flex gap-3">
+                <Button className="h-10 flex-1" onClick={() => setStep(1)}>Back</Button>
+                <Button type="submit" variant="primary" className="h-10 flex-1" disabled={!accountValid}>
+                  Continue <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Button>
               </div>
-            </div>
+            </form>
           )}
 
           {/* Step 3: SDK key — auto-generated by the server */}
           {step === 3 && (
             <div>
-              <h2 className="text-2xl font-bold text-gray-900 mb-1">Your SDK key</h2>
-              <p className="text-gray-500 mb-6 text-sm">
-                This key connects SDKs to the{' '}
-                <strong className="text-gray-700">{keyEnvironment || 'Development'}</strong> environment of your
-                first project. Create keys for other environments later in project settings.
-                <strong className="text-gray-700"> Save it now — it won't be shown again.</strong>
+              <h1 className="mb-1 text-2xl font-bold text-gray-900">Your SDK key</h1>
+              <p className="mb-6 text-sm text-gray-600">
+                Your applications use this key to read flag values from the{' '}
+                <strong className="text-gray-900">{keyEnvironment || 'Development'}</strong> environment of your first project.
+                You can create keys for other environments later, under SDK keys. It is not a sign-in credential.
               </p>
 
-              {keyError && (
-                <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-100 text-rose-600 text-sm flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" /> {keyError}
-                </div>
-              )}
-
-              {error && (
-                <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-100 text-rose-600 text-sm">
-                  {error}
-                </div>
-              )}
+              {keyError && <ErrorBanner className="mb-4" message={keyError} />}
+              {error && <ErrorBanner className="mb-4" message={error} />}
 
               <div className="mb-4">
-                <label className="block text-sm font-medium text-gray-700 mb-1.5">SDK Key</label>
-                <div className="flex items-center gap-2 p-3 rounded-lg bg-gray-50 border border-gray-200">
-                  {keyLoading ? (
-                    <span className="inline-block w-4 h-4 border-2 border-gray-200 border-t-brand-500 rounded-full animate-spin" />
-                  ) : (
-                    <code className="flex-1 text-brand-600 text-sm font-mono break-all leading-relaxed">
-                      {sdkKey || '—'}
-                    </code>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy()}
-                    disabled={!sdkKey}
-                    className="shrink-0 p-1.5 rounded-md bg-white border border-gray-200 hover:bg-gray-50 text-gray-400 hover:text-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
-                    title="Copy to clipboard"
-                  >
-                    {copied ? <Check className="w-4 h-4 text-brand-500" /> : <Copy className="w-4 h-4" />}
-                  </button>
-                </div>
+                {keyLoading ? (
+                  <Loading label="Loading your SDK key…" />
+                ) : sdkKey ? (
+                  <SecretReveal
+                    title={`SDK key for ${keyEnvironment || 'Development'}`}
+                    value={sdkKey}
+                    kind="SDK key"
+                    onDismiss={() => setConfirmed(true)}
+                  />
+                ) : null}
               </div>
 
               {sdkKey && (
                 <div className="mb-5">
-                  <p className="text-sm font-medium text-gray-700 mb-1.5">
+                  <p className="mb-1.5 text-sm font-medium text-gray-800">
                     Try it: create a flag called <code className="font-mono">new-checkout</code> after setup, then run
                   </p>
                   <QuickstartSnippets sdkKey={sdkKey} />
                 </div>
               )}
 
-              <label className="flex items-start gap-3 cursor-pointer select-none mb-6">
+              <label className="mb-6 flex cursor-pointer select-none items-start gap-3">
                 <input
                   type="checkbox"
                   checked={confirmed}
                   onChange={e => setConfirmed(e.target.checked)}
-                  className="mt-0.5 accent-brand-500"
+                  className="mt-0.5 h-4 w-4 accent-brand-600"
                 />
-                <span className="text-sm text-gray-500">
-                  I've copied and saved my SDK key. I understand it won't be shown again.
+                <span className="text-sm text-gray-700">
+                  I have copied and saved my SDK key. I understand it will not be shown again.
                 </span>
               </label>
 
               <div className="flex gap-3">
-                <button onClick={() => setStep(2)} className="flex-1 py-3 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold rounded-xl transition-all text-sm">
-                  Back
-                </button>
-                <button
+                <Button className="h-11 flex-1" onClick={() => setStep(2)}>Back</Button>
+                <Button
+                  variant="primary"
+                  className="h-11 flex-1"
                   onClick={() => void handleFinish()}
-                  disabled={loading || !confirmed || !sdkKey}
-                  className="flex-1 flex items-center justify-center gap-2 py-3.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-60 text-white font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5"
+                  loading={loading}
+                  disabled={!confirmed || !sdkKey}
+                  icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
                 >
-                  {loading
-                    ? <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    : <><CheckCircle2 className="w-4 h-4" /> Finish setup</>}
-                </button>
+                  Finish setup
+                </Button>
               </div>
             </div>
           )}
         </div>
-      </div>
+      </main>
     </div>
   )
 }

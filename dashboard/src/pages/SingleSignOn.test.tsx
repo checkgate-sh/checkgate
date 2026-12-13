@@ -1,8 +1,9 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { LinkedIdentitiesSection, SingleSignOnSection, SsoButtons, ssoErrorMessage } from './SingleSignOn'
 import { SsoEnforcementSection } from './SsoAdmin'
+import { renderWithProviders } from '../test/render'
 import { ssoApi, type IdentityProvider, type ProviderPreset, type SsoPolicy } from '../api'
 
 vi.mock('../api', () => ({
@@ -123,7 +124,7 @@ describe('linked identities', () => {
     vi.mocked(ssoApi.link)
       .mockRejectedValueOnce(new Error('Enter your password to confirm it is you.'))
       .mockRejectedValueOnce(new Error('Your password is incorrect.'))
-    render(<LinkedIdentitiesSection />)
+    renderWithProviders(<LinkedIdentitiesSection />)
     await userEvent.click(await screen.findByRole('button', { name: 'Link Kanidm' }))
     const input = await screen.findByLabelText('Enter your password to confirm it is you')
     expect(input.getAttribute('type')).toBe('password')
@@ -135,17 +136,17 @@ describe('linked identities', () => {
 
   it('shows the outcome of a link that came back from the provider', async () => {
     window.history.replaceState(null, '', '/account?sso_error=already_linked')
-    render(<LinkedIdentitiesSection />)
+    renderWithProviders(<LinkedIdentitiesSection />)
     expect(await screen.findByRole('alert')).toHaveTextContent('already linked to another Checkgate account')
   })
 })
 
 describe('provider administration', () => {
   it('never shows the client secret and keeps it write-only', async () => {
-    render(<SingleSignOnSection />)
+    renderWithProviders(<SingleSignOnSection />)
     await screen.findAllByText('Kanidm')
-    expect(screen.getByText(/secret set/)).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.getByText(/Secret set/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Edit Kanidm' }))
     const secret = screen.getByLabelText('Client secret')
     expect(secret.getAttribute('type')).toBe('password')
     expect((secret as HTMLInputElement).value).toBe('')
@@ -164,17 +165,18 @@ describe('provider administration', () => {
         { name: 'signing_keys', ok: false, detail: 'The TLS connection failed. If the provider uses a private certificate authority, set OIDC_EXTRA_CA_FILE.' },
       ],
     })
-    render(<SingleSignOnSection />)
-    await userEvent.click(await screen.findByRole('button', { name: 'Test connection' }))
+    renderWithProviders(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Test connection of Kanidm' }))
     expect(await screen.findByText('Something needs attention:')).toBeInTheDocument()
     expect(screen.getByText(/OIDC_EXTRA_CA_FILE/)).toBeInTheDocument()
-    expect(screen.getByLabelText('failed')).toBeInTheDocument()
+    expect(screen.getByText('Failed')).toBeInTheDocument()
+    expect(screen.getByText('Passed')).toBeInTheDocument()
   })
 })
 
 describe('presets and verification (M2)', () => {
   it('guides each provider kind, and asks Google for its Workspace domains', async () => {
-    render(<SingleSignOnSection />)
+    renderWithProviders(<SingleSignOnSection />)
     await userEvent.click(await screen.findByRole('button', { name: 'Add a provider' }))
     // Kanidm is the default card, with its own issuer shape.
     expect(screen.getByLabelText('Issuer URL').getAttribute('placeholder')).toMatch(/oauth2\/openid/)
@@ -191,10 +193,10 @@ describe('presets and verification (M2)', () => {
     vi.mocked(ssoApi.testSignIn).mockResolvedValue({ authorize_url: 'https://idm.example.com/ui/oauth2?x=1' })
     const assign = vi.fn()
     Object.defineProperty(window, 'location', { value: { ...window.location, assign, search: '' }, writable: true })
-    render(<SingleSignOnSection />)
-    expect(await screen.findByText('Test sign-in passed')).toBeInTheDocument()
+    renderWithProviders(<SingleSignOnSection />)
+    expect(await screen.findByText(/^Test sign-in passed/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Copy the callback URL/ })).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Test sign-in' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Test sign-in with Kanidm' }))
     expect(ssoApi.testSignIn).toHaveBeenCalledWith(1)
     expect(assign).toHaveBeenCalledWith('https://idm.example.com/ui/oauth2?x=1')
   })
@@ -209,7 +211,7 @@ describe('presets and verification (M2)', () => {
       roles: { state: 'incomplete', count: 0, sample: [] },
       linked: 'none', verified: true,
     })
-    render(<SingleSignOnSection />)
+    renderWithProviders(<SingleSignOnSection />)
     expect(await screen.findByText(/Test sign-in worked/)).toBeInTheDocument()
     expect(screen.getByText('cg_users@idm.example.com')).toBeInTheDocument()
     expect(screen.getByText(/and 11 more/)).toBeInTheDocument()
@@ -223,14 +225,87 @@ describe('presets and verification (M2)', () => {
       .mockRejectedValueOnce(Object.assign(new Error('Confirm it is you.'), { code: 'reauthentication_required' }))
       .mockResolvedValue(KANIDM)
     vi.mocked(ssoApi.reauthenticate).mockResolvedValue(undefined)
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
-    render(<SingleSignOnSection />)
-    await userEvent.click(await screen.findByRole('button', { name: 'Turn off' }))
+    renderWithProviders(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Turn off Kanidm' }))
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Turn off' }))
     expect(await screen.findByRole('dialog')).toHaveTextContent('Confirm it is you')
     await userEvent.type(screen.getByLabelText('Your password'), 'pw')
     await userEvent.click(screen.getByRole('button', { name: 'Confirm' }))
     await waitFor(() => expect(ssoApi.update).toHaveBeenCalledTimes(2))
     expect(ssoApi.reauthenticate).toHaveBeenCalledWith('pw')
+  })
+})
+
+describe('guided setup and verification wording (M7)', () => {
+  it('says "Tested" only for verified presets and shows the per-provider test result', async () => {
+    vi.mocked(ssoApi.providers).mockResolvedValue([
+      KANIDM,
+      { ...KANIDM, id: 2, slug: 'okta', display_name: 'Okta', preset: 'okta', preset_label: 'Okta', compatibility: 'unverified', verified: false, verified_at: null },
+    ])
+    renderWithProviders(<SingleSignOnSection />)
+    const okta = await screen.findByRole('article', { name: 'Okta' })
+    expect(within(okta).getByText('Not yet tested with a real tenant')).toBeInTheDocument()
+    expect(within(okta).getByText('No test sign-in since the last change')).toBeInTheDocument()
+    expect(within(okta).queryByText(/^Tested/)).not.toBeInTheDocument()
+    const kanidm = screen.getByRole('article', { name: 'Kanidm' })
+    expect(within(kanidm).getByText('Tested in CI')).toBeInTheDocument()
+    expect(within(kanidm).getByText(/^Test sign-in passed/)).toBeInTheDocument()
+  })
+
+  it('shows the setup steps, marked from what exists', async () => {
+    vi.mocked(ssoApi.providers).mockResolvedValue([{ ...KANIDM, verified: false, verified_at: null }])
+    renderWithProviders(<SingleSignOnSection />)
+    const steps = await screen.findByRole('list', { name: 'Setup steps' })
+    const items = within(steps).getAllByRole('listitem')
+    expect(items).toHaveLength(4)
+    expect(items[0]).toHaveTextContent('Choose the provider type')
+    expect(items[0]).toHaveTextContent('Done')
+    expect(items[1]).toHaveTextContent('Done')
+    expect(items[2]).toHaveTextContent('Run a test sign-in')
+    expect(items[2]).toHaveTextContent('To do')
+    expect(within(items[3]).getByRole('link', { name: 'Require single sign-on' })).toHaveAttribute('href', '#sso-enforcement')
+  })
+
+  it('guides the first provider from an empty state', async () => {
+    vi.mocked(ssoApi.providers).mockResolvedValue([])
+    renderWithProviders(<SingleSignOnSection />)
+    expect(await screen.findByText('No identity provider yet')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Add a provider' }))
+    expect(screen.getByRole('form', { name: 'Add a provider' })).toBeInTheDocument()
+  })
+
+  it('deletes a provider only after the danger confirmation', async () => {
+    vi.mocked(ssoApi.remove).mockResolvedValue(undefined)
+    renderWithProviders(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete Kanidm' }))
+    let dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('2 linked accounts lose this sign-in method')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(ssoApi.remove).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'Delete Kanidm' }))
+    dialog = await screen.findByRole('dialog')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete provider' }))
+    await waitFor(() => expect(ssoApi.remove).toHaveBeenCalledWith(1))
+  })
+
+  it('turning off asks first; cancelling changes nothing', async () => {
+    renderWithProviders(<SingleSignOnSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Turn off Kanidm' }))
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+    expect(ssoApi.update).not.toHaveBeenCalled()
+  })
+
+  it('unlinks a sign-in method only after confirmation', async () => {
+    vi.mocked(ssoApi.identities).mockResolvedValue([{
+      id: 3, provider: 'kanidm', provider_name: 'Kanidm', provider_enabled: true, email_at_link: 'ana@acme.test',
+      linked_at: '2026-12-01T10:00:00Z', last_login_at: null,
+    }])
+    vi.mocked(ssoApi.unlink).mockResolvedValue(undefined)
+    renderWithProviders(<LinkedIdentitiesSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Unlink Kanidm' }))
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Unlink' }))
+    await waitFor(() => expect(ssoApi.unlink).toHaveBeenCalledWith(3))
+    expect(await screen.findByText('Kanidm unlinked.')).toBeInTheDocument()
   })
 })
 
@@ -244,9 +319,9 @@ describe('enforcement (M2)', () => {
 
   it('cannot be turned on until it is safe, and says why', async () => {
     vi.mocked(ssoApi.policy).mockResolvedValue(POLICY)
-    render(<SsoEnforcementSection />)
+    renderWithProviders(<SsoEnforcementSection />)
     const button = await screen.findByRole('button', { name: 'Require single sign-on' })
-    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText(/No enabled provider is verified/)).toBeInTheDocument()
     expect(screen.getByText(/None yet/)).toBeInTheDocument()
     expect(screen.getByText(/CHECKGATE_SSO_RECOVERY=admin-password/)).toBeInTheDocument()
@@ -259,10 +334,22 @@ describe('enforcement (M2)', () => {
       emergency_admins: [{ id: 1, email: 'ops@acme.test', name: 'Ops', usable: true },
         { id: 2, email: 'old@acme.test', name: 'Old', usable: false }],
     })
-    render(<SsoEnforcementSection />)
+    renderWithProviders(<SsoEnforcementSection />)
     expect(await screen.findByText('Required')).toBeInTheDocument()
     expect(screen.getByText(/recovery override/)).toBeInTheDocument()
-    expect(screen.getByText(/cannot sign in/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Make optional' })).toBeEnabled()
+    expect(screen.getByText('Cannot sign in')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Make optional' })).not.toHaveAttribute('aria-disabled')
+  })
+
+  it('requires single sign-on only after a danger confirmation', async () => {
+    vi.mocked(ssoApi.policy).mockResolvedValue({ ...POLICY, blockers: [], emergency_admins: [{ id: 1, email: 'ops@acme.test', name: 'Ops', usable: true }] })
+    vi.mocked(ssoApi.setPolicy).mockResolvedValue({ mode: 'required', accounts_signed_out: 2, you_were_signed_out: false })
+    renderWithProviders(<SsoEnforcementSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Require single sign-on' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('3 accounts have no linked sign-in yet')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Require single sign-on' }))
+    await waitFor(() => expect(ssoApi.setPolicy).toHaveBeenCalledWith({ mode: 'required' }))
+    expect(await screen.findByText(/2 accounts were signed out/)).toBeInTheDocument()
   })
 })

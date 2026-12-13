@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Check, Copy, KeyRound, LifeBuoy, ShieldCheck } from 'lucide-react'
+import { KeyRound, LifeBuoy, ShieldCheck } from 'lucide-react'
 import {
-  errorCode,
   ssoApi,
   type Compatibility,
   type PresetName,
@@ -10,31 +9,53 @@ import {
   type SsoButton,
   type SsoPolicy,
 } from '../api'
-import { SectionCard } from './Settings'
+import { useConfirmed } from '../components/Reauth'
+import {
+  Badge,
+  Button,
+  DescriptionList,
+  ErrorBanner,
+  Field,
+  Loading,
+  Notice,
+  SectionCard,
+  codeClass,
+  formatDateTime,
+  inputClass,
+  useConfirm,
+  useToast,
+  type Tone,
+} from '../components/ui'
 
-export const inputClass =
-  'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
+// Kit re-exports for files that still import these from here (v0.3.0 M7).
+export { CopyButton, inputClass } from '../components/ui'
+// Re-authentication moved to components/Reauth (v0.3.0 M7); re-exported for
+// existing imports.
+export { ConfirmIdentity, useConfirmed } from '../components/Reauth'
 
-/** Plain English for each compatibility level. Never "supported" without a real provider. */
-export function compatibilityText(c: Compatibility): { label: string; detail: string; tone: string } {
+/**
+ * Plain English for each compatibility level. Only `verified` (tested in CI
+ * against the real provider) may say "Tested".
+ */
+export function compatibilityText(c: Compatibility): { label: string; detail: string; tone: Tone } {
   switch (c) {
     case 'verified':
       return {
-        label: 'Tested',
+        label: 'Tested in CI',
         detail: 'Tested in Checkgate CI against the real provider.',
-        tone: 'bg-brand-50 text-brand-700 ring-brand-200',
+        tone: 'brand',
       }
     case 'unverified':
       return {
         label: 'Not yet tested with a real tenant',
         detail: 'Built from the provider documentation and tested against a simulated provider only. Run a test sign-in before relying on it.',
-        tone: 'bg-gray-50 text-gray-600 ring-gray-200',
+        tone: 'warning',
       }
     default:
       return {
         label: 'Standard OpenID Connect',
         detail: 'Works with providers that follow the OpenID Connect standards.',
-        tone: 'bg-gray-50 text-gray-600 ring-gray-200',
+        tone: 'neutral',
       }
   }
 }
@@ -95,13 +116,10 @@ export const PRESET_GUIDE: Record<PresetName, { issuer: string; issuerHint: stri
   },
 }
 
+/** How well Checkgate knows this kind of provider (text, with the detail as a tooltip). */
 export function CompatibilityBadge({ c }: { c: Compatibility }) {
   const t = compatibilityText(c)
-  return (
-    <span title={t.detail} className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ring-1 ${t.tone}`}>
-      {t.label}
-    </span>
-  )
+  return <Badge tone={t.tone} title={t.detail}>{t.label}</Badge>
 }
 
 /** Choose a provider kind. */
@@ -112,13 +130,13 @@ export function PresetCards({ presets, value, onChange }: {
 }) {
   return (
     <fieldset>
-      <legend className="block text-sm font-medium text-gray-700 mb-2">Provider</legend>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2" role="radiogroup">
+      <legend className="mb-2 block text-sm font-medium text-gray-800">Provider type</legend>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         {presets.map(p => (
           <label
             key={p.preset}
-            className={`cursor-pointer p-3 rounded-xl border text-sm transition-colors focus-within:ring-4 focus-within:ring-brand-500/10 ${
-              value === p.preset ? 'border-brand-500 bg-brand-50/50' : 'border-gray-100 bg-white hover:bg-gray-50'
+            className={`cursor-pointer rounded-lg border p-3 text-sm focus-within:ring-2 focus-within:ring-brand-600 ${
+              value === p.preset ? 'border-brand-600 bg-brand-50' : 'border-gray-200 bg-white hover:bg-gray-50'
             }`}
           >
             <input
@@ -129,7 +147,7 @@ export function PresetCards({ presets, value, onChange }: {
               onChange={() => onChange(p)}
             />
             <span className="block font-semibold text-gray-900">{p.label}</span>
-            <span className="block text-[11px] text-gray-500 mt-0.5">{compatibilityText(p.compatibility).label}</span>
+            <span className="mt-0.5 block text-xs text-gray-600">{compatibilityText(p.compatibility).label}</span>
           </label>
         ))}
       </div>
@@ -137,29 +155,9 @@ export function PresetCards({ presets, value, onChange }: {
   )
 }
 
-export function CopyButton({ text, label }: { text: string; label: string }) {
-  const [done, setDone] = useState(false)
-  return (
-    <button
-      type="button"
-      onClick={() => {
-        void navigator.clipboard?.writeText(text).then(() => {
-          setDone(true)
-          setTimeout(() => setDone(false), 1500)
-        })
-      }}
-      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-gray-600 hover:bg-gray-100"
-      aria-label={label}
-    >
-      {done ? <Check className="w-3 h-3" aria-hidden="true" /> : <Copy className="w-3 h-3" aria-hidden="true" />}
-      {done ? 'Copied' : 'Copy'}
-    </button>
-  )
-}
-
-/** What a test sign-in found. */
+/** What a test sign-in found (mapped fields only; never the token). */
 export function ClaimPreview({ preview, onClose }: { preview: SignInPreview; onClose: () => void }) {
-  const list = (title: string, l: SignInPreview['groups']) => {
+  const list = (l: SignInPreview['groups']) => {
     const state: Record<string, string> = {
       not_configured: 'Not mapped for this provider.',
       absent: 'Not in the sign-in token.',
@@ -168,18 +166,15 @@ export function ClaimPreview({ preview, onClose }: { preview: SignInPreview; onC
       present: `${l.count} found.`,
     }
     return (
-      <div>
-        <dt className="text-xs font-semibold text-gray-700">{title}</dt>
-        <dd className="text-xs text-gray-600 mt-0.5">
-          {state[l.state]}
-          {l.sample.length > 0 && (
-            <span className="block mt-1">
-              {l.sample.map(v => <code key={v} className="mr-1 px-1.5 py-0.5 rounded bg-gray-100 text-gray-700">{v}</code>)}
-              {l.count > l.sample.length && ` and ${l.count - l.sample.length} more`}
-            </span>
-          )}
-        </dd>
-      </div>
+      <>
+        {state[l.state]}
+        {l.sample.length > 0 && (
+          <span className="mt-1 block">
+            {l.sample.map(v => <code key={v} className={`${codeClass} mr-1`}>{v}</code>)}
+            {l.count > l.sample.length && ` and ${l.count - l.sample.length} more`}
+          </span>
+        )}
+      </>
     )
   }
   const linked = {
@@ -187,169 +182,58 @@ export function ClaimPreview({ preview, onClose }: { preview: SignInPreview; onC
     another_account: 'Linked to another Checkgate account.',
     none: 'Not linked to any account yet.',
   }[preview.linked]
+  const items = [
+    { term: 'Identity', detail: <span className="break-all"><code className={codeClass}>{preview.identity_key}</code><span className="block text-gray-700">{linked}</span></span> },
+    {
+      term: 'Shown as',
+      detail: (
+        <>
+          {preview.name ?? '—'} · {preview.email ?? 'no email shared'}
+          <span className="block text-gray-600">(display only: never used to sign in or link)</span>
+        </>
+      ),
+    },
+    ...(preview.tenant ? [{ term: 'Tenant', detail: <code className={codeClass}>{preview.tenant}</code> }] : []),
+    ...(preview.hosted_domain ? [{ term: 'Workspace domain', detail: <code className={codeClass}>{preview.hosted_domain}</code> }] : []),
+    { term: 'Groups', detail: list(preview.groups) },
+    { term: 'Roles', detail: list(preview.roles) },
+  ]
   return (
-    <div role="status" className="mt-3 p-4 rounded-xl border border-brand-100 bg-brand-50/30">
-      <div className="flex items-start justify-between gap-3">
-        <p className="text-sm font-semibold text-gray-900">
-          Test sign-in worked{preview.verified ? ' — provider verified' : ''}
-        </p>
-        <button onClick={onClose} className="text-xs font-semibold text-gray-500 hover:text-gray-800">Close</button>
-      </div>
-      <p className="text-xs text-gray-500 mt-1">Only what Checkgate maps is shown; the token itself is never displayed or stored.</p>
-      <dl className="mt-3 grid sm:grid-cols-2 gap-3">
-        <div>
-          <dt className="text-xs font-semibold text-gray-700">Identity</dt>
-          <dd className="text-xs text-gray-600 mt-0.5 break-all"><code>{preview.identity_key}</code><span className="block">{linked}</span></dd>
-        </div>
-        <div>
-          <dt className="text-xs font-semibold text-gray-700">Shown as</dt>
-          <dd className="text-xs text-gray-600 mt-0.5">{preview.name ?? '—'} · {preview.email ?? 'no email shared'} <span className="block text-gray-400">(display only: never used to sign in or link)</span></dd>
-        </div>
-        {preview.tenant && (
-          <div>
-            <dt className="text-xs font-semibold text-gray-700">Tenant</dt>
-            <dd className="text-xs text-gray-600 mt-0.5"><code>{preview.tenant}</code></dd>
-          </div>
-        )}
-        {preview.hosted_domain && (
-          <div>
-            <dt className="text-xs font-semibold text-gray-700">Workspace domain</dt>
-            <dd className="text-xs text-gray-600 mt-0.5"><code>{preview.hosted_domain}</code></dd>
-          </div>
-        )}
-        {list('Groups', preview.groups)}
-        {list('Roles', preview.roles)}
-      </dl>
-      <p className="text-xs text-gray-400 mt-3">Groups and roles are not used for access yet.</p>
-    </div>
+    <Notice
+      tone="success"
+      title={`Test sign-in worked${preview.verified ? ': the provider is now verified' : ''}`}
+      action={<Button size="sm" variant="ghost" onClick={onClose}>Close</Button>}
+    >
+      <p>Only what Checkgate maps is shown; the token itself is never displayed or stored.</p>
+      <DescriptionList className="mt-3" items={items} />
+    </Notice>
   )
-}
-
-/**
- * Asks the administrator to confirm it is them (password, or a linked
- * provider), then calls `onConfirmed`. Shown when the server answers
- * "reauthentication_required".
- */
-export function ConfirmIdentity({ onConfirmed, onCancel, returnTo, subject = 'Single sign-on settings' }: {
-  onConfirmed: () => void
-  onCancel: () => void
-  returnTo: string
-  /** What needs the recent sign-in, for the explanation line. */
-  subject?: string
-}) {
-  const [password, setPassword] = useState('')
-  const [buttons, setButtons] = useState<SsoButton[]>([])
-  const [linked, setLinked] = useState<Set<string>>(new Set())
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    Promise.all([ssoApi.buttons(), ssoApi.identities()])
-      .then(([b, ids]) => {
-        setButtons(b)
-        setLinked(new Set(ids.map(i => i.provider)))
-      })
-      .catch(() => undefined)
-  }, [])
-  const providers = buttons.filter(b => linked.has(b.slug))
-  return (
-    <div role="dialog" aria-labelledby="confirm-identity-title" className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 space-y-3">
-      <p id="confirm-identity-title" className="text-sm font-semibold text-gray-900">Confirm it is you</p>
-      <p className="text-xs text-gray-600">{subject} need a sign-in from the last 15 minutes.</p>
-      <form
-        className="flex flex-wrap items-end gap-2"
-        onSubmit={e => {
-          e.preventDefault()
-          setBusy(true)
-          setError('')
-          ssoApi
-            .reauthenticate(password)
-            .then(onConfirmed)
-            .catch(err => setError(err instanceof Error ? err.message : 'That did not work.'))
-            .finally(() => setBusy(false))
-        }}
-      >
-        <div className="flex-1 min-w-[200px]">
-          <label htmlFor="confirm-password" className="block text-xs font-medium text-gray-700 mb-1">Your password</label>
-          <input id="confirm-password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} className={inputClass} />
-        </div>
-        <button type="submit" disabled={!password || busy} className="px-4 py-2.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-bold rounded-xl">Confirm</button>
-        <button type="button" onClick={onCancel} className="px-4 py-2.5 text-sm font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">Cancel</button>
-      </form>
-      {providers.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {providers.map(p => (
-            <button
-              key={p.slug}
-              type="button"
-              onClick={() => {
-                ssoApi
-                  .reauthenticateSso(p.slug, returnTo)
-                  .then(r => window.location.assign(r.authorize_url))
-                  .catch(err => setError(err instanceof Error ? err.message : 'That did not work.'))
-              }}
-              className="px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-gray-200 hover:bg-gray-50"
-            >
-              Confirm with {p.name}
-            </button>
-          ))}
-        </div>
-      )}
-      <div aria-live="polite">{error && <p role="alert" className="text-xs text-red-700">{error}</p>}</div>
-    </div>
-  )
-}
-
-/** Runs `action`; if the server asks for a recent sign-in, shows the confirmation first. */
-export function useConfirmed(returnTo = '/settings/sso', subject?: string) {
-  const [pending, setPending] = useState<(() => Promise<void>) | null>(null)
-  const run = useCallback(async (action: () => Promise<void>) => {
-    try {
-      await action()
-    } catch (err) {
-      if (errorCode(err) === 'reauthentication_required') {
-        setPending(() => action)
-        return
-      }
-      throw err
-    }
-  }, [])
-  const prompt = pending ? (
-    <ConfirmIdentity
-      returnTo={returnTo}
-      subject={subject}
-      onCancel={() => setPending(null)}
-      onConfirmed={() => {
-        const action = pending
-        setPending(null)
-        void action().catch(() => undefined)
-      }}
-    />
-  ) : null
-  return { run, prompt }
 }
 
 /** Settings → Single sign-on enforcement and emergency access. */
 export function SsoEnforcementSection() {
   const [policy, setPolicy] = useState<SsoPolicy | null>(null)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
-  const { run, prompt } = useConfirmed()
+  const confirm = useConfirm()
+  const toast = useToast()
+  const { run, prompt } = useConfirmed(undefined, 'Changing the sign-in policy', err =>
+    toast.error(err instanceof Error ? err.message : 'That did not work.'),
+  )
 
   const load = useCallback(async () => {
     try {
       setPolicy(await ssoApi.policy())
+      setError('')
     } catch {
       setError('Could not load the sign-in policy.')
     }
   }, [])
   useEffect(() => { void load() }, [load])
 
-  async function change(input: Parameters<typeof ssoApi.setPolicy>[0], confirmText?: string) {
-    if (confirmText && !confirm(confirmText)) return
+  async function change(input: Parameters<typeof ssoApi.setPolicy>[0]) {
     setBusy(true)
     setError('')
-    setNotice('')
     try {
       await run(async () => {
         const r = await ssoApi.setPolicy(input)
@@ -357,7 +241,7 @@ export function SsoEnforcementSection() {
           window.location.assign('/login')
           return
         }
-        setNotice(
+        toast.success(
           input.mode === 'required'
             ? `Single sign-on is now required. ${r.accounts_signed_out} account${r.accounts_signed_out === 1 ? ' was' : 's were'} signed out of password sessions.`
             : 'Saved.',
@@ -372,107 +256,139 @@ export function SsoEnforcementSection() {
   }
 
   if (!policy) {
-    return error ? <p role="alert" className="text-sm text-red-700">{error}</p> : null
+    return error ? <ErrorBanner message={error} onRetry={() => void load()} /> : <Loading label="Loading the sign-in policy…" />
   }
   const required = policy.mode === 'required'
   const usable = policy.emergency_admins.filter(a => a.usable)
+
+  async function toggleMode() {
+    if (!policy) return
+    const ok = required
+      ? await confirm({
+          title: 'Allow password sign-in again?',
+          message: 'Everyone may sign in with a password or with single sign-on again.',
+          confirmLabel: 'Make optional',
+        })
+      : await confirm({
+          title: 'Require single sign-on?',
+          message: `Everyone without emergency access is signed out of password sessions now${
+            policy.accounts_without_sso > 0
+              ? `, and ${policy.accounts_without_sso} account${policy.accounts_without_sso === 1 ? ' has' : 's have'} no linked sign-in yet (send them an invite from Users)`
+              : ''
+          }.`,
+          confirmLabel: 'Require single sign-on',
+          tone: 'danger',
+        })
+    if (ok) await change({ mode: required ? 'optional' : 'required' })
+  }
+
   return (
     <SectionCard
+      id="sso-enforcement"
       icon={ShieldCheck}
       title="Require single sign-on"
       description="When required, people sign in only through your identity provider. Emergency administrators keep their password for when the provider is down."
     >
-      <div aria-live="polite">
-        {error && <p role="alert" className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</p>}
-        {notice && <p role="status" className="mb-4 p-3 rounded-lg bg-brand-50 border border-brand-100 text-brand-800 text-sm">{notice}</p>}
-      </div>
-      {policy.recovery_override_active && (
-        <p className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm flex gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          The recovery override (CHECKGATE_SSO_RECOVERY) is set on this server: administrators can sign in with a password. Remove it once access is restored.
-        </p>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl border border-gray-100">
-        <div>
-          <p className="text-sm font-semibold text-gray-900">{required ? 'Required' : 'Optional'}</p>
-          <p className="text-xs text-gray-500 mt-0.5">
-            {required
-              ? `Since ${policy.enforced_since ? new Date(policy.enforced_since).toLocaleString() : 'now'}. Password sign-in works only for emergency administrators.`
-              : 'People may sign in with a password or with single sign-on.'}
-          </p>
-        </div>
-        <button
-          disabled={busy || (!required && policy.blockers.length > 0)}
-          onClick={() =>
-            void change(
-              { mode: required ? 'optional' : 'required' },
-              required
-                ? 'Allow password sign-in again for everyone?'
-                : `Require single sign-on? Everyone without emergency access is signed out of password sessions now${policy.accounts_without_sso > 0 ? `, and ${policy.accounts_without_sso} account${policy.accounts_without_sso === 1 ? ' has' : 's have'} no linked sign-in yet (send them an invite from Users)` : ''}.`,
-            )
-          }
-          className="px-4 py-2.5 rounded-xl text-sm font-bold bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white"
-        >
-          {required ? 'Make optional' : 'Require single sign-on'}
-        </button>
-      </div>
-      {prompt && <div className="mt-3">{prompt}</div>}
-      {!required && policy.blockers.length > 0 && (
-        <div className="mt-3">
-          <p className="text-xs font-semibold text-gray-700">Before you can require it:</p>
-          <ul className="mt-1 list-disc list-inside text-xs text-gray-600 space-y-0.5">
-            {policy.blockers.map(b => <li key={b}>{b}</li>)}
-          </ul>
-        </div>
-      )}
-      <div className="grid sm:grid-cols-2 gap-4 mt-5">
-        <div>
-          <p className="text-sm font-semibold text-gray-900 flex items-center gap-2"><KeyRound className="w-4 h-4 text-brand-600" aria-hidden="true" /> Personal access tokens</p>
-          <p className="text-xs text-gray-500 mt-1">
-            While single sign-on is required, tokens expire after at most {policy.pat_max_days} days, stop working after {policy.pat_idle_days} days without use, and stop working once their owner has not signed in through single sign-on for {policy.sso_fresh_days} days (emergency administrators excepted). Older tokens get {policy.pat_max_days} days from when enforcement starts. A token refused once stays refused, even if you relax these limits. Service-account tokens are not affected. Turning someone off at your provider does not stop their tokens at once: revoke them or disable the account in Users.
-          </p>
-          <form
-            className="flex flex-wrap items-end gap-2 mt-2"
-            onSubmit={e => {
-              e.preventDefault()
-              const data = new FormData(e.currentTarget)
-              void change({
-                pat_max_days: Number(data.get('max')),
-                pat_idle_days: Number(data.get('idle')),
-                sso_fresh_days: Number(data.get('fresh')),
-              })
-            }}
+      {prompt}
+      <div className="space-y-4">
+        <ErrorBanner message={error} />
+        {policy.recovery_override_active && (
+          <Notice tone="warning" title="Recovery override is on">
+            The recovery override (<code className={codeClass}>CHECKGATE_SSO_RECOVERY</code>) is set on this server:
+            administrators can sign in with a password. Remove it once access is restored.
+          </Notice>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-gray-200 p-4">
+          <div>
+            <p className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <Badge tone={required ? 'success' : 'neutral'}>{required ? 'Required' : 'Optional'}</Badge>
+            </p>
+            <p className="mt-1 text-sm text-gray-600">
+              {required
+                ? `Since ${policy.enforced_since ? formatDateTime(policy.enforced_since) : 'now'}. Password sign-in works only for emergency administrators.`
+                : 'People may sign in with a password or with single sign-on.'}
+            </p>
+          </div>
+          <Button
+            variant={required ? 'secondary' : 'primary'}
+            loading={busy}
+            disabled={!required && policy.blockers.length > 0}
+            onClick={() => void toggleMode()}
           >
-            <label className="text-xs text-gray-600">Maximum days
-              <input name="max" type="number" min={1} max={90} defaultValue={policy.pat_max_days} className={`${inputClass} mt-1 w-24`} />
-            </label>
-            <label className="text-xs text-gray-600">Unused days
-              <input name="idle" type="number" min={1} max={90} defaultValue={policy.pat_idle_days} className={`${inputClass} mt-1 w-24`} />
-            </label>
-            <label className="text-xs text-gray-600">Days without sign-in
-              <input name="fresh" type="number" min={1} max={90} defaultValue={policy.sso_fresh_days} className={`${inputClass} mt-1 w-24`} />
-            </label>
-            <button type="submit" disabled={busy} className="px-3 py-2.5 rounded-xl text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 disabled:opacity-50">Save</button>
-          </form>
+            {required ? 'Make optional' : 'Require single sign-on'}
+          </Button>
         </div>
-        <div>
-          <p className="text-sm font-semibold text-gray-900 flex items-center gap-2"><LifeBuoy className="w-4 h-4 text-brand-600" aria-hidden="true" /> Emergency administrators</p>
-          {policy.emergency_admins.length === 0 ? (
-            <p className="text-xs text-amber-700 mt-1">None yet. Give at least one administrator emergency access in Users.</p>
-          ) : (
-            <ul className="mt-1 text-xs text-gray-600 space-y-0.5">
-              {policy.emergency_admins.map(a => (
-                <li key={a.id}>
-                  {a.name} <span className="text-gray-400">({a.email})</span>
-                  {!a.usable && <span className="ml-1 text-amber-700">— cannot sign in (disabled, not an administrator, or no password)</span>}
-                </li>
-              ))}
+        {!required && policy.blockers.length > 0 && (
+          <Notice tone="info" title="Before you can require it:">
+            <ul className="list-inside list-disc space-y-0.5">
+              {policy.blockers.map(b => <li key={b}>{b}</li>)}
             </ul>
-          )}
-          <p className="text-xs text-gray-500 mt-2">
-            {usable.length} can sign in with a password. Keep their passwords in your break-glass process. If every emergency account is lost, the server operator can set{' '}
-            <code className="text-gray-700">CHECKGATE_SSO_RECOVERY=admin-password</code> on one server to let administrators sign in with a password (audited), then remove it.
-          </p>
+          </Notice>
+        )}
+        <div className="grid gap-6 pt-2 lg:grid-cols-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <KeyRound className="h-4 w-4 text-brand-700" aria-hidden="true" /> Personal access tokens
+            </h3>
+            <p className="mt-1 text-sm text-gray-600">
+              While single sign-on is required, tokens expire after at most {policy.pat_max_days} days, stop working after{' '}
+              {policy.pat_idle_days} days without use, and stop working once their owner has not signed in through single
+              sign-on for {policy.sso_fresh_days} days (emergency administrators excepted). Older tokens get{' '}
+              {policy.pat_max_days} days from when enforcement starts. A token refused once stays refused, even if you relax
+              these limits. Service-account tokens are not affected. Turning someone off at your provider does not stop
+              their tokens at once: revoke them or disable the account in Users.
+            </p>
+            <form
+              className="mt-3 flex flex-wrap items-end gap-3"
+              onSubmit={e => {
+                e.preventDefault()
+                const data = new FormData(e.currentTarget)
+                void change({
+                  pat_max_days: Number(data.get('max')),
+                  pat_idle_days: Number(data.get('idle')),
+                  sso_fresh_days: Number(data.get('fresh')),
+                })
+              }}
+            >
+              <Field label="Maximum days" className="w-32">
+                {props => <input {...props} name="max" type="number" min={1} max={90} defaultValue={policy.pat_max_days} className={inputClass} />}
+              </Field>
+              <Field label="Unused days" className="w-32">
+                {props => <input {...props} name="idle" type="number" min={1} max={90} defaultValue={policy.pat_idle_days} className={inputClass} />}
+              </Field>
+              <Field label="Days without sign-in" className="w-40">
+                {props => <input {...props} name="fresh" type="number" min={1} max={90} defaultValue={policy.sso_fresh_days} className={inputClass} />}
+              </Field>
+              <Button type="submit" disabled={busy}>Save limits</Button>
+            </form>
+          </div>
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <LifeBuoy className="h-4 w-4 text-brand-700" aria-hidden="true" /> Emergency administrators
+            </h3>
+            {policy.emergency_admins.length === 0 ? (
+              <p className="mt-1 text-sm font-medium text-amber-900">None yet. Give at least one administrator emergency access in Users.</p>
+            ) : (
+              <ul className="mt-2 space-y-1 text-sm text-gray-800">
+                {policy.emergency_admins.map(a => (
+                  <li key={a.id} className="flex flex-wrap items-center gap-2">
+                    <span>{a.name} <span className="text-gray-600">({a.email})</span></span>
+                    {!a.usable && (
+                      <Badge tone="warning" title="Disabled, not an administrator, or no password">
+                        Cannot sign in
+                      </Badge>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="mt-2 text-sm text-gray-600">
+              {usable.length} can sign in with a password. Keep their passwords in your break-glass process. If every
+              emergency account is lost, the server operator can set{' '}
+              <code className={codeClass}>CHECKGATE_SSO_RECOVERY=admin-password</code> on one server to let administrators
+              sign in with a password (audited), then remove it.
+            </p>
+          </div>
         </div>
       </div>
     </SectionCard>
@@ -482,29 +398,33 @@ export function SsoEnforcementSection() {
 /** /sso-invite#<code>: link your identity and sign in (no password needed). */
 export function InviteRedeem() {
   const [code] = useState(() => window.location.hash.replace(/^#/, ''))
-  const [buttons, setButtons] = useState<SsoButton[]>([])
+  const [buttons, setButtons] = useState<SsoButton[] | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
     // The code stays in the fragment, never in a request URL or a log.
     ssoApi.buttons().then(setButtons).catch(() => setButtons([]))
   }, [])
   return (
-    <main className="min-h-screen flex items-center justify-center p-6 bg-gray-50">
-      <div className="w-full max-w-md bg-white rounded-2xl border border-gray-100 p-8 shadow-premium">
-        <h1 className="text-xl font-bold text-gray-900">Set up single sign-on</h1>
-        <p className="text-sm text-gray-500 mt-2">
-          A workspace administrator invited you to sign in with your organization&apos;s identity provider. Choose it and sign in there; your identity is then linked to your Checkgate account.
+    <main className="flex min-h-screen items-center justify-center bg-gray-50 p-6">
+      <div className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-8 shadow-sm">
+        <h1 className="font-display text-xl font-semibold text-gray-900">Set up single sign-on</h1>
+        <p className="mt-2 text-sm text-gray-600">
+          A workspace administrator invited you to sign in with your organization&apos;s identity provider. Choose it and
+          sign in there; your identity is then linked to your Checkgate account.
         </p>
-        <div aria-live="polite">{error && <p role="alert" className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</p>}</div>
+        <ErrorBanner className="mt-4" message={error} />
         {!code ? (
-          <p className="mt-4 text-sm text-red-700">This link is incomplete. Ask for a new invite.</p>
+          <Notice tone="danger" className="mt-4">This link is incomplete. Ask for a new invite.</Notice>
+        ) : buttons === null ? (
+          <Loading />
         ) : buttons.length === 0 ? (
-          <p className="mt-4 text-sm text-gray-500">No sign-in provider is available right now.</p>
+          <p className="mt-4 text-sm text-gray-600">No sign-in provider is available right now. Try again later or ask the administrator who invited you.</p>
         ) : (
           <div className="mt-6 space-y-2">
             {buttons.map(b => (
-              <button
+              <Button
                 key={b.slug}
+                className="w-full"
                 onClick={() => {
                   setError('')
                   ssoApi
@@ -512,10 +432,9 @@ export function InviteRedeem() {
                     .then(r => window.location.assign(r.authorize_url))
                     .catch(err => setError(err instanceof Error ? err.message : 'This invite does not work.'))
                 }}
-                className="w-full py-3 px-4 bg-white hover:bg-gray-50 border border-gray-200 text-gray-800 font-semibold rounded-xl text-sm"
               >
                 Continue with {b.name}
-              </button>
+              </Button>
             ))}
           </div>
         )}

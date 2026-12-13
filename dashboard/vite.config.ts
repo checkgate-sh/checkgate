@@ -12,6 +12,15 @@ export default defineConfig({
   build: {
     outDir: '../server/public',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Icons shared by pages go in one chunk instead of dozens of tiny
+        // ones that would compete with the API calls on first load (M7).
+        manualChunks(id) {
+          if (id.includes('node_modules/lucide-react')) return 'icons'
+        },
+      },
+    },
   },
   test: {
     environment: 'jsdom',
