@@ -624,7 +624,7 @@ POST   /api/groups/{id}/members             { "user_id": 42 }
 DELETE /api/groups/{id}/members/{user_id}   [?provider={provider_id}]
 ```
 
-The list gives `id`, `name`, `description`, `manual_members`, `external_members` (from sign-in, not expired), `projects`, `mappings`. A group's detail adds `members` (`source` `manual` or `provider`, `provider`, `expires_at`, `expired`), `grants` (project roles) and `mapping_rules`. Names are 1–64 characters and unique; at most 500 groups (`409`, `group_limit`). Removing a membership with `?provider=` removes the one from that provider until the person's next sign-in. Adding or removing people in a group that holds a role managing members, environments, SDK keys or the project, or deleting such a group, needs a dashboard session with a recent sign-in.
+The list gives `id`, `name`, `description`, `manual_members`, `external_members` (from sign-in, not expired), `projects`, `mappings`. A group's detail adds `members` (`source` `manual` or `provider`, `provider`, `expires_at`, `expired`), `member_count`, `grants` (project roles) and `mapping_rules`. <Since v="0.3.0" /> `GET /api/groups/{id}?member_q=&member_limit=50&member_offset=0` returns one page of members (name or email filter; same bounds as the user list); `member_count` is the number matching. Without `member_limit` every member is listed. Names are 1–64 characters and unique; at most 500 groups (`409`, `group_limit`). Removing a membership with `?provider=` removes the one from that provider until the person's next sign-in. Adding or removing people in a group that holds a role managing members, environments, SDK keys or the project, or deleting such a group, needs a dashboard session with a recent sign-in.
 
 ### Group roles in a project
 
@@ -645,7 +645,7 @@ GET    /api/users/{id}/access                               (workspace admin)
 DELETE /api/users/{id}/external-groups [?provider={id}]     (workspace admin)
 ```
 
-Per person (or per project): `direct` role, `groups` with their roles, and the resulting `permissions`. Workspace administrators are not listed per project: they hold every permission. `DELETE …/external-groups` removes a person's memberships from identity providers; only a sign-in that starts afterwards can give them back. It returns `memberships_removed`.
+Per person (or per project): `direct` role, `groups` with their roles, and the resulting `permissions`. Workspace administrators are not listed per project: they hold every permission. Both read at most 10,000 grants: the person's view then says `"truncated": true`, the project's view sends the header `X-Checkgate-Truncated: true`. `DELETE …/external-groups` removes a person's memberships from identity providers; only a sign-in that starts afterwards can give them back. It returns `memberships_removed`.
 
 ### Identity provider groups and provisioning (workspace admin)
 
@@ -1772,8 +1772,10 @@ Users are workspace-level. Role here is the workspace role (`admin`, or `editor`
 ### List Users
 
 ```http
-GET /api/users
+GET /api/users[?q=juan&limit=50&offset=0]
 ```
+
+Workspace admin. Without `limit`, every account is listed. <Since v="0.3.0" /> With `limit` (1–500) the answer is one page, oldest account first, and the `X-Total-Count` header gives the number of accounts matching `q` (part of the name or email, case-insensitive; at most 200 characters). `offset` is at most 1,000,000. Invalid values: `400`, `invalid_page`.
 
 **Response** `200 OK`
 
@@ -1850,7 +1852,7 @@ POST /api/admin-grant-requests/{id}/approve
 POST /api/admin-grant-requests/{id}/reject
 ```
 
-Making an account a workspace administrator (`POST /api/users` with `admin`, `PATCH /api/users/{id}` to `admin`), giving emergency access (`PUT /api/users/{id}/emergency-access` with `enabled: true`) and reactivating a disabled administrator (`POST /api/users/{id}/enable`) need two administrators. These routes answer `202 Accepted` with `admin_grant_request` (`kind`: `promote`, `emergency_access` or `reactivate`); nothing changes until another administrator approves. A request for the same account and change that is still pending is reused. Requests expire after 7 days.
+Making an account a workspace administrator (`POST /api/users` with `admin`, `PATCH /api/users/{id}` to `admin`), giving emergency access (`PUT /api/users/{id}/emergency-access` with `enabled: true`) and reactivating a disabled administrator (`POST /api/users/{id}/enable`) need two administrators, and so does shortening the audit log's retention (`kind` `audit_retention`, no `user_id`, the period in `retention_days`; see [Retention settings](#retention-settings)). These routes answer `202 Accepted` with `admin_grant_request` (`kind`: `promote`, `emergency_access` or `reactivate`); nothing changes until another administrator approves. A request for the same account and change that is still pending is reused. Requests expire after 7 days.
 
 `approve` (`204 No Content`) applies the change. It needs a dashboard session with a recent sign-in (tokens: `403`, `session_required`). The approver must not be the requester or the account itself, and must have been an administrator, without interruption, since at least a day before the request (`403`, `independent_approver_required`); this is read from the account (`privileged_since`), not the audit log. The conditions are checked again (`409`, `grant_not_applicable`). `reject` records a rejection, or a cancellation for the requester's own request (`409`, `already_decided` or `expired` once decided). Audited: `admin.admin_grant.request`, `.approve`, `.reject`, plus the change itself (`admin.user.role.update`, `admin.user.emergency_access`, `admin.user.enable`).
 
@@ -2360,7 +2362,9 @@ GET /api/audit/settings
 PUT /api/audit/settings   { "retention_days": 90 }    // or null: keep forever
 ```
 
-`GET` (any signed-in principal) returns `retention_days`, `source` (`operator`, `workspace` or `default`), `editable`, `min_days` (30), `max_days`, `last_purge_at`, `workspace_access`, the export limits and `categories` (each with its `actions`). `PUT` needs a workspace administrator's dashboard session with a recent sign-in (`403 session_required` with a token); `409 operator_managed` when `CHECKGATE_AUDIT_RETENTION_DAYS` is set; `422 invalid_retention` outside 30–3650. Audited as `audit.retention.update`.
+`GET` (any signed-in principal) returns `retention_days`, `source` (`operator`, `workspace` or `default`), `editable`, `min_days` (30), `max_days`, `last_purge_at`, `workspace_access`, the export limits and `categories` (each with its `actions`). `PUT` needs a workspace administrator's dashboard session with a recent sign-in (`403 session_required` with a token); `409 operator_managed` when `CHECKGATE_AUDIT_RETENTION_DAYS` is set; `422 invalid_retention` outside 30–3650. A longer period, or `null` (forever), applies at once (`200`), audited as `audit.retention.update`.
+
+A **shorter** period needs a second administrator <Since v="0.3.0" />: `PUT` answers `202 Accepted` with the unchanged settings plus `retention_request` (`{ "id", "kind": "audit_retention", "status": "pending", "retention_days" }`), audited as `admin.admin_grant.request`. Another administrator approves it through [Administrator grants](#administrator-grants) (same rules: not the requester, tenured, recent sign-in); the approval writes the period (audited as `admin.admin_grant.approve` and `audit.retention.update` with `request_id`), and is refused (`409 operator_managed`) by a server where the operator pins the period. At most one is pending: asking for another period, or any direct change of the period, cancels it. With no other enabled administrator the request is refused (`409 approver_required`): a single administrator asks the operator to set `CHECKGATE_AUDIT_RETENTION_DAYS` (the bootstrap variable does not apply). `GET` gives administrators the pending request as `pending_reduction` and `reduction_needs_approval: true`.
 
 ### Flag history
 

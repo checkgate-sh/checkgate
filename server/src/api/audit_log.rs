@@ -5,7 +5,9 @@
 //! - `GET /api/audit/events/{id}`   one event, with its details
 //! - `GET /api/audit/export`        CSV or JSON Lines, oldest first, streamed
 //! - `GET /api/audit/settings`      retention period, limits, action catalog
-//! - `PUT /api/audit/settings`      retention period (administrator, recent sign-in)
+//! - `PUT /api/audit/settings`      retention period (administrator, recent sign-in);
+//!   a shorter period is a request another administrator approves (M7,
+//!   [`admin_grants`])
 //!
 //! The per-environment flag history (`GET /api/environments/{id}/audit`,
 //! [`super::audit`]) is unchanged.
@@ -53,6 +55,7 @@ use crate::audit_events::{self as audit, Action, Category, Outcome};
 use crate::audit_retention::{self, MAX_DAYS, MIN_WORKSPACE_DAYS, Source};
 use crate::auth::{AuthContext, SessionClaims, get_session_claims};
 use crate::authz::{self, Permission};
+use crate::identity::admin_grants;
 use crate::sessions::ClientInfo;
 use crate::state::AppState;
 
@@ -1105,6 +1108,14 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
         .await
         .map_err(internal("Failed to read the audit retention setting"))?;
     let admin = authz::is_workspace_admin(claims);
+    // Administrators see a shorter period waiting for approval (M7).
+    let pending = if admin {
+        admin_grants::pending_retention(&state.db)
+            .await
+            .map_err(internal("Failed to read the pending retention request"))?
+    } else {
+        None
+    };
     let categories: Vec<Value> = Category::ALL
         .iter()
         .map(|c| json!({ "id": c.as_str(), "actions": c.actions() }))
@@ -1113,6 +1124,8 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
         "retention_days": days,
         "source": source.as_str(),
         "editable": admin && source != Source::Operator,
+        "reduction_needs_approval": true,
+        "pending_reduction": pending,
         "min_days": MIN_WORKSPACE_DAYS,
         "max_days": MAX_DAYS,
         "last_purge_at": last.map(rfc3339),
@@ -1150,7 +1163,7 @@ async fn put_settings(
     ctx: AuthContext,
     client: ClientInfo,
     Json(input): Json<SettingsInput>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (claims, _) = crate::identity::policy::require_recent_admin_for(
         &state,
         &ctx,
@@ -1177,47 +1190,97 @@ async fn put_settings(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
-    // Serializes concurrent changes: the second waits and audits the first's
-    // value as its "before".
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(audit_retention::SETTING_KEY)
-        .execute(&mut *tx)
+    // Serializes concurrent changes and approvals on every instance: the
+    // second waits and sees the first's value as its "before".
+    audit_retention::lock_setting(&mut tx)
         .await
         .map_err(internal("Failed to lock the retention setting"))?;
     let before = audit_retention::workspace_days(&mut *tx)
         .await
         .map_err(internal("Failed to read the retention setting"))?;
-    match input.retention_days {
-        Some(days) => {
-            sqlx::query(
-                "INSERT INTO settings (key, value) VALUES ($1, $2) \
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            )
-            .bind(audit_retention::SETTING_KEY)
-            .bind(days.to_string())
-            .execute(&mut *tx)
-            .await
-        }
-        None => {
-            sqlx::query("DELETE FROM settings WHERE key = $1")
-                .bind(audit_retention::SETTING_KEY)
-                .execute(&mut *tx)
+    let actor = audit::Actor::from_ctx(&ctx, &claims);
+    let record = |action: Action, details: Value| audit::Event {
+        action,
+        outcome: Outcome::Success,
+        actor: &actor,
+        client: &client,
+        target_type: Some("workspace"),
+        target_id: None,
+        details: Some(details),
+    };
+    let superseded = |id: i64| {
+        json!({ "request_id": id, "kind": "audit_retention",
+                "outcome": "cancelled", "reason": "superseded" })
+    };
+
+    // A shorter period waits for a second administrator (M7): it is filed
+    // as a request, and the approval writes it.
+    if let Some(days) = input.retention_days
+        && audit_retention::is_reduction(before, input.retention_days)
+    {
+        let filed = admin_grants::file_retention(&mut tx, &claims, days).await?;
+        if let Some(old) = filed.superseded {
+            audit::record(&mut tx, record(Action::AdminGrantReject, superseded(old)))
                 .await
+                .map_err(internal("Failed to audit the retention request"))?;
         }
+        if filed.created {
+            audit::record(
+                &mut tx,
+                record(
+                    Action::AdminGrantRequest,
+                    json!({ "request_id": filed.id, "kind": "audit_retention",
+                            "retention_days": days, "before": before }),
+                ),
+            )
+            .await
+            .map_err(internal("Failed to audit the retention request"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(internal("Failed to commit the retention request"))?;
+        if filed.created {
+            info!(
+                user_id = claims.user_id,
+                request_id = filed.id,
+                days,
+                "Shorter audit retention requested; waiting for a second administrator"
+            );
+        }
+        let mut body = settings_json(&state, &claims).await?;
+        if let Some(map) = body.as_object_mut() {
+            map.insert(
+                "retention_request".into(),
+                json!({
+                    "id": filed.id, "kind": "audit_retention", "status": "pending",
+                    "retention_days": days,
+                    "message": "Another workspace administrator must approve a shorter retention period.",
+                }),
+            );
+        }
+        return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
     }
-    .map_err(internal("Failed to save the retention setting"))?;
+
+    // A longer period, or forever: at once, as in M6.
     if before != input.retention_days {
+        audit_retention::write_workspace_days(&mut tx, input.retention_days)
+            .await
+            .map_err(internal("Failed to save the retention setting"))?;
+        // A pending request for a shorter period was based on the old value.
+        if let Some(old) = admin_grants::cancel_pending_retention(&mut tx, claims.user_id)
+            .await
+            .map_err(internal("Failed to cancel the pending retention request"))?
+        {
+            audit::record(&mut tx, record(Action::AdminGrantReject, superseded(old)))
+                .await
+                .map_err(internal("Failed to audit the retention change"))?;
+        }
         audit::record(
             &mut tx,
-            audit::Event {
-                action: Action::AuditRetentionUpdate,
-                outcome: Outcome::Success,
-                actor: &audit::Actor::from_ctx(&ctx, &claims),
-                client: &client,
-                target_type: Some("workspace"),
-                target_id: None,
-                details: Some(json!({ "before": before, "after": input.retention_days })),
-            },
+            record(
+                Action::AuditRetentionUpdate,
+                json!({ "before": before, "after": input.retention_days }),
+            ),
         )
         .await
         .map_err(internal("Failed to audit the retention change"))?;
@@ -1233,7 +1296,7 @@ async fn put_settings(
             "Audit retention period changed"
         );
     }
-    Ok(Json(settings_json(&state, &claims).await?))
+    Ok(Json(settings_json(&state, &claims).await?).into_response())
 }
 
 #[cfg(test)]

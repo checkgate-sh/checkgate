@@ -1854,6 +1854,12 @@ async fn every_audited_route_writes_its_event() {
         204,
     )
     .await;
+    // A longer period applies at once (a shorter one is a request: see
+    // `shorter_retention_needs_a_second_administrator`).
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('audit_retention_days', '30')")
+        .execute(&fx.db)
+        .await
+        .unwrap();
     p.call(
         &a,
         ("PUT", "/audit/settings"),
@@ -3042,11 +3048,24 @@ async fn retention_purges_old_events_once_and_changes_no_access() {
         ],
     )
     .await;
+    // Shorter than forever: a request, approved by the second administrator
+    // (M7), which writes the setting.
     let r = put(&fx.admin, json!({ "retention_days": 30 }))
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    let settings: Value = r.json().await.unwrap();
+    assert_eq!(r.status(), 202);
+    let filed: Value = r.json().await.unwrap();
+    assert_eq!(filed["retention_days"], Value::Null, "not applied yet");
+    let req = filed["retention_request"]["id"].as_i64().unwrap();
+    request(
+        &fx.admin2,
+        "POST",
+        &fx.url(&format!("/api/admin-grant-requests/{req}/approve")),
+        None,
+        204,
+    )
+    .await;
+    let (_, settings) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
     assert_eq!(
         (
             settings["retention_days"].as_i64(),
@@ -3136,6 +3155,222 @@ async fn retention_purges_old_events_once_and_changes_no_access() {
         .unwrap();
     assert_eq!(role, "admin");
     drop(other);
+}
+
+/// `(outcome, decided_by)` of an administrator request.
+async fn request_outcome(db: &sqlx::PgPool, id: i64) -> (Option<String>, Option<i64>) {
+    sqlx::query_as("SELECT outcome, decided_by FROM admin_grant_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// M7 (owner-approved follow-up to M6 review L5): a shorter retention period
+/// waits for a second administrator; a longer one applies at once; one
+/// request at a time; approvals are cluster-safe and audited; a single
+/// administrator is pointed to the operator setting.
+#[tokio::test]
+async fn shorter_retention_needs_a_second_administrator() {
+    let Some(fx) = Fx::new("cg_audit_retention_approval", &[]).await else {
+        return;
+    };
+    let put = |c: &reqwest::Client, v: Value| {
+        let c = c.clone();
+        let url = fx.url("/api/audit/settings");
+        async move {
+            let r = c
+                .put(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&v)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let approve = |c: &reqwest::Client, base: String, id: i64| {
+        let c = c.clone();
+        async move {
+            c.post(format!("{base}/api/admin-grant-requests/{id}/approve"))
+                .header("X-Checkgate-Request", "true")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let base = fx.url("");
+    let setting = || async {
+        get(&fx.admin, &fx.url("/api/audit/settings")).await.1["retention_days"].clone()
+    };
+
+    // Forever → 90 days: a request; nothing changes yet.
+    let mark = fx.mark().await;
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 90 })).await;
+    assert_eq!(s, 202, "{body}");
+    assert_eq!(body["retention_days"], Value::Null);
+    assert_eq!(body["reduction_needs_approval"], true);
+    assert_eq!(body["pending_reduction"]["retention_days"], 90);
+    let first = body["retention_request"]["id"].as_i64().unwrap();
+    let events = fx.since(mark).await;
+    assert!(
+        events.iter().any(|(a, _)| a == "admin.admin_grant.request"),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|(a, _)| a == "audit.retention.update"));
+
+    // The requester cannot approve it; members never see it.
+    assert_eq!(approve(&fx.admin, base.clone(), first).await, 403);
+    let (_, list) = get(&fx.admin2, &fx.url("/api/admin-grant-requests")).await;
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == first)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            row["kind"].as_str(),
+            row["user_id"].clone(),
+            row["retention_days"].as_i64(),
+            row["status"].as_str()
+        ),
+        (
+            Some("audit_retention"),
+            Value::Null,
+            Some(90),
+            Some("pending")
+        )
+    );
+
+    // Asking again for the same period reuses it; another period replaces it.
+    let mark = fx.mark().await;
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 90 })).await;
+    assert_eq!(
+        (s, body["retention_request"]["id"].as_i64()),
+        (202, Some(first))
+    );
+    assert!(fx.since(mark).await.is_empty(), "nothing new to audit");
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 60 })).await;
+    assert_eq!(s, 202);
+    let second = body["retention_request"]["id"].as_i64().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(
+        request_outcome(&fx.db, first).await.0.as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(approve(&fx.admin2, base.clone(), first).await, 409);
+
+    // Approved on ANOTHER instance by the other (tenured) administrator: the
+    // setting is written there, under the same lock, and audited twice.
+    let other = Server::spawn(&fx.db_url, &fx.redis_url, &[]).await;
+    let admin2_on_other = login(&other, "second@acme.test", PASSWORD).await;
+    let admin_on_other = login(&other, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let mark = fx.mark().await;
+    assert_eq!(approve(&admin2_on_other, other.url(""), second).await, 204);
+    assert_eq!(setting().await, 60);
+    let approved: Vec<(String, Value)> =
+        sqlx::query_as("SELECT action, details FROM audit_events WHERE id > $1 ORDER BY id")
+            .bind(mark)
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+    let actions: Vec<&str> = approved.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["admin.admin_grant.approve", "audit.retention.update"]
+    );
+    assert_eq!(approved[1].1["before"], Value::Null);
+    assert_eq!(approved[1].1["after"], 60);
+    assert_eq!(approved[1].1["request_id"], second);
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["pending_reduction"], Value::Null);
+
+    // Longer applies at once (M6 behaviour).
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 365 })).await;
+    assert_eq!((s, body["retention_days"].as_i64()), (200, Some(365)));
+
+    // A direct change cancels a pending shorter period (it was based on the
+    // old value), and the race between the two never fails or splits.
+    for round in 0..4 {
+        sqlx::query("UPDATE settings SET value = '400' WHERE key = 'audit_retention_days'")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let (s, body) = put(&fx.admin, json!({ "retention_days": 30 })).await;
+        assert_eq!(s, 202, "round {round}: {body}");
+        let id = body["retention_request"]["id"].as_i64().unwrap();
+        let (a, (b, _)) = tokio::join!(
+            approve(&admin2_on_other, other.url(""), id),
+            put(&admin_on_other, json!({ "retention_days": 500 })),
+        );
+        assert_eq!(b, 200, "round {round}");
+        assert!(a == 204 || a == 409, "round {round}: approve {a}");
+        // Either order ends at 500: the increase came after the approval
+        // (30 → 500), or it cancelled the request first.
+        assert_eq!(setting().await, 500, "round {round}");
+        let (outcome, _) = request_outcome(&fx.db, id).await;
+        assert_eq!(
+            outcome.as_deref(),
+            Some(if a == 204 { "approved" } else { "cancelled" }),
+            "round {round}"
+        );
+    }
+
+    // A pinned instance refuses to approve (it would ignore the value).
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 45 })).await;
+    assert_eq!(s, 202);
+    let pinned_id = body["retention_request"]["id"].as_i64().unwrap();
+    let pinned = Server::spawn(
+        &fx.db_url,
+        &fx.redis_url,
+        &[("CHECKGATE_AUDIT_RETENTION_DAYS", Some("0"))],
+    )
+    .await;
+    let admin2_pinned = login(&pinned, "second@acme.test", PASSWORD).await;
+    assert_eq!(
+        approve(&admin2_pinned, pinned.url(""), pinned_id).await,
+        409
+    );
+    assert_eq!(
+        request_outcome(&fx.db, pinned_id).await.0,
+        None,
+        "still pending"
+    );
+    // The requester may withdraw it.
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/admin-grant-requests/{pinned_id}/reject")),
+        None,
+        204,
+    )
+    .await;
+    assert_eq!(
+        request_outcome(&fx.db, pinned_id).await.0.as_deref(),
+        Some("cancelled")
+    );
+
+    // A single enabled administrator cannot shorten it: the operator does.
+    sqlx::query("UPDATE users SET disabled_at = NOW() WHERE email = 'second@acme.test'")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 30 })).await;
+    assert_eq!((s, body["code"].as_str()), (409, Some("approver_required")));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("CHECKGATE_AUDIT_RETENTION_DAYS")
+    );
+    let (s, _) = put(&fx.admin, json!({ "retention_days": 3650 })).await;
+    assert_eq!(s, 200, "a longer period still applies at once");
+    drop((other, pinned));
 }
 
 #[tokio::test]
@@ -3553,12 +3788,32 @@ async fn rollback_and_reupgrade_keep_the_audit_log_as_written() {
         return;
     };
     fx.flag(&fx.env, "before-rollback").await;
-    request(
+    let filed = request(
         &fx.admin,
         "PUT",
         &fx.url("/api/audit/settings"),
         Some(json!({ "retention_days": 400 })),
-        200,
+        202,
+    )
+    .await;
+    request(
+        &fx.admin2,
+        "POST",
+        &fx.url(&format!(
+            "/api/admin-grant-requests/{}/approve",
+            filed["retention_request"]["id"]
+        )),
+        None,
+        204,
+    )
+    .await;
+    // A pending request for a shorter period survives as a row, unused.
+    request(
+        &fx.admin,
+        "PUT",
+        &fx.url("/api/audit/settings"),
+        Some(json!({ "retention_days": 90 })),
+        202,
     )
     .await;
     let written: Vec<(i64, String)> =
@@ -3637,12 +3892,22 @@ async fn rollback_and_reupgrade_keep_the_audit_log_as_written() {
     .await
     .unwrap();
     assert_eq!(applied, 1);
+    // Migration 041 runs again too; the pending shorter period is still
+    // pending (it expires after seven days).
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM _sqlx_migrations WHERE version = 20261219000041 AND success",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(applied, 1);
     let admin = login(&new, ADMIN_EMAIL, ADMIN_PASSWORD).await;
     let (_, settings) = get(&admin, &new.url("/api/audit/settings")).await;
     assert_eq!(
         settings["retention_days"], 400,
         "the retention setting survives"
     );
+    assert_eq!(settings["pending_reduction"]["retention_days"], 90);
     let (s, page) = get(&admin, &new.url("/api/audit/events?category=flags")).await;
     assert_eq!(s, 200);
     assert!(
