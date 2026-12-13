@@ -307,6 +307,48 @@ pub async fn create_user(
     })
 }
 
+/// Adds `fields` to a JSON object (no-op for any other value).
+fn extend<const N: usize>(value: &mut serde_json::Value, fields: [(&str, serde_json::Value); N]) {
+    if let Some(map) = value.as_object_mut() {
+        for (k, v) in fields {
+            map.insert(k.to_string(), v);
+        }
+    }
+}
+
+/// Incident response for a person (M8, review F1–F5), in the caller's
+/// transaction: their pending change requests are rejected and their
+/// scheduled changes deleted (each audited), and what they left in flight as
+/// an administrator (grant, retention and recovery requests; unused invites)
+/// is closed. Returns the counts for the disable or delete event.
+async fn withdraw_person(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (ctx, claims, client): (&AuthContext, &crate::auth::SessionClaims, &ClientInfo),
+    id: i64,
+    reason: &str,
+) -> Result<serde_json::Value, StatusCode> {
+    let (requests, schedules) = super::change_requests::withdraw_pending(
+        tx,
+        (ctx, claims, client),
+        (super::change_requests::Author::Person, id),
+        reason,
+    )
+    .await
+    .map_err(lock_error(
+        "Failed to withdraw the account's pending changes",
+    ))?;
+    let admin = crate::identity::admin_grants::withdraw_admin_work(tx, id)
+        .await
+        .map_err(lock_error("Failed to close the account's pending requests"))?;
+    Ok(json!({
+        "change_requests_withdrawn": requests,
+        "scheduled_changes_cancelled": schedules,
+        "admin_grant_requests_cancelled": admin.admin_grant_requests_cancelled,
+        "sso_recovery_requests_cancelled": admin.sso_recovery_requests_cancelled,
+        "sso_invites_deleted": admin.sso_invites_deleted,
+    }))
+}
+
 pub async fn delete_user(
     State(state): State<AppState>,
     jar: AuthContext,
@@ -353,6 +395,8 @@ pub async fn delete_user(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut details = withdraw_person(&mut tx, (&jar, &claims, &client), id, "deleted").await?;
+    extend(&mut details, [("role", json!(role))]);
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -370,7 +414,7 @@ pub async fn delete_user(
             client: &client,
             target_type: Some("user"),
             target_id: Some(id.to_string()),
-            details: Some(json!({ "role": role })),
+            details: Some(details),
         },
     )
     .await
@@ -543,6 +587,21 @@ pub async fn update_user_role(
     })?;
     // Promotions go through admin_grants (above): nothing to unlink here.
     let identities_unlinked = 0;
+    // A demoted administrator's grant, retention and recovery requests and
+    // unused invites are closed (M8): approving them, or redeeming an invite
+    // they issued, needs them to still be an administrator.
+    let withdrawn = if before == "admin" && role != "admin" {
+        Some(
+            crate::identity::admin_grants::withdraw_admin_work(&mut tx, id)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to close the demoted administrator's requests");
+                    status_only(StatusCode::INTERNAL_SERVER_ERROR)
+                })?,
+        )
+    } else {
+        None
+    };
     audit::record(
         &mut tx,
         audit::Event {
@@ -553,7 +612,8 @@ pub async fn update_user_role(
             target_type: Some("user"),
             target_id: Some(id.to_string()),
             details: Some(json!({ "before": before, "after": role,
-                                  "identities_unlinked": identities_unlinked })),
+                                  "identities_unlinked": identities_unlinked,
+                                  "withdrawn": withdrawn })),
         },
     )
     .await
@@ -683,6 +743,14 @@ pub async fn disable_user(
             error!(error = %e, "Failed to remove external group memberships");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    let mut details = withdraw_person(&mut tx, (&ctx, &claims, &client), id, "disabled").await?;
+    extend(
+        &mut details,
+        [
+            ("sessions_revoked", json!(ended)),
+            ("external_group_memberships_removed", json!(groups_removed)),
+        ],
+    );
     audit::record(
         &mut tx,
         audit::Event {
@@ -692,10 +760,7 @@ pub async fn disable_user(
             client: &client,
             target_type: Some("user"),
             target_id: Some(id.to_string()),
-            details: Some(json!({
-                "sessions_revoked": ended,
-                "external_group_memberships_removed": groups_removed,
-            })),
+            details: Some(details),
         },
     )
     .await
@@ -966,14 +1031,157 @@ pub fn read_router() -> Router<AppState> {
         .route("/users/{id}/sessions", get(list_user_sessions))
 }
 
+// ---------------------------------------------------------------------------
+// Routes: a refused change to an account is itself audited (M8, review Q4:
+// last administrator, self-change, approver required, bootstrap consumed,
+// re-authentication required). Outcome `denied`, with the refusal's code.
+// ---------------------------------------------------------------------------
+
+async fn create_user_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserRequest>,
+) -> Response {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = create_user(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Json(req),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::UserCreate,
+        (&ctx, &client),
+        ("user", None),
+        response,
+    )
+    .await
+}
+
+async fn delete_user_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = delete_user(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::UserDelete,
+        (&ctx, &client),
+        ("user", Some(id.to_string())),
+        response,
+    )
+    .await
+}
+
+async fn update_user_role_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateUserRoleRequest>,
+) -> Response {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = update_user_role(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+        Json(req),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::UserRoleUpdate,
+        (&ctx, &client),
+        ("user", Some(id.to_string())),
+        response,
+    )
+    .await
+}
+
+async fn disable_user_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = disable_user(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::UserDisable,
+        (&ctx, &client),
+        ("user", Some(id.to_string())),
+        response,
+    )
+    .await
+}
+
+async fn enable_user_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = enable_user(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::UserEnable,
+        (&ctx, &client),
+        ("user", Some(id.to_string())),
+        response,
+    )
+    .await
+}
+
 /// Write routes — require admin role.
 pub fn write_router() -> Router<AppState> {
     Router::new()
-        .route("/users", post(create_user))
-        .route("/users/{id}", delete(delete_user))
-        .route("/users/{id}", patch(update_user_role))
-        .route("/users/{id}/disable", post(disable_user))
-        .route("/users/{id}/enable", post(enable_user))
+        .route("/users", post(create_user_route))
+        .route("/users/{id}", delete(delete_user_route))
+        .route("/users/{id}", patch(update_user_role_route))
+        .route("/users/{id}/disable", post(disable_user_route))
+        .route("/users/{id}/enable", post(enable_user_route))
         .route("/users/{id}/sessions", delete(revoke_user_sessions))
         .route(
             "/users/{id}/sessions/{session_id}",

@@ -284,6 +284,11 @@ actions! {
     AdminGrantApprove => "admin.admin_grant.approve", Administrators;
     AdminGrantReject => "admin.admin_grant.reject", Administrators;
     AdminGrantBootstrap => "admin.admin_grant.bootstrap", Administrators;
+    /// The operator re-armed the one-time bootstrap
+    /// (`CHECKGATE_ADMIN_BOOTSTRAP_REARM`, M8): `actor_display` = operator;
+    /// `details`: host, previous consumed_at and reason. A refused re-arm
+    /// (two or more enabled administrators) is recorded as `denied`.
+    AdminBootstrapRearm => "admin.admin_grant.bootstrap_rearm", Administrators;
     /// Flag changes (M6), written with the `flag_audit_log` row in the
     /// change's transaction. `target_id` = the flag key; `details`: before,
     /// after (bounded), flag_audit_id, and the change request or scheduled
@@ -742,6 +747,137 @@ pub(crate) async fn record_attempt(db: &sqlx::PgPool, event: Event<'_>) {
     };
     if let Err(e) = result {
         warn!(error = %e, action = action.as_str(), "Could not write audit event");
+    }
+}
+
+/// Records a refused sensitive operation (M8): outcome `denied` and the
+/// refusal's machine `code` (or its status) in `details`, written on its own
+/// connection because the caller's transaction rolls back. Only refusals
+/// (403, 409, 422) are recorded; not-found, validation of the request shape
+/// and server errors are not. `audit_events` has no foreign keys, so this
+/// insert never waits on a row the refused transaction still locks.
+pub(crate) async fn record_refusal(
+    db: &sqlx::PgPool,
+    action: Action,
+    actor: &Actor,
+    client: &ClientInfo,
+    target: (Option<&'static str>, Option<String>),
+    refusal: (axum::http::StatusCode, Option<&Value>),
+    place: Place<'_>,
+) {
+    use axum::http::StatusCode;
+    let (status, body) = refusal;
+    if !matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return;
+    }
+    let code = body
+        .and_then(|b| b.get("code"))
+        .and_then(Value::as_str)
+        .map(|c| crate::sessions::truncate(c, 64));
+    record_attempt_at(
+        db,
+        Event {
+            action,
+            outcome: Outcome::Denied,
+            actor,
+            client,
+            target_type: target.0,
+            target_id: target.1,
+            details: Some(serde_json::json!({ "status": status.as_u16(), "code": code })),
+        },
+        place,
+    )
+    .await;
+}
+
+/// [`record_refusal`] for a handler's result: records `action` as refused
+/// when `result` is a refusal answered with a JSON body (`ApiError`).
+pub(crate) async fn audit_if_refused<T>(
+    db: &sqlx::PgPool,
+    action: Action,
+    (ctx, client): (&AuthContext, &ClientInfo),
+    target: (&'static str, String),
+    place: Place<'_>,
+    result: &Result<T, (axum::http::StatusCode, axum::Json<Value>)>,
+) {
+    if let Err((status, axum::Json(body))) = result {
+        record_refusal(
+            db,
+            action,
+            &Actor::from_request(ctx),
+            client,
+            (Some(target.0), Some(target.1)),
+            (*status, Some(body)),
+            place,
+        )
+        .await;
+    }
+}
+
+/// [`record_refusal`] for a finished response (M8), for handlers that may
+/// answer a refusal inside `Ok`: when the status is a refusal, the (small)
+/// JSON body is read for its `code` and the response is rebuilt unchanged.
+/// Refusal bodies are a few hundred bytes; the read is capped at 64 KiB.
+pub(crate) async fn audit_refused_response(
+    db: &sqlx::PgPool,
+    action: Action,
+    (ctx, client): (&AuthContext, &ClientInfo),
+    target: (&'static str, Option<String>),
+    response: axum::response::Response,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(error = %e, action = action.as_str(), "Refusal body unreadable; not audited");
+            return axum::response::Response::from_parts(parts, axum::body::Body::empty());
+        }
+    };
+    let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    record_refusal(
+        db,
+        action,
+        &Actor::from_request(ctx),
+        client,
+        (Some(target.0), target.1),
+        (status, json.as_ref()),
+        Place::default(),
+    )
+    .await;
+    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// [`audit_if_refused`] for handlers that answer with a bare status.
+pub(crate) async fn audit_if_refused_status<T>(
+    db: &sqlx::PgPool,
+    action: Action,
+    (ctx, client): (&AuthContext, &ClientInfo),
+    target: (&'static str, String),
+    place: Place<'_>,
+    result: &Result<T, axum::http::StatusCode>,
+) {
+    if let Err(status) = result {
+        record_refusal(
+            db,
+            action,
+            &Actor::from_request(ctx),
+            client,
+            (Some(target.0), Some(target.1)),
+            (*status, None),
+            place,
+        )
+        .await;
     }
 }
 

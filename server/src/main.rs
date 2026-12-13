@@ -199,9 +199,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if identity_config.admin_bootstrap {
         warn!(
-            "CHECKGATE_ADMIN_BOOTSTRAP=allow — while only one workspace administrator is enabled, \
-             they may add another without a second administrator's approval. Every use is \
-             audited. Remove the variable once a second administrator exists."
+            "CHECKGATE_ADMIN_BOOTSTRAP=allow — the only enabled workspace administrator may add \
+             one more without a second administrator's approval, once: the bootstrap is consumed \
+             by its first use or as soon as two administrators exist. Every use is audited. \
+             Remove the variable once a second administrator exists."
         );
     }
     let sso_recovery = identity_config.sso_recovery;
@@ -271,24 +272,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if sso_recovery {
         identity::policy::record_recovery_override(&db).await;
     }
-    if admin_bootstrap {
-        // M6: the variable only matters while one administrator is enabled;
-        // with two it is a door left open for when one of them goes.
-        match sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
-        )
-        .fetch_one(&db)
-        .await
-        {
-            Ok(admins) if admins >= 2 => warn!(
-                admins,
-                "This workspace has {admins} enabled administrators: remove CHECKGATE_ADMIN_BOOTSTRAP now. \
-                 Left set, it lets a single remaining administrator add another without approval \
-                 if the others are disabled or removed."
-            ),
-            Ok(_) => {}
-            Err(e) => warn!(error = %e, "Could not count administrators for the bootstrap check"),
+    // M8: the one-time bootstrap marker (migration 042) and the operator's
+    // re-arm. Runs whether or not CHECKGATE_ADMIN_BOOTSTRAP is set, so the
+    // marker is consumed as soon as two administrators exist.
+    let rearm = std::env::var("CHECKGATE_ADMIN_BOOTSTRAP_REARM")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let rearm = match rearm {
+        Some(v) if v.len() > identity::admin_grants::REARM_MAX_LEN => {
+            error!(
+                max = identity::admin_grants::REARM_MAX_LEN,
+                "CHECKGATE_ADMIN_BOOTSTRAP_REARM is too long; ignored"
+            );
+            None
         }
+        other => other,
+    };
+    match identity::admin_grants::startup_bootstrap(&db, rearm.as_deref()).await {
+        Ok(identity::admin_grants::BootstrapAtStartup::Rearmed) => warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM applied: the one-time administrator bootstrap is \
+             available again (audited). It takes effect with CHECKGATE_ADMIN_BOOTSTRAP=allow; \
+             remove both variables once a second administrator exists."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::RearmRefused) => warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM refused: two or more administrators are enabled, \
+             so one of them approves instead (audited). Remove the variable."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::RearmAlreadyApplied) => info!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM was already applied with this value; nothing \
+             changed. Remove the variable."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::Consumed) if admin_bootstrap => warn!(
+            "The one-time administrator bootstrap is consumed: remove CHECKGATE_ADMIN_BOOTSTRAP now. \
+             It no longer applies; another administrator approves each new administrator."
+        ),
+        Ok(_) => {}
+        Err(e) => error!(error = %e, "Could not read the administrator bootstrap marker"),
     }
 
     session_config.load_legacy_cutoff(&db).await.map_err(|e| {

@@ -322,93 +322,25 @@ async fn audit_account(
 }
 
 /// Incident response (M6): what a disabled or deleted service account left
-/// waiting is withdrawn in the same transaction, so nobody approves a change
-/// that automation filed before it was stopped, and no schedule it set runs
-/// if it is reactivated. Its pending change requests become `rejected`
-/// (reviewer: the administrator who disabled it, with a reason), its pending
-/// scheduled changes are deleted; each is audited. Returns the counts.
-/// Reactivating restores none of them.
+/// waiting is withdrawn in the same transaction (see
+/// [`super::change_requests::withdraw_pending`]). Reactivating restores none
+/// of it.
 async fn withdraw_pending(
     conn: &mut sqlx::PgConnection,
     (ctx, claims, client): (&AuthContext, &SessionClaims, &ClientInfo),
     account_id: i64,
     reason: &str,
 ) -> Result<(usize, usize), ApiError> {
-    let requests = sqlx::query(
-        "UPDATE change_requests SET status = 'rejected', reviewed_by = $2, \
-                reviewed_by_user_id = $3, reviewed_at = NOW(), reason = $4 \
-         WHERE requested_by_user_id = $1 AND requester_id_verified AND status = 'pending' \
-         RETURNING id, environment_id::text AS environment_id, flag_key, action",
+    super::change_requests::withdraw_pending(
+        conn,
+        (ctx, claims, client),
+        (super::change_requests::Author::ServiceAccount, account_id),
+        reason,
     )
-    .bind(account_id)
-    .bind(&claims.email)
-    .bind(claims.user_id)
-    .bind(format!("Withdrawn: the service account was {reason}."))
-    .fetch_all(&mut *conn)
     .await
     .map_err(internal(
-        "Failed to withdraw the service account's change requests",
-    ))?;
-    let schedules = sqlx::query(
-        "DELETE FROM scheduled_changes \
-         WHERE created_by_user_id = $1 AND executed_at IS NULL \
-         RETURNING id::text AS id, environment_id::text AS environment_id, flag_key, \
-                   scheduled_at::text AS scheduled_at",
-    )
-    .bind(account_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(internal(
-        "Failed to cancel the service account's scheduled changes",
-    ))?;
-    let actor = audit::Actor::from_ctx(ctx, claims);
-    for r in &requests {
-        let env: String = r.get("environment_id");
-        audit::record_at(
-            conn,
-            audit::Event {
-                action: Action::ChangeRequestReject,
-                outcome: Outcome::Success,
-                actor: &actor,
-                client,
-                target_type: Some("change_request"),
-                target_id: Some(r.get::<i64, _>("id").to_string()),
-                details: Some(json!({
-                    "flag_key": r.get::<String, _>("flag_key"),
-                    "kind": r.get::<String, _>("action"),
-                    "requested_by_service_account": account_id,
-                    "reason": format!("service_account_{reason}"),
-                })),
-            },
-            audit::Place::environment(&env),
-        )
-        .await
-        .map_err(internal("Failed to audit a withdrawn change request"))?;
-    }
-    for r in &schedules {
-        let env: String = r.get("environment_id");
-        audit::record_at(
-            conn,
-            audit::Event {
-                action: Action::ScheduleDelete,
-                outcome: Outcome::Success,
-                actor: &actor,
-                client,
-                target_type: Some("scheduled_change"),
-                target_id: Some(r.get::<String, _>("id")),
-                details: Some(json!({
-                    "flag_key": r.get::<String, _>("flag_key"),
-                    "scheduled_at": r.get::<String, _>("scheduled_at"),
-                    "scheduled_by_user_id": account_id,
-                    "reason": format!("service_account_{reason}"),
-                })),
-            },
-            audit::Place::environment(&env),
-        )
-        .await
-        .map_err(internal("Failed to audit a cancelled scheduled change"))?;
-    }
-    Ok((requests.len(), schedules.len()))
+        "Failed to withdraw the service account's pending changes",
+    ))
 }
 
 const SUMMARY_COLUMNS: &str = "sa.id, sa.name, sa.description, sa.created_at, sa.updated_at, \

@@ -28,8 +28,8 @@ mod mock_idp;
 use std::time::{Duration, Instant};
 
 use common::{
-    ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, baseline_server_bin, complete_setup, request,
-    test_env,
+    ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, baseline_server_bin, complete_setup,
+    grant_admin_with, request, test_env,
 };
 use mock_idp::{
     CLIENT_ID, CLIENT_SECRET, Key, MockIdp, PUBLIC_URL, Signing, browser, finish, sign_in,
@@ -196,16 +196,24 @@ async fn test_sign_in(admin: &reqwest::Client, w: &World) -> Value {
 }
 
 async fn create_user(w: &World, email: &str, password: &str, role: &str) -> i64 {
-    request(
+    // M8: the operator's bootstrap works once per workspace, so further
+    // administrators are made as two-person grants are (directly here; the
+    // grant flow is tested in credential_lifecycle.rs and audit_log.rs).
+    let created_role = if role == "admin" { "viewer" } else { role };
+    let id = request(
         &w.admin,
         "POST",
         &w.server.url("/api/users"),
-        Some(json!({ "email": email, "name": email, "password": password, "role": role })),
+        Some(json!({ "email": email, "name": email, "password": password, "role": created_role })),
         200,
     )
     .await["id"]
         .as_i64()
-        .unwrap()
+        .unwrap();
+    if role == "admin" {
+        grant_admin_with(&w.db_url, id, false).await;
+    }
+    id
 }
 
 async fn user_id(w: &World, email: &str) -> i64 {

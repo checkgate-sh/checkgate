@@ -1256,6 +1256,17 @@ async fn set_archived(
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Re-checked under the environment lock (M8, review C-A3), as every other
+    // flag write: a demotion or a protection change that commits first is
+    // seen here.
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    authz::require_locked(
+        &mut tx,
+        jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     let row = sqlx::query(
         "UPDATE flags SET archived_at = CASE WHEN $3 THEN NOW() ELSE NULL END \
          WHERE key = $1 AND environment_id = $2::uuid \
