@@ -171,7 +171,7 @@ func serverOrigin(u *url.URL) string {
 	return scheme + "://" + host
 }
 
-// +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
