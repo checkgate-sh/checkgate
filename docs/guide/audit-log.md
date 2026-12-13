@@ -41,7 +41,7 @@ Passwords, tokens of any kind, SDK key values, client secrets, webhook signing s
 | Events of the whole workspace (sign-ins, accounts, single sign-on, tokens) | Yes | No |
 | Events of a project | Yes | With a role that includes **View the flag audit log** (`audit.read`) in that project, through their own membership, a group or, for a service account, its project role |
 | Where other people acted from (address, user agent, session or token id) | Yes | Only their own |
-| Change the retention period | From the dashboard, after a recent sign-in | No |
+| Change the retention period | From the dashboard, after a recent sign-in; a shorter period needs a second administrator's approval | No |
 
 The same rule applies to search, event details and exports. An event outside your access answers "not found", so its existence is not disclosed.
 
@@ -66,7 +66,8 @@ To feed a SIEM, run the export on a schedule with a token (see the [API referenc
 
 By default events are **kept forever**, as before 0.3.0. To delete old events:
 
-- **In the dashboard:** a workspace administrator chooses a period of at least 30 days (**Audit log → How long events are kept**). The change is audited.
+- **In the dashboard:** a workspace administrator chooses a period of 30 to 3650 days, or forever (**Audit log → How long events are kept**). A **longer** period applies at once. A **shorter** one is a request that another workspace administrator approves under **Approvals** (someone other than the requester, an administrator since at least a day before the request, after a recent sign-in); until then nothing changes. Only one shorter period waits at a time: asking for another, or changing the period directly, cancels it. Every step is audited.
+- **With a single administrator** there is no one to approve a shorter period: the operator sets it instead (below).
 - **As the operator:** set `CHECKGATE_AUDIT_RETENTION_DAYS` (`0` keeps events forever, otherwise 1 to 3650 days). It overrides the dashboard, which then shows the period read-only.
 
 About once an hour, one server deletes events older than the period, in small batches, while the others wait. A pass that deleted events records one `audit.retention.purge` event by Checkgate itself. Deleted events are gone for good; nothing is rewritten or summarized.

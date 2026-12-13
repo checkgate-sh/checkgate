@@ -76,7 +76,9 @@
 --     can create and promote administrators again. Pending requests stay,
 --     unused. users.privileged_since stays maintained (its trigger is kept),
 --     so approver tenure stays correct after a re-upgrade, which also puts
---     the guard back.
+--     the guard back. A pending request for a shorter audit retention
+--     period (M7) stays too and is not applied by 0.2.1; after a re-upgrade
+--     it can still be approved until it expires (seven days).
 --   * Protected environments (M3). 0.2.1 cannot protect an environment:
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you

@@ -35,6 +35,19 @@
 //!   unchanged.
 //! - Requests expire after [`REQUEST_LIFETIME_DAYS`] days. The conditions are
 //!   checked again at approval (the account may have changed meanwhile).
+//!
+//! **Shorter audit retention (M7).** `PUT /api/audit/settings` with a period
+//! shorter than the one in force files a request of kind `audit_retention`
+//! (no account; the period in `retention_days`) through [`file_retention`],
+//! approved or rejected through the same routes and rules. The approval
+//! writes the setting under the setting's advisory lock
+//! ([`crate::audit_retention::lock_setting`]), refuses while the operator
+//! pins the period, and is audited as the approval plus the setting change.
+//! At most one is pending: a new request, or any direct change of the
+//! period, cancels the pending one. With no second administrator the
+//! request is refused (`409 approver_required`): the operator sets the
+//! period instead (`CHECKGATE_AUDIT_RETENTION_DAYS`); the bootstrap variable
+//! does not apply to it.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -401,12 +414,166 @@ pub(crate) async fn audit_filed(
     .map_err(internal("Failed to audit the administrator grant"))
 }
 
+// ── Shorter audit retention ─────────────────────────────────────────────────
+
+/// Stored kind of a retention request.
+const RETENTION_KIND: &str = "audit_retention";
+
+/// What [`file_retention`] recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetentionFiled {
+    /// The pending request.
+    pub id: i64,
+    /// Whether this call created it (otherwise the same period was already
+    /// pending, and nothing changed).
+    pub created: bool,
+    /// A pending request for another period that this one replaced.
+    pub superseded: Option<i64>,
+}
+
+/// Asks for a shorter retention period of `days`, inside the caller's
+/// transaction, which holds [`crate::audit_retention::lock_setting`] (so
+/// concurrent requests and approvals are serialized on every instance). The
+/// caller has verified that `requester` is an administrator with a recent
+/// sign-in and that `days` is shorter than the period in force.
+pub(crate) async fn file_retention(
+    conn: &mut sqlx::PgConnection,
+    requester: &SessionClaims,
+    days: u32,
+) -> Result<RetentionFiled, ApiError> {
+    let approvers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL AND id <> $1",
+    )
+    .bind(requester.user_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal("Failed to count administrators"))?;
+    if approvers == 0 {
+        warn!(
+            by = requester.user_id,
+            days, "Shorter audit retention refused: no second administrator"
+        );
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Another workspace administrator must approve a shorter retention period, and there is none. With a single administrator, the server operator sets the period with CHECKGATE_AUDIT_RETENTION_DAYS.",
+            "approver_required",
+        ));
+    }
+    sqlx::query(
+        "UPDATE admin_grant_requests SET outcome = 'cancelled', decided_at = NOW() \
+         WHERE kind = $1 AND outcome IS NULL AND expires_at <= NOW()",
+    )
+    .bind(RETENTION_KIND)
+    .execute(&mut *conn)
+    .await
+    .map_err(internal("Failed to close an expired request"))?;
+    let pending: Option<(i64, i32)> = sqlx::query_as(
+        "SELECT id, retention_days FROM admin_grant_requests \
+         WHERE kind = $1 AND outcome IS NULL FOR UPDATE",
+    )
+    .bind(RETENTION_KIND)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(internal("Failed to read the pending request"))?;
+    let days_i32 = i32::try_from(days).map_err(|_| {
+        fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid retention period.",
+            "invalid_retention",
+        )
+    })?;
+    let superseded = match pending {
+        Some((id, same)) if same == days_i32 => {
+            return Ok(RetentionFiled {
+                id,
+                created: false,
+                superseded: None,
+            });
+        }
+        Some((id, _)) => {
+            sqlx::query(
+                "UPDATE admin_grant_requests \
+                 SET outcome = 'cancelled', decided_at = NOW(), decided_by = $2 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(requester.user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(internal("Failed to replace the pending request"))?;
+            Some(id)
+        }
+        None => None,
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO admin_grant_requests (kind, requested_by, expires_at, retention_days) \
+         VALUES ($1, $2, NOW() + $3 * interval '1 day', $4) RETURNING id",
+    )
+    .bind(RETENTION_KIND)
+    .bind(requester.user_id)
+    .bind(REQUEST_LIFETIME_DAYS)
+    .bind(days_i32)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal("Failed to record the request"))?;
+    Ok(RetentionFiled {
+        id,
+        created: true,
+        superseded,
+    })
+}
+
+/// Cancels the pending retention request, if any, because `by` changed the
+/// period directly; in the caller's transaction (holding the setting lock).
+/// Returns the cancelled request's id.
+pub(crate) async fn cancel_pending_retention(
+    conn: &mut sqlx::PgConnection,
+    by: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE admin_grant_requests \
+         SET outcome = 'cancelled', decided_at = NOW(), decided_by = $2 \
+         WHERE kind = $1 AND outcome IS NULL AND expires_at > NOW() RETURNING id",
+    )
+    .bind(RETENTION_KIND)
+    .bind(by)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The pending retention request, for the settings page.
+pub(crate) async fn pending_retention(
+    db: impl sqlx::PgExecutor<'_>,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT r.id, r.retention_days, r.requested_by, q.name AS requested_by_name, \
+                r.created_at, r.expires_at \
+         FROM admin_grant_requests r LEFT JOIN users q ON q.id = r.requested_by \
+         WHERE r.kind = $1 AND r.outcome IS NULL AND r.expires_at > NOW()",
+    )
+    .bind(RETENTION_KIND)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| {
+        json!({
+            "id": r.get::<i64, _>("id"),
+            "retention_days": r.get::<Option<i32>, _>("retention_days"),
+            "requested_by": r.get::<Option<i64>, _>("requested_by"),
+            "requested_by_name": r.get::<Option<String>, _>("requested_by_name"),
+            "created_at": rfc3339(r.get("created_at")),
+            "expires_at": rfc3339(r.get("expires_at")),
+        })
+    }))
+}
+
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 pub struct GrantRequestView {
     id: i64,
-    user_id: i64,
+    /// The account; `None` for a retention request.
+    user_id: Option<i64>,
+    /// The requested period, for a retention request.
+    retention_days: Option<i32>,
     user_name: Option<String>,
     user_email: Option<String>,
     kind: String,
@@ -436,8 +603,8 @@ pub async fn list(
             )
         })?;
     let rows = sqlx::query(
-        "SELECT r.id, r.user_id, u.name AS user_name, u.email AS user_email, r.kind, \
-                r.requested_by, q.name AS requested_by_name, r.created_at, r.expires_at, \
+        "SELECT r.id, r.user_id, r.retention_days, u.name AS user_name, \
+                u.email AS user_email, r.kind, r.requested_by, q.name AS requested_by_name, r.created_at, r.expires_at, \
                 CASE WHEN r.outcome IS NOT NULL THEN r.outcome \
                      WHEN r.expires_at <= NOW() THEN 'expired' ELSE 'pending' END AS status, \
                 d.name AS decided_by_name, r.decided_at \
@@ -457,6 +624,7 @@ pub async fn list(
             .map(|r| GrantRequestView {
                 id: r.get("id"),
                 user_id: r.get("user_id"),
+                retention_days: r.get("retention_days"),
                 user_name: r.get("user_name"),
                 user_email: r.get("user_email"),
                 kind: r.get("kind"),
@@ -474,16 +642,42 @@ pub async fn list(
     ))
 }
 
+/// What a pending request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// A grant to an account.
+    Account { target: i64, kind: GrantKind },
+    /// A shorter audit retention period.
+    Retention { days: u32 },
+}
+
+impl Asked {
+    fn kind_str(self) -> &'static str {
+        match self {
+            Asked::Account { kind, .. } => kind.as_str(),
+            Asked::Retention { .. } => RETENTION_KIND,
+        }
+    }
+
+    /// `(target_type, target_id)` of its audit events.
+    fn audit_target(self) -> (&'static str, Option<String>) {
+        match self {
+            Asked::Account { target, .. } => ("user", Some(target.to_string())),
+            Asked::Retention { .. } => ("workspace", None),
+        }
+    }
+}
+
 struct LockedRequest {
-    target: i64,
-    kind: GrantKind,
+    asked: Asked,
     requested_by: Option<i64>,
     created_at: OffsetDateTime,
 }
 
 async fn lock_pending(conn: &mut sqlx::PgConnection, id: i64) -> Result<LockedRequest, ApiError> {
     let row = sqlx::query(
-        "SELECT user_id, kind, requested_by, created_at, outcome, expires_at > NOW() AS live \
+        "SELECT user_id, kind, retention_days, requested_by, created_at, outcome, \
+                expires_at > NOW() AS live \
          FROM admin_grant_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -505,16 +699,28 @@ async fn lock_pending(conn: &mut sqlx::PgConnection, id: i64) -> Result<LockedRe
             "expired",
         ));
     }
-    let kind = GrantKind::from_stored(&row.get::<String, _>("kind")).ok_or_else(|| {
+    let unknown = || {
         fail(
             StatusCode::CONFLICT,
             "Unknown request kind.",
             "unknown_kind",
         )
-    })?;
+    };
+    let kind: String = row.get("kind");
+    let asked = if kind == RETENTION_KIND {
+        let days = row
+            .get::<Option<i32>, _>("retention_days")
+            .and_then(|d| u32::try_from(d).ok())
+            .ok_or_else(unknown)?;
+        Asked::Retention { days }
+    } else {
+        Asked::Account {
+            target: row.get::<Option<i64>, _>("user_id").ok_or_else(unknown)?,
+            kind: GrantKind::from_stored(&kind).ok_or_else(unknown)?,
+        }
+    };
     Ok(LockedRequest {
-        target: row.get("user_id"),
-        kind,
+        asked,
         requested_by: row.get("requested_by"),
         created_at: row.get("created_at"),
     })
@@ -538,12 +744,27 @@ pub async fn approve(
         .begin()
         .await
         .map_err(internal("Failed to begin transaction"))?;
+    // Lock order for a retention request: setting lock → request row, as in
+    // `PUT /api/audit/settings` (which cancels or replaces the request).
+    let stored_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM admin_grant_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal("Failed to read the request"))?;
+    if stored_kind.as_deref() == Some(RETENTION_KIND) {
+        crate::audit_retention::lock_setting(&mut tx)
+            .await
+            .map_err(internal("Failed to lock the retention setting"))?;
+    }
     let request = lock_pending(&mut tx, id).await?;
-    if claims.user_id == request.target || request.requested_by == Some(claims.user_id) {
+    let is_target =
+        matches!(request.asked, Asked::Account { target, .. } if target == claims.user_id);
+    if is_target || request.requested_by == Some(claims.user_id) {
         warn!(
             request_id = id,
             by = claims.user_id,
-            "Administrator grant approval by requester or target refused"
+            "Administrator approval by requester or target refused"
         );
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -589,7 +810,7 @@ pub async fn approve(
         warn!(
             request_id = id,
             by = claims.user_id,
-            "Administrator grant approval by a new administrator refused"
+            "Administrator approval by a new administrator refused"
         );
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -597,15 +818,52 @@ pub async fn approve(
             "independent_approver_required",
         ));
     }
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
-        .bind(request.target)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal("Failed to lock the account"))?;
-    check_target(&mut tx, request.target, request.kind).await?;
-    let applied = apply(&mut tx, request.target, request.kind)
-        .await
-        .map_err(internal("Failed to apply the administrator grant"))?;
+    let actor = user_actor(&claims, session_id);
+    let (target_type, target_id) = request.asked.audit_target();
+    let mut unlinked_target = None;
+    let applied_event = match request.asked {
+        Asked::Account { target, kind } => {
+            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+                .bind(target)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("Failed to lock the account"))?;
+            check_target(&mut tx, target, kind).await?;
+            let applied = apply(&mut tx, target, kind)
+                .await
+                .map_err(internal("Failed to apply the administrator grant"))?;
+            if applied.identities_unlinked > 0 {
+                unlinked_target = Some(target);
+            }
+            (
+                kind.action(),
+                json!({ "request_id": id, "kind": kind.as_str(),
+                        "identities_unlinked": applied.identities_unlinked }),
+            )
+        }
+        Asked::Retention { days } => {
+            // The operator's variable pins the period on this instance; an
+            // approval must not write a value it would then ignore.
+            if crate::audit_retention::installed().operator.is_some() {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "The server operator sets the retention period (CHECKGATE_AUDIT_RETENTION_DAYS); it cannot be changed here.",
+                    "operator_managed",
+                ));
+            }
+            let before = crate::audit_retention::workspace_days(&mut *tx)
+                .await
+                .map_err(internal("Failed to read the retention setting"))?;
+            crate::audit_retention::write_workspace_days(&mut tx, Some(days))
+                .await
+                .map_err(internal("Failed to save the retention setting"))?;
+            (
+                Action::AuditRetentionUpdate,
+                json!({ "before": before, "after": days, "request_id": id,
+                        "requested_by": request.requested_by }),
+            )
+        }
+    };
     sqlx::query(
         "UPDATE admin_grant_requests SET outcome = 'approved', decided_at = NOW(), decided_by = $2 \
          WHERE id = $1",
@@ -615,19 +873,14 @@ pub async fn approve(
     .execute(&mut *tx)
     .await
     .map_err(internal("Failed to approve the request"))?;
-    let actor = user_actor(&claims, session_id);
-    for (action, details) in [
-        (
-            Action::AdminGrantApprove,
-            json!({ "request_id": id, "kind": request.kind.as_str(),
-                    "requested_by": request.requested_by }),
-        ),
-        (
-            request.kind.action(),
-            json!({ "request_id": id, "kind": request.kind.as_str(),
-                    "identities_unlinked": applied.identities_unlinked }),
-        ),
-    ] {
+    let mut approval_details = json!({ "request_id": id, "kind": request.asked.kind_str(),
+                                       "requested_by": request.requested_by });
+    if let (Asked::Retention { days }, Some(map)) =
+        (request.asked, approval_details.as_object_mut())
+    {
+        map.insert("retention_days".into(), json!(days));
+    }
+    for (action, details) in [(Action::AdminGrantApprove, approval_details), applied_event] {
         audit::record(
             &mut tx,
             audit::Event {
@@ -635,8 +888,8 @@ pub async fn approve(
                 outcome: Outcome::Success,
                 actor: &actor,
                 client: &client,
-                target_type: Some("user"),
-                target_id: Some(request.target.to_string()),
+                target_type: Some(target_type),
+                target_id: target_id.clone(),
                 details: Some(details),
             },
         )
@@ -648,13 +901,12 @@ pub async fn approve(
         .map_err(internal("Failed to commit the approval"))?;
     info!(
         request_id = id,
-        target = request.target,
-        kind = request.kind.as_str(),
+        kind = request.asked.kind_str(),
         by = claims.user_id,
-        "Administrator grant approved"
+        "Administrator request approved"
     );
-    if applied.identities_unlinked > 0 {
-        signal_recheck(&state, request.target).await;
+    if let Some(target) = unlinked_target {
+        signal_recheck(&state, target).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -699,6 +951,7 @@ pub async fn reject(
     .execute(&mut *tx)
     .await
     .map_err(internal("Failed to decide the request"))?;
+    let (target_type, target_id) = request.asked.audit_target();
     audit::record(
         &mut tx,
         audit::Event {
@@ -706,9 +959,9 @@ pub async fn reject(
             outcome: Outcome::Success,
             actor: &audit::Actor::from_ctx(&ctx, &claims),
             client: &client,
-            target_type: Some("user"),
-            target_id: Some(request.target.to_string()),
-            details: Some(json!({ "request_id": id, "kind": request.kind.as_str(),
+            target_type: Some(target_type),
+            target_id,
+            details: Some(json!({ "request_id": id, "kind": request.asked.kind_str(),
                                   "outcome": outcome })),
         },
     )

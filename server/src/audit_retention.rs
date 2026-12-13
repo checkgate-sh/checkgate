@@ -150,6 +150,54 @@ pub(crate) async fn workspace_days(
         .filter(|d| (MIN_WORKSPACE_DAYS..=MAX_DAYS).contains(d)))
 }
 
+/// Serializes changes of the workspace setting (direct saves, approvals of
+/// a shorter period) until the caller's transaction ends, on every instance.
+pub(crate) async fn lock_setting(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(SETTING_KEY)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Writes the workspace setting (`None` keeps events forever), in the
+/// caller's transaction, which holds [`lock_setting`].
+pub(crate) async fn write_workspace_days(
+    conn: &mut sqlx::PgConnection,
+    days: Option<u32>,
+) -> Result<(), sqlx::Error> {
+    match days {
+        Some(days) => {
+            sqlx::query(
+                "INSERT INTO settings (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(SETTING_KEY)
+            .bind(days.to_string())
+            .execute(conn)
+            .await
+        }
+        None => {
+            sqlx::query("DELETE FROM settings WHERE key = $1")
+                .bind(SETTING_KEY)
+                .execute(conn)
+                .await
+        }
+    }
+    .map(|_| ())
+}
+
+/// Whether `after` keeps events for less time than `before` (`None` =
+/// forever). A shorter period needs a second administrator's approval
+/// (M7); a longer one, or forever, applies at once.
+pub(crate) fn is_reduction(before: Option<u32>, after: Option<u32>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => after < before,
+    }
+}
+
 /// When the last pass completed, if one has.
 pub(crate) async fn last_run(
     db: impl sqlx::PgExecutor<'_>,
@@ -354,6 +402,16 @@ pub(crate) async fn tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shorter_period_is_a_reduction() {
+        assert!(is_reduction(None, Some(3650)));
+        assert!(is_reduction(Some(90), Some(30)));
+        assert!(!is_reduction(Some(30), Some(90)));
+        assert!(!is_reduction(Some(30), Some(30)));
+        assert!(!is_reduction(Some(30), None));
+        assert!(!is_reduction(None, None));
+    }
 
     #[test]
     fn operator_setting() {
