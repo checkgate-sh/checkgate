@@ -83,6 +83,29 @@ again, rotate the new one.
   disable when a token may have leaked.
 - **Delete** removes the service account with its tokens and roles.
 
+**What it left waiting is withdrawn.** <Since v="0.3.0" /> Disabling or
+deleting a service account also rejects every change request it filed that
+is still pending (reason: "Withdrawn: the service account was disabled"),
+and cancels every scheduled change it set that has not run, in the same
+step. A reviewer can therefore never approve, by mistake, a change that
+automation filed before it was stopped, and nothing it scheduled runs if it
+is enabled again. Approving a pending request whose requester is a disabled
+service account is refused (`409`). Each withdrawn request and cancelled
+schedule is a separate audit event. To keep a proposal, a person files it
+again.
+
+In an incident (a token may have leaked):
+
+1. **Disable** the service account: every token stops at once, on every
+   server, and its pending requests and schedules are withdrawn.
+2. Review the [audit log](/guide/audit-log) for what it did: filter
+   **Who → Service account**, or search its name.
+3. Create a new token when the cause is fixed, then **Enable** it. Nothing
+   from before comes back.
+
+Revoking tokens alone (without disabling) keeps its pending requests: use it
+for routine rotation, not for an incident.
+
 Open streams (`/stream`) opened with its tokens close within seconds of any of
 these, and of losing a project role.
 
@@ -124,6 +147,14 @@ What differs from a person's token:
 - The MCP server reads its token's scope from `GET /api/tokens`; with a
   service-account token that list holds only the calling token, so it works
   the same.
+
+Each of these integrations is tested in CI with a service-account token
+against a real server: the Terraform provider (create, update, delete; an
+approval environment ends the apply with "requires approval"; a role
+without protected-environment writes is refused there), the Kubernetes
+operator (its full approval workflow), the MCP server (it proposes and
+withdraws, never approves) and the CLI (`typegen` within the project role,
+refused for another project).
 
 ## When the server is rolled back
 

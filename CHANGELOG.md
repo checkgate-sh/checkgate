@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- **Flag changes are audited atomically.** A flag change, its flag-history
+  row (`flag_audit_log`) and its workspace audit event are written in one
+  transaction: if the audit write fails, the change fails too (before, a
+  failed history write was only logged). The same holds for segments,
+  experiments, scheduled changes, change requests, webhooks, chat alerts and
+  project creation, which now write workspace audit events.
+- **Audit events never carry secrets.** Every event's details pass through a
+  server-side filter (secret-named keys, credential-shaped values, nesting
+  and size bounds). Webhook and chat-alert URLs are recorded by host only.
+- **Disabling or deleting a service account withdraws what it left
+  waiting**: its pending change requests are rejected and its pending
+  scheduled changes cancelled, in the same transaction, each audited.
+  Approving a request whose requester is a disabled service account is
+  refused (`409`).
+- A server started with `CHECKGATE_ADMIN_BOOTSTRAP=allow` while two or more
+  administrators are enabled warns to remove it.
 - **Two administrators for new administrators.** Creating or promoting a
   workspace administrator, giving emergency access and reactivating a
   disabled administrator are requests (`202`, `admin_grant_request`) that a
@@ -35,6 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The dashboard's per-environment **Audit Log** is now called **Flag
+  history** (same page, same `GET /api/environments/{id}/audit`).
+- Migration 039 adds indexes on `audit_events` (and replaces
+  `audit_events_time` with `audit_events_time_id`). Additive; the rollback
+  script needs no change.
+- `DELETE /api/environments/{id}/scheduled-changes/{id}` and `PATCH` /
+  `DELETE /api/environments/{id}/integrations/{id}` answer `404` for an id
+  that is not a UUID (was `500`).
+
 - `POST /api/users` with `role: "admin"`, `PATCH /api/users/{id}` to `admin`,
   `PUT /api/users/{id}/emergency-access` enabling it, and `POST
   /api/users/{id}/enable` for an administrator answer `202 Accepted` with a
@@ -57,6 +82,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   default `release` profile.
 
 ### Added
+
+- **Enterprise audit log** (v0.3.0 M6). `GET /api/audit/events` (search
+  with filters by category, action, outcome, actor, project, environment,
+  target, free text and date; cursor pages), `GET /api/audit/events/{id}`
+  (before/after details) and `GET /api/audit/export` (CSV or JSON Lines, at
+  most 31 days and 1,000,000 events, streamed, itself audited; CSV cells
+  are defused against formula injection). Workspace events are for
+  administrators; a project's events for anyone with `audit.read` there,
+  without other people's addresses. Dashboard page **Workspace → Audit
+  log**. See the [Audit log guide](docs/guide/audit-log.md).
+- **Audit retention.** `CHECKGATE_AUDIT_RETENTION_DAYS` (operator) or the
+  dashboard (administrator, at least 30 days; `GET/PUT /api/audit/settings`).
+  Default: keep forever. Old events are deleted hourly in small batches by
+  one server at a time, in the existing maintenance loop.
+- Audit coverage: every mutating route writes an event or is listed with
+  why it does not (`server/tests/audit_log.rs`, checked against the route
+  table and the action catalog). Actor types tell people, service accounts,
+  SDK keys and the server itself (`system`: scheduler, retention) apart.
 
 - **Service accounts.** Identities for CI/CD, Terraform, the Kubernetes
   operator, the MCP server and backend automation (Workspace → Service
