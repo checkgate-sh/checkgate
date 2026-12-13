@@ -52,6 +52,29 @@ pub(crate) async fn execute_due(state: &AppState) {
         let key: String = row.get("flag_key");
         let patch: serde_json::Value = row.get("patch");
         let created_by: Option<i64> = row.get("created_by_user_id");
+        // A change set by a service account that is now disabled is cancelled,
+        // never held for its reactivation (M6 incident response; disabling
+        // cancels them too, this covers one that raced the disable).
+        if let Some(author) = created_by {
+            match cancel_if_disabled_service(&mut tx, &id, &env_id, &key, author).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(e) = tx.commit().await {
+                        error!(error = %e, id, "Scheduler: could not commit a cancellation");
+                        return;
+                    }
+                    info!(
+                        id,
+                        key, "Scheduler: change of a disabled service account cancelled"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    error!(error = %e, id, "Scheduler: author check failed");
+                    return;
+                }
+            }
+        }
         // A savepoint lets us undo a failed flag write while retaining the job claim
         // until its failure/backoff metadata commits. Other workers cannot retry it early.
         if let Err(e) = sqlx::query("SAVEPOINT flag_patch").execute(&mut *tx).await {
@@ -84,6 +107,24 @@ pub(crate) async fn execute_due(state: &AppState) {
             }
             let applied =
                 crate::api::flags::apply_patch_in_tx(&mut tx, &env_id, &key, patch).await?;
+            // Audited in this transaction (M6): the server applied it, on
+            // behalf of the change's author.
+            crate::api::flags::audit_patch(
+                &mut tx,
+                &crate::audit_events::Actor::system("scheduler"),
+                &crate::sessions::ClientInfo {
+                    ip: None,
+                    user_agent: None,
+                },
+                &env_id,
+                &key,
+                &applied,
+                Some(&serde_json::json!({
+                    "scheduled_change_id": id,
+                    "scheduled_by_user_id": created_by,
+                })),
+            )
+            .await?;
             sqlx::query(
                 "UPDATE scheduled_changes SET executed_at = NOW(), last_error = NULL, \
                          last_attempt_at = NOW(), attempts = attempts + 1 WHERE id = $1::uuid",
@@ -133,6 +174,52 @@ pub(crate) async fn execute_due(state: &AppState) {
             }
         }
     }
+}
+
+/// Deletes the scheduled change `id` (audited, `system` actor) when its
+/// author `author` is a disabled service account. Returns whether it did.
+async fn cancel_if_disabled_service(
+    tx: &mut sqlx::PgTransaction<'_>,
+    id: &str,
+    env_id: &str,
+    key: &str,
+    author: i64,
+) -> Result<bool, sqlx::Error> {
+    let disabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1 AND disabled_at IS NOT NULL)",
+    )
+    .bind(author)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !disabled {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM scheduled_changes WHERE id = $1::uuid")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    crate::audit_events::record_at(
+        tx,
+        crate::audit_events::Event {
+            action: crate::audit_events::Action::ScheduleDelete,
+            outcome: crate::audit_events::Outcome::Success,
+            actor: &crate::audit_events::Actor::system("scheduler"),
+            client: &crate::sessions::ClientInfo {
+                ip: None,
+                user_agent: None,
+            },
+            target_type: Some("scheduled_change"),
+            target_id: Some(id.to_string()),
+            details: Some(serde_json::json!({
+                "flag_key": key,
+                "scheduled_by_user_id": author,
+                "reason": "service_account_disabled",
+            })),
+        },
+        crate::audit_events::Place::environment(env_id),
+    )
+    .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

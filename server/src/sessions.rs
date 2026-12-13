@@ -316,6 +316,24 @@ impl ClientInfo {
     }
 }
 
+/// A handler argument: the resolved client address (`ClientIp`, through
+/// `TRUSTED_PROXIES`) and the user agent, for audit events.
+impl<S> axum::extract::FromRequestParts<S> for ClientInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let crate::client_ip::ClientIp(ip) =
+            crate::client_ip::ClientIp::from_request_parts(parts, state).await?;
+        Ok(Self::from_parts(Some(ip), &parts.headers))
+    }
+}
+
 /// `s` cut to at most `max` bytes, on a character boundary.
 pub(crate) fn truncate(s: &str, max: usize) -> String {
     let mut end = s.len().min(max);

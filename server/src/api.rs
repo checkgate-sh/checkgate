@@ -1,5 +1,6 @@
 pub mod account;
 pub mod audit;
+pub mod audit_log;
 pub mod change_requests;
 pub mod environments;
 pub mod events;
@@ -142,6 +143,7 @@ pub fn read_router() -> Router<AppState> {
         .merge(users::read_router())
         .merge(projects::read_router())
         .merge(audit::read_router())
+        .merge(audit_log::read_router())
         .merge(segments::read_router())
         .merge(webhooks::read_router())
         .merge(integrations::read_router())
@@ -220,6 +222,7 @@ pub fn admin_write_router() -> Router<AppState> {
         .merge(groups::admin_write_router())
         .merge(service_accounts::admin_write_router())
         .merge(tokens::admin_write_router())
+        .merge(audit_log::admin_write_router())
         .route("/identity-providers", post(crate::identity::admin::create))
         .route(
             "/identity-providers/{id}",

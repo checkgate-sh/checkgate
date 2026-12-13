@@ -39,7 +39,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 /// `pg_try_advisory_lock` key for retention passes ("cgretain" in ASCII).
-const LOCK_KEY: i64 = 0x6367_7265_7461_696e;
+/// Shared with the audit retention pass (`crate::audit_retention`): one
+/// maintenance pass at a time across the deployment.
+pub(crate) const LOCK_KEY: i64 = 0x6367_7265_7461_696e;
 /// `settings` row holding the Unix time of the last completed pass.
 const LAST_RUN_KEY: &str = "analytics_retention_last_run";
 /// Longest wait between checks, whatever the interval.
@@ -210,17 +212,19 @@ pub(crate) enum Check {
     Ran(PassReport),
 }
 
-/// Runs retention checks until `cancel` fires. Returns at once when
-/// retention is disabled.
+/// Runs retention checks until `cancel` fires: analytics, then the audit
+/// log (`crate::audit_retention`, M6: same loop, no extra worker). Returns
+/// at once when neither can ever delete anything.
 pub async fn run(
     db: PgPool,
     config: RetentionConfig,
+    audit: crate::audit_retention::AuditRetentionConfig,
     metrics: Arc<Metrics>,
     cancel: CancellationToken,
 ) {
-    let Some(days) = config.days else {
+    if config.days.is_none() && audit.never_purges() {
         return;
-    };
+    }
     let period = config.check_period();
     let mut tick = tokio::time::interval_at(
         tokio::time::Instant::now()
@@ -237,6 +241,10 @@ pub async fn run(
             }
             _ = tick.tick() => {}
         }
+        crate::audit_retention::tick(&db, audit, config.batch_size, &cancel).await;
+        let Some(days) = config.days else {
+            continue;
+        };
         let started = Instant::now();
         match check_once(&db, days, &config, &cancel).await {
             Ok(Check::Ran(report)) => {

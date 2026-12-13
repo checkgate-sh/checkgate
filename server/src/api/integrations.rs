@@ -5,7 +5,9 @@
 //! subscription filter. Rendering and delivery live in
 //! [`crate::integrations`].
 
+use crate::audit_events::{self as audit, Action};
 use crate::auth::AuthContext;
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -218,12 +220,18 @@ async fn list_integrations(
 async fn create_integration(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<Integration>, StatusCode> {
     check_env_access(&state.db, &jar, &env_id).await?;
     validate(&body.kind, &body.webhook_url, &body.events)?;
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = sqlx::query(
         "INSERT INTO integrations (environment_id, kind, name, webhook_url, events, enabled) \
          VALUES ($1::uuid, $2, $3, $4, $5, $6) \
@@ -235,7 +243,7 @@ async fn create_integration(
     .bind(&body.webhook_url)
     .bind(&body.events)
     .bind(body.enabled)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to create integration");
@@ -243,6 +251,18 @@ async fn create_integration(
     })?;
 
     let integration = row_to_integration(&row);
+    let host: Option<String> = audit::url_host(&row.get::<String, _>("webhook_url"));
+    audit_integration(
+        &mut tx,
+        (&jar, &client),
+        Action::IntegrationCreate,
+        (&env_id, &integration.id),
+        serde_json::json!({ "after": summary(&integration, host.as_deref()) }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     info!(env_id = %env_id, integration_id = %integration.id, kind = %integration.kind, "Integration created");
     Ok(Json(integration))
 }
@@ -250,6 +270,7 @@ async fn create_integration(
 async fn patch_integration(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
     Json(body): Json<PatchBody>,
 ) -> Result<Json<Integration>, StatusCode> {
@@ -268,6 +289,30 @@ async fn patch_integration(
         }
     }
 
+    if !is_uuid(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let before_row = sqlx::query(
+        "SELECT id::text, environment_id::text, kind, name, webhook_url, events, enabled, \
+                created_at::text \
+         FROM integrations WHERE id = $1::uuid AND environment_id = $2::uuid FOR UPDATE",
+    )
+    .bind(&id)
+    .bind(&env_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read integration");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let before_url: String = before_row.get("webhook_url");
+    let before = row_to_integration(&before_row);
     let row = sqlx::query(
         "UPDATE integrations SET \
          name        = COALESCE($1, name), \
@@ -283,39 +328,84 @@ async fn patch_integration(
     .bind(body.enabled)
     .bind(&id)
     .bind(&env_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to update integration");
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let after_url: String = row.get("webhook_url");
+    let after = row_to_integration(&row);
+    let changed: Vec<&str> = if after_url == before_url {
+        Vec::new()
+    } else {
+        vec!["webhook_url"]
+    };
+    audit_integration(
+        &mut tx,
+        (&jar, &client),
+        Action::IntegrationUpdate,
+        (&env_id, &id),
+        serde_json::json!({
+            "before": summary(&before, audit::url_host(&before_url).as_deref()),
+            "after": summary(&after, audit::url_host(&after_url).as_deref()),
+            "changed": changed,
+        }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, integration_id = %id, "Integration updated");
-    Ok(Json(row_to_integration(&row)))
+    Ok(Json(after))
 }
 
 async fn delete_integration(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
     check_env_access(&state.db, &jar, &env_id).await?;
 
-    let result =
-        sqlx::query("DELETE FROM integrations WHERE id = $1::uuid AND environment_id = $2::uuid")
-            .bind(&id)
-            .bind(&env_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to delete integration");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-
-    if result.rows_affected() == 0 {
+    if !is_uuid(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let row = sqlx::query(
+        "DELETE FROM integrations WHERE id = $1::uuid AND environment_id = $2::uuid \
+         RETURNING id::text, environment_id::text, kind, name, webhook_url, events, enabled, \
+                   created_at::text",
+    )
+    .bind(&id)
+    .bind(&env_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to delete integration");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let before_url: String = row.get("webhook_url");
+    audit_integration(
+        &mut tx,
+        (&jar, &client),
+        Action::IntegrationDelete,
+        (&env_id, &id),
+        serde_json::json!({
+            "before": summary(&row_to_integration(&row), audit::url_host(&before_url).as_deref()),
+        }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, integration_id = %id, "Integration deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -332,6 +422,7 @@ async fn delete_integration(
 async fn test_integration(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
 ) -> Result<Json<crate::integrations::TestOutcome>, StatusCode> {
     check_env_access(&state.db, &jar, &env_id).await?;
@@ -359,7 +450,67 @@ async fn test_integration(
     let env_name: String = row.get("env_name");
     let outcome =
         crate::integrations::send_test_message(&state, &id, &kind, &url, &env_id, &env_name).await;
+    // Sending changes nothing stored: recorded on its own, after the fact.
+    let actor = audit::Actor::from_request(&jar);
+    audit::record_attempt_at(
+        &state.db,
+        audit::Event {
+            action: Action::IntegrationTest,
+            outcome: if outcome.delivered {
+                audit::Outcome::Success
+            } else {
+                audit::Outcome::Failure
+            },
+            actor: &actor,
+            client: &client,
+            target_type: Some("integration"),
+            target_id: Some(id.clone()),
+            details: Some(serde_json::json!({
+                "kind": kind,
+                "host": audit::url_host(&url),
+                "status_code": outcome.status_code,
+            })),
+        },
+        audit::Place::environment(&env_id),
+    )
+    .await;
     Ok(Json(outcome))
+}
+
+/// What an audit event records of an integration: never the incoming
+/// webhook URL beyond its host.
+fn summary(i: &Integration, host: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "kind": i.kind,
+        "name": i.name,
+        "host": host,
+        "events": i.events,
+        "enabled": i.enabled,
+    })
+}
+
+/// The integration change's audit event (M6), in its transaction.
+async fn audit_integration(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (jar, client): (&AuthContext, &ClientInfo),
+    action: Action,
+    (env_id, id): (&str, &str),
+    details: serde_json::Value,
+) -> Result<(), StatusCode> {
+    audit::record_env_change(
+        tx,
+        jar,
+        client,
+        action,
+        ("integration", id.to_string()),
+        details,
+        env_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the integration audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// A UUID in its canonical hyphenated form; anything else cannot name a row,

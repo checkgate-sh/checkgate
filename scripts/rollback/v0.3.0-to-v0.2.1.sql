@@ -81,6 +81,11 @@
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you
 --     confirm that (checkgate.environment_protection_dropped = 'yes').
+--   * Audit log (M6). Nothing to undo: audit_events, its indexes (migration
+--     039) and the retention setting stay; 0.2.1 never reads them. While
+--     0.2.1 runs, flag changes reach its flag history (flag_audit_log) only,
+--     not audit_events, and nothing else is audited; a re-upgrade does not
+--     fill that gap or rewrite any event.
 --
 -- The new tables and columns stay: 0.2.1 ignores them, and starting 0.3.0
 -- again reuses them (revoked sessions stay revoked, audit history is kept,

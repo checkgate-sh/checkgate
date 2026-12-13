@@ -1,4 +1,6 @@
+use crate::audit_events::{self as audit, Action};
 use crate::auth::AuthContext;
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -127,6 +129,7 @@ async fn list_webhooks(
 async fn create_webhook(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<Webhook>, StatusCode> {
@@ -136,6 +139,11 @@ async fn create_webhook(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = sqlx::query(
         "INSERT INTO webhooks (environment_id, name, url, secret, enabled) \
          VALUES ($1::uuid, $2, $3, $4, $5) \
@@ -147,7 +155,7 @@ async fn create_webhook(
     .bind(&body.url)
     .bind(&body.secret)
     .bind(body.enabled)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to create webhook");
@@ -164,6 +172,17 @@ async fn create_webhook(
         created_at: row.get("created_at"),
     };
 
+    audit_webhook(
+        &mut tx,
+        (&jar, &client),
+        Action::WebhookCreate,
+        (&env_id, &hook.id),
+        serde_json::json!({ "after": summary(&hook) }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     info!(env_id = %env_id, webhook_id = %hook.id, "Webhook created");
     Ok(Json(hook))
 }
@@ -171,6 +190,7 @@ async fn create_webhook(
 async fn patch_webhook(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
     Json(body): Json<PatchBody>,
 ) -> Result<Json<Webhook>, StatusCode> {
@@ -183,6 +203,26 @@ async fn patch_webhook(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let before = sqlx::query(
+        "SELECT id::text, environment_id::text, name, url, secret IS NOT NULL AS has_secret, \
+                enabled, created_at::text \
+         FROM webhooks WHERE id = $1::uuid AND environment_id = $2::uuid FOR UPDATE",
+    )
+    .bind(&id)
+    .bind(&env_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read webhook");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .map(|r| row_to_webhook(&r))
+    .ok_or(StatusCode::NOT_FOUND)?;
     let row = sqlx::query(
         "UPDATE webhooks SET \
          name    = COALESCE($1, name), \
@@ -199,15 +239,41 @@ async fn patch_webhook(
     .bind(body.enabled)
     .bind(&id)
     .bind(&env_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to update webhook");
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let hook = row_to_webhook(&row);
+    let mut changed = Vec::new();
+    if body.url.is_some() && before.url != hook.url {
+        changed.push("url");
+    }
+    if body.secret.is_some() {
+        changed.push("secret");
+    }
+    audit_webhook(
+        &mut tx,
+        (&jar, &client),
+        Action::WebhookUpdate,
+        (&env_id, &hook.id),
+        serde_json::json!({
+            "before": summary(&before),
+            "after": summary(&hook),
+            "changed": changed,
+        }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(hook))
+}
 
-    Ok(Json(Webhook {
+fn row_to_webhook(row: &sqlx::postgres::PgRow) -> Webhook {
+    Webhook {
         id: row.get("id"),
         environment_id: row.get("environment_id"),
         name: row.get("name"),
@@ -215,30 +281,83 @@ async fn patch_webhook(
         has_secret: row.get("has_secret"),
         enabled: row.get("enabled"),
         created_at: row.get("created_at"),
-    }))
+    }
+}
+
+/// What an audit event records of a webhook: never its secret, nor its
+/// URL beyond the host.
+fn summary(hook: &Webhook) -> Value {
+    serde_json::json!({
+        "name": hook.name,
+        "host": audit::url_host(&hook.url),
+        "has_secret": hook.has_secret,
+        "enabled": hook.enabled,
+    })
+}
+
+/// The webhook change's audit event (M6), in its transaction.
+async fn audit_webhook(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (jar, client): (&AuthContext, &ClientInfo),
+    action: Action,
+    (env_id, id): (&str, &str),
+    details: Value,
+) -> Result<(), StatusCode> {
+    audit::record_env_change(
+        tx,
+        jar,
+        client,
+        action,
+        ("webhook", id.to_string()),
+        details,
+        env_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the webhook audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 async fn delete_webhook(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
     check_env_access(&state.db, &jar, &env_id).await?;
 
-    let result =
-        sqlx::query("DELETE FROM webhooks WHERE id = $1::uuid AND environment_id = $2::uuid")
-            .bind(&id)
-            .bind(&env_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to delete webhook");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-
-    if result.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let before = sqlx::query(
+        "DELETE FROM webhooks WHERE id = $1::uuid AND environment_id = $2::uuid \
+         RETURNING id::text, environment_id::text, name, url, \
+                   secret IS NOT NULL AS has_secret, enabled, created_at::text",
+    )
+    .bind(&id)
+    .bind(&env_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to delete webhook");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .map(|r| row_to_webhook(&r))
+    .ok_or(StatusCode::NOT_FOUND)?;
+    audit_webhook(
+        &mut tx,
+        (&jar, &client),
+        Action::WebhookDelete,
+        (&env_id, &id),
+        serde_json::json!({ "before": summary(&before) }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, webhook_id = %id, "Webhook deleted");
     Ok(StatusCode::NO_CONTENT)

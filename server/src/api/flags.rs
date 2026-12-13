@@ -1,5 +1,7 @@
+use crate::audit_events::{self as audit, FlagAction, FlagChange};
 use crate::auth::{Actor, AuthContext, SessionClaims, get_session_claims};
 use crate::authz::{self, EnvAccess, Permission};
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -428,10 +430,11 @@ async fn list_flags(
 /// (the same contract as a queued PATCH): nothing reaches `flags`, SDK
 /// snapshots or the stream until a different person approves it. A second
 /// pending creation of the same key is `409`.
-#[instrument(skip(state, jar, req), fields(flag_key = %req.flag.key))]
+#[instrument(skip(state, jar, client, req), fields(flag_key = %req.flag.key))]
 async fn create_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(req): Json<CreateFlagRequest>,
 ) -> Result<axum::response::Response, StatusCode> {
@@ -494,6 +497,15 @@ async fn create_flag(
             super::change_requests::Action::Create,
         )
         .await?;
+        super::change_requests::audit_request(
+            &mut tx,
+            &audit::Actor::from_request(&jar),
+            &client,
+            audit::Action::ChangeRequestCreate,
+            (cr.id, &env_id),
+            json!({ "flag_key": cr.flag_key, "kind": cr.action, "requested_by": cr.requested_by }),
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -517,6 +529,20 @@ async fn create_flag(
     // An existing key is never overwritten in an approval-gated environment (that
     // would bypass approval).
     let created = insert_flag_in_tx(&mut tx, &env_id, req, !env.require_approval).await?;
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &env_id,
+            flag_key: &created.result.flag.key,
+            action: FlagAction::Create,
+            before: None,
+            after: Some(&created.data),
+            metadata: None,
+        },
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -599,7 +625,24 @@ pub(crate) async fn create_from_request_in_tx(
     insert_flag_in_tx(tx, env_id, req, false).await
 }
 
-/// Side effects of a committed creation: audit, publish, webhook.
+/// Writes a flag change to both audit logs inside the change's transaction
+/// (M6): if either insert fails, the change rolls back.
+pub(crate) async fn audit_flag(
+    conn: &mut sqlx::PgConnection,
+    actor: &audit::Actor,
+    client: &ClientInfo,
+    change: FlagChange<'_>,
+) -> Result<(), StatusCode> {
+    audit::record_flag(conn, actor, client, change)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to write the flag audit records; change rolled back");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Side effects of a committed creation (its audit records were written in
+/// its transaction): publish, webhook.
 pub(crate) async fn emit_create(
     state: &AppState,
     env_id: &str,
@@ -608,18 +651,6 @@ pub(crate) async fn emit_create(
     metadata: Option<&serde_json::Value>,
 ) -> FlagWithMetadata {
     let key = created.result.flag.key.clone();
-    super::audit::log_audit_event(
-        &state.db,
-        env_id,
-        &key,
-        actor,
-        "CREATE",
-        None,
-        Some(&created.data),
-        metadata,
-    )
-    .await;
-
     publish_flag_change(
         state,
         env_id,
@@ -669,10 +700,11 @@ async fn get_flag(
     Ok(Json(flag))
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn delete_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<StatusCode, StatusCode> {
     flag_write_access(&state.db, &jar, &path.env_id).await?;
@@ -707,25 +739,28 @@ async fn delete_flag(
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let before_data: Option<serde_json::Value> = row.try_get("data").ok();
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &path.env_id,
+            flag_key: &path.key,
+            action: FlagAction::Delete,
+            before: before_data.as_ref(),
+            after: None,
+            metadata: None,
+        },
+    )
+    .await?;
 
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let before_data: Option<serde_json::Value> = row.try_get("data").ok();
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
-    super::audit::log_audit_event(
-        &state.db,
-        &path.env_id,
-        &path.key,
-        actor,
-        "DELETE",
-        before_data.as_ref(),
-        None,
-        None,
-    )
-    .await;
 
     // The deleted row's last revision: a later re-create always gets a higher
     // one, so SDKs ignore this delete if it arrives after that re-create.
@@ -912,7 +947,35 @@ pub(crate) async fn apply_patch_in_tx(
     })
 }
 
-/// Emit side effects only after the flag and workflow status have committed.
+/// The audit records of an applied patch, written in its transaction.
+/// `metadata`: the change request or scheduled change that applied it.
+pub(crate) async fn audit_patch(
+    conn: &mut sqlx::PgConnection,
+    actor: &audit::Actor,
+    client: &ClientInfo,
+    env_id: &str,
+    key: &str,
+    applied: &AppliedPatch,
+    metadata: Option<&serde_json::Value>,
+) -> Result<(), StatusCode> {
+    audit_flag(
+        conn,
+        actor,
+        client,
+        FlagChange {
+            environment_id: env_id,
+            flag_key: key,
+            action: FlagAction::Update,
+            before: Some(&applied.before),
+            after: Some(&applied.data),
+            metadata,
+        },
+    )
+    .await
+}
+
+/// Emit side effects only after the flag and workflow status (and their
+/// audit records) have committed: publish, webhook.
 pub(crate) async fn emit_patch(
     state: &AppState,
     env_id: &str,
@@ -922,17 +985,6 @@ pub(crate) async fn emit_patch(
     scheduled_change_id: Option<&str>,
 ) -> FlagWithMetadata {
     let metadata = scheduled_change_id.map(|id| json!({"scheduled_change_id": id}));
-    super::audit::log_audit_event(
-        &state.db,
-        env_id,
-        key,
-        actor,
-        "UPDATE",
-        Some(&applied.before),
-        Some(&applied.data),
-        metadata.as_ref(),
-    )
-    .await;
 
     publish_flag_change(
         state,
@@ -973,10 +1025,11 @@ pub(crate) async fn emit_patch(
 ///
 /// A `propose` token's patch is always queued this way, approval required or
 /// not: such a token never applies a change itself.
-#[instrument(skip(state, jar, patch), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client, patch), fields(flag_key = %path.key))]
 async fn patch_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
     Json(patch): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, StatusCode> {
@@ -1004,6 +1057,16 @@ async fn patch_flag(
     let actor = claims.as_ref().map(SessionClaims::actor);
     if !require_approval && !crate::auth::is_propose_token(&jar) {
         let applied = apply_patch_in_tx(&mut tx, &path.env_id, &path.key, patch).await?;
+        audit_patch(
+            &mut tx,
+            &audit::Actor::from_request(&jar),
+            &client,
+            &path.env_id,
+            &path.key,
+            &applied,
+            None,
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1019,6 +1082,15 @@ async fn patch_flag(
         &patch,
         requested_by,
         super::change_requests::Action::Update,
+    )
+    .await?;
+    super::change_requests::audit_request(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        audit::Action::ChangeRequestCreate,
+        (cr.id, &path.env_id),
+        json!({ "flag_key": cr.flag_key, "kind": cr.action, "requested_by": cr.requested_by }),
     )
     .await?;
     tx.commit()
@@ -1049,10 +1121,11 @@ async fn patch_flag(
 /// Copies a flag's configuration from one environment to another (the target
 /// environment is specified in the JSON body as `target_env_id`).
 /// This is the "promote to production" flow.
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn promote_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<Flag>, StatusCode> {
@@ -1116,6 +1189,22 @@ async fn promote_flag(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let promote_meta = serde_json::json!({"from_env_id": path.env_id, "to_env_id": target_env_id});
+    audit_flag(
+        &mut db_tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &target_env_id,
+            flag_key: &path.key,
+            action: FlagAction::Promote,
+            before: None,
+            after: Some(&flag_val),
+            metadata: Some(&promote_meta),
+        },
+    )
+    .await?;
+
     db_tx.commit().await.map_err(|e| {
         error!(error = %e, "Transaction commit failed");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -1123,18 +1212,6 @@ async fn promote_flag(
 
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
-    let promote_meta = serde_json::json!({"from_env_id": path.env_id, "to_env_id": target_env_id});
-    super::audit::log_audit_event(
-        &state.db,
-        &target_env_id,
-        &path.key,
-        actor,
-        "PROMOTE",
-        None,
-        Some(&flag_val),
-        Some(&promote_meta),
-    )
-    .await;
 
     publish_flag_change(&state, &target_env_id, &flag, revision, "promote_flag").await;
 
@@ -1168,11 +1245,17 @@ async fn promote_flag(
 async fn set_archived(
     state: &AppState,
     jar: &AuthContext,
+    client: &ClientInfo,
     path: &EnvFlagPath,
     archived: bool,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
     flag_write_access(&state.db, jar, &path.env_id).await?;
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = sqlx::query(
         "UPDATE flags SET archived_at = CASE WHEN $3 THEN NOW() ELSE NULL END \
          WHERE key = $1 AND environment_id = $2::uuid \
@@ -1181,7 +1264,7 @@ async fn set_archived(
     .bind(&path.key)
     .bind(&path.env_id)
     .bind(archived)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "PostgreSQL update failed");
@@ -1192,41 +1275,51 @@ async fn set_archived(
     let flag_with_metadata =
         row_to_flag_with_metadata(&row).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let claims = get_session_claims(jar);
-    let actor = claims.as_ref().map(SessionClaims::actor);
     let metadata = json!({ "archived": archived });
-    super::audit::log_audit_event(
-        &state.db,
-        &path.env_id,
-        &path.key,
-        actor,
-        if archived { "ARCHIVE" } else { "UNARCHIVE" },
-        None,
-        None,
-        Some(&metadata),
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(jar),
+        client,
+        FlagChange {
+            environment_id: &path.env_id,
+            flag_key: &path.key,
+            action: if archived {
+                FlagAction::Archive
+            } else {
+                FlagAction::Unarchive
+            },
+            before: None,
+            after: None,
+            metadata: Some(&metadata),
+        },
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %path.env_id, archived, "Flag archive state changed");
     Ok(Json(flag_with_metadata))
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn archive_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    set_archived(&state, &jar, &path, true).await
+    set_archived(&state, &jar, &client, &path, true).await
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn unarchive_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    set_archived(&state, &jar, &path, false).await
+    set_archived(&state, &jar, &client, &path, false).await
 }
 
 // ---------------------------------------------------------------------------

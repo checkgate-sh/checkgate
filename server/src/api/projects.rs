@@ -330,6 +330,7 @@ async fn list_projects(
 async fn create_project(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Json(req): Json<CreateProjectRequest>,
 ) -> Result<Json<Project>, StatusCode> {
     // Only workspace admins can create projects.
@@ -346,13 +347,17 @@ async fn create_project(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let row = sqlx::query(
         "INSERT INTO projects (name, slug) VALUES ($1, $2) \
          RETURNING id::text, name, slug, created_at::text",
     )
     .bind(&name)
     .bind(&slug)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to create project");
@@ -369,6 +374,18 @@ async fn create_project(
         slug: row.get("slug"),
         created_at: row.get("created_at"),
     };
+    audit_project(
+        &mut tx,
+        (&jar, &claims, &client),
+        Action::ProjectCreate,
+        &project.id,
+        serde_json::json!({ "name": project.name, "slug": project.slug }),
+    )
+    .await?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit project create");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     info!(name = %project.name, slug = %project.slug, "Project created");
     Ok(Json(project))

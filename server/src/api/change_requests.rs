@@ -7,8 +7,10 @@
 //! `create` request. See `super::flags::patch_flag` and
 //! `super::flags::create_flag` for the queueing side.
 
+use crate::audit_events as audit;
 use crate::auth::{Actor, AuthContext, get_session_claims};
 use crate::authz::{self, EnvAccess, Permission};
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -17,6 +19,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::Row;
 use tracing::{error, info, warn};
 
@@ -146,6 +149,65 @@ pub(crate) async fn create_change_request(
     })?;
 
     Ok(row_to_info(&row))
+}
+
+/// Records a change-request event (M6) on `conn`, the transaction that made
+/// the change.
+pub(crate) async fn audit_request(
+    conn: &mut sqlx::PgConnection,
+    actor: &audit::Actor,
+    client: &ClientInfo,
+    action: audit::Action,
+    (id, env_id): (i64, &str),
+    details: serde_json::Value,
+) -> Result<(), StatusCode> {
+    audit::record_at(
+        conn,
+        audit::Event {
+            action,
+            outcome: audit::Outcome::Success,
+            actor,
+            client,
+            target_type: Some("change_request"),
+            target_id: Some(id.to_string()),
+            details: Some(details),
+        },
+        audit::Place::environment(env_id),
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the change request audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Whether the request's requester is a disabled or deleted service account
+/// (M6). Its pending requests are withdrawn when it is disabled or deleted;
+/// this refuses an approval that races that, or follows a rollback and
+/// re-upgrade. A deleted service account is recognised by its reserved
+/// address in the request's snapshot (ids come from one sequence, so a
+/// deleted person's id is never taken for one).
+async fn requester_is_stopped_service(
+    tx: &mut sqlx::PgTransaction<'_>,
+    requester: Option<i64>,
+    requested_by: &str,
+) -> Result<bool, StatusCode> {
+    let Some(id) = requester else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1 AND disabled_at IS NOT NULL) \
+             OR ($2 = 'svc-' || $1::text || '@service.checkgate.invalid' \
+                 AND NOT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1))",
+    )
+    .bind(id)
+    .bind(requested_by)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read the requester's state");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// Locks and returns a pending change request, verifying it belongs to `env_id`.
@@ -280,6 +342,7 @@ pub async fn list_change_requests(
 pub async fn approve_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, i64)>,
 ) -> Result<Json<super::flags::FlagWithMetadata>, StatusCode> {
     let access = review_access(&state.db, &jar, &env_id).await?;
@@ -316,6 +379,14 @@ pub async fn approve_change_request(
         let _ = tx.rollback().await;
         return Err(StatusCode::FORBIDDEN);
     }
+    if requester_is_stopped_service(&mut tx, requested_by_user_id, &requested_by).await? {
+        warn!(
+            change_request_id = id,
+            "Rejected approval: the requesting service account is disabled or deleted"
+        );
+        drop(tx); // rolls back
+        return Err(StatusCode::CONFLICT);
+    }
 
     let flag_key: String = row.get("flag_key");
     let action: String = row.get("action");
@@ -351,6 +422,50 @@ pub async fn approve_change_request(
         error!(error = %e, "Failed to mark change request approved");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+
+    // Both audit records in this transaction: the approval, and the flag
+    // change it applied (actor = the reviewer, who made it take effect).
+    let reviewer_actor = audit::Actor::from_request(&jar);
+    let context = json!({ "change_request_id": id, "requested_by": requested_by });
+    match &applied {
+        Applied::Update(a) => {
+            super::flags::audit_patch(
+                &mut tx,
+                &reviewer_actor,
+                &client,
+                &env_id,
+                &flag_key,
+                a,
+                Some(&context),
+            )
+            .await?;
+        }
+        Applied::Create(c) => {
+            super::flags::audit_flag(
+                &mut tx,
+                &reviewer_actor,
+                &client,
+                audit::FlagChange {
+                    environment_id: &env_id,
+                    flag_key: &flag_key,
+                    action: audit::FlagAction::Create,
+                    before: None,
+                    after: Some(&c.data),
+                    metadata: Some(&context),
+                },
+            )
+            .await?;
+        }
+    }
+    audit_request(
+        &mut tx,
+        &reviewer_actor,
+        &client,
+        audit::Action::ChangeRequestApprove,
+        (id, &env_id),
+        json!({ "flag_key": flag_key, "kind": action, "requested_by": requested_by }),
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit change-request approval");
@@ -403,6 +518,7 @@ enum Applied {
 pub async fn reject_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, i64)>,
     Json(req): Json<RejectRequest>,
 ) -> Result<StatusCode, StatusCode> {
@@ -422,7 +538,7 @@ pub async fn reject_change_request(
         "UPDATE change_requests SET status = 'rejected', reviewed_by = $1, reviewed_by_user_id = $2, \
              reviewed_at = NOW(), reason = $3 \
          WHERE id = $4 AND environment_id = $5::uuid AND status = 'pending' \
-         RETURNING flag_key",
+         RETURNING flag_key, action, requested_by",
     )
     .bind(reviewer.email)
     .bind(reviewer.user_id)
@@ -439,11 +555,25 @@ pub async fn reject_change_request(
     let Some(row) = row else {
         return Err(StatusCode::NOT_FOUND);
     };
+    let flag_key: String = row.get("flag_key");
+    audit_request(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        audit::Action::ChangeRequestReject,
+        (id, &env_id),
+        json!({
+            "flag_key": flag_key,
+            "kind": row.get::<String, _>("action"),
+            "requested_by": row.get::<String, _>("requested_by"),
+            "reason": req.reason,
+        }),
+    )
+    .await?;
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit rejection");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let flag_key: String = row.get("flag_key");
 
     crate::notify::notify(
         state.clone(),
@@ -474,6 +604,7 @@ pub async fn reject_change_request(
 pub async fn cancel_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, StatusCode> {
     // Withdrawing is for people who can change flags here (as before 0.3.0,
@@ -492,36 +623,45 @@ pub async fn cancel_change_request(
     let Some(caller_id) = claims.map(|c| c.user_id) else {
         return Err(StatusCode::FORBIDDEN);
     };
-    let result = if is_admin {
-        // Admins can cancel any pending request.
-        sqlx::query(
-            "DELETE FROM change_requests \
-             WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending'",
-        )
-        .bind(id)
-        .bind(&env_id)
-        .execute(&state.db)
-        .await
-    } else {
-        sqlx::query(
-            "DELETE FROM change_requests \
-             WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending' \
-               AND requester_id_verified AND requested_by_user_id = $3",
-        )
-        .bind(id)
-        .bind(&env_id)
-        .bind(caller_id)
-        .execute(&state.db)
-        .await
-    }
+    let mut tx = state.db.begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    // Admins can cancel any pending request; others only their own.
+    let row = sqlx::query(
+        "DELETE FROM change_requests \
+         WHERE id = $1 AND environment_id = $2::uuid AND status = 'pending' \
+           AND ($3 OR (requester_id_verified AND requested_by_user_id = $4)) \
+         RETURNING flag_key, action, requested_by",
+    )
+    .bind(id)
+    .bind(&env_id)
+    .bind(is_admin)
+    .bind(caller_id)
+    .fetch_optional(&mut *tx)
+    .await
     .map_err(|e| {
         error!(error = %e, "Failed to cancel change request");
         StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    audit_request(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        audit::Action::ChangeRequestCancel,
+        (id, &env_id),
+        json!({
+            "flag_key": row.get::<String, _>("flag_key"),
+            "kind": row.get::<String, _>("action"),
+            "requested_by": row.get::<String, _>("requested_by"),
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|e| {
+        error!(error = %e, "Failed to commit the cancellation");
+        StatusCode::INTERNAL_SERVER_ERROR
     })?;
-
-    if result.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND);
-    }
 
     info!(change_request_id = id, env_id = %env_id, "Change request cancelled");
     Ok(StatusCode::NO_CONTENT)

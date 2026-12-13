@@ -13,6 +13,7 @@
 mod analytics_retention;
 mod api;
 mod audit_events;
+mod audit_retention;
 mod auth;
 mod authz;
 mod client_ip;
@@ -114,6 +115,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Invalid analytics retention setting");
         e
     })?;
+    let audit_retention_config =
+        audit_retention::AuditRetentionConfig::from_env().map_err(|e| {
+            error!(error = %e, "Invalid audit retention setting");
+            e
+        })?;
+    audit_retention::install(audit_retention_config);
     let ingest_quota_config = ingest_quota::IngestQuotaConfig::from_env().map_err(|e| {
         error!(error = %e, "Invalid ingest quota setting");
         e
@@ -198,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let sso_recovery = identity_config.sso_recovery;
+    let admin_bootstrap = identity_config.admin_bootstrap;
     info!(
         public_url = identity_config.public_url.as_ref().map(|u| u.as_str()),
         secret_key = identity_config.secret_key.is_some(),
@@ -262,6 +270,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Migrations complete — schema ready");
     if sso_recovery {
         identity::policy::record_recovery_override(&db).await;
+    }
+    if admin_bootstrap {
+        // M6: the variable only matters while one administrator is enabled;
+        // with two it is a door left open for when one of them goes.
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+        )
+        .fetch_one(&db)
+        .await
+        {
+            Ok(admins) if admins >= 2 => warn!(
+                admins,
+                "This workspace has {admins} enabled administrators: remove CHECKGATE_ADMIN_BOOTSTRAP now. \
+                 Left set, it lets a single remaining administrator add another without approval \
+                 if the others are disabled or removed."
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "Could not count administrators for the bootstrap check"),
+        }
     }
 
     session_config.load_legacy_cutoff(&db).await.map_err(|e| {
@@ -588,6 +615,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let retention = tokio::spawn(analytics_retention::run(
         db.clone(),
         retention_config,
+        audit_retention_config,
         Arc::clone(&metrics),
         shutdown.clone(),
     ));

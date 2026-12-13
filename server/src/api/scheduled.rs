@@ -1,4 +1,6 @@
+use crate::audit_events::{self as audit, Action};
 use crate::auth::{AuthContext, get_session_claims};
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -123,6 +125,7 @@ async fn list_scheduled_for_flag(
 async fn create_scheduled(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<ScheduledChange>, StatusCode> {
@@ -175,6 +178,19 @@ async fn create_scheduled(
         error!(error = %e, "Failed to create scheduled change");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    let change = row_to_change(&row);
+    audit_schedule(
+        &mut tx,
+        (&jar, &client),
+        Action::ScheduleCreate,
+        (&env_id, &change.id),
+        serde_json::json!({
+            "flag_key": key,
+            "scheduled_at": change.scheduled_at,
+            "patch": body.patch,
+        }),
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -188,33 +204,56 @@ async fn create_scheduled(
         "Scheduled change created"
     );
 
-    Ok(Json(row_to_change(&row)))
+    Ok(Json(change))
 }
 
 async fn delete_scheduled(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, id)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
     super::flags::flag_write_access(&state.db, &jar, &env_id).await?;
+    if !crate::authz::is_uuid(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
 
-    let result = sqlx::query(
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Either not found or already executed: 404.
+    let row = sqlx::query(
         "DELETE FROM scheduled_changes \
-         WHERE id = $1::uuid AND environment_id = $2::uuid AND executed_at IS NULL",
+         WHERE id = $1::uuid AND environment_id = $2::uuid AND executed_at IS NULL \
+         RETURNING flag_key, scheduled_at::text, patch, created_by_user_id",
     )
     .bind(&id)
     .bind(&env_id)
-    .execute(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to delete scheduled change");
         StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    if result.rows_affected() == 0 {
-        // Either not found or already executed.
-        return Err(StatusCode::NOT_FOUND);
-    }
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    audit_schedule(
+        &mut tx,
+        (&jar, &client),
+        Action::ScheduleDelete,
+        (&env_id, &id),
+        serde_json::json!({
+            "flag_key": row.get::<String, _>("flag_key"),
+            "scheduled_at": row.get::<String, _>("scheduled_at"),
+            "patch": row.get::<Value, _>("patch"),
+            "scheduled_by_user_id": row.get::<Option<i64>, _>("created_by_user_id"),
+        }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, scheduled_change_id = %id, "Scheduled change deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -223,6 +262,30 @@ async fn delete_scheduled(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The scheduled change's audit event (M6), in its transaction.
+async fn audit_schedule(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (jar, client): (&AuthContext, &ClientInfo),
+    action: Action,
+    (env_id, id): (&str, &str),
+    details: Value,
+) -> Result<(), StatusCode> {
+    audit::record_env_change(
+        tx,
+        jar,
+        client,
+        action,
+        ("scheduled_change", id.to_string()),
+        details,
+        env_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the scheduled change audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
 
 fn rows_to_changes(rows: &[sqlx::postgres::PgRow]) -> Vec<ScheduledChange> {
     rows.iter().map(row_to_change).collect()
