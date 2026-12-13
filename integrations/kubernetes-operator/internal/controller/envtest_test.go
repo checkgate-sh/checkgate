@@ -22,11 +22,13 @@ import (
 )
 
 // startManager runs the FeatureFlag controller in a manager against cfg
-// until the returned stop function is called.
+// until the returned stop function is called, configured as main.go does:
+// a label-filtered Secret cache unless r allows unlabelled Secrets.
 func startManager(t *testing.T, cfg *rest.Config, s *runtime.Scheme, r *FeatureFlagReconciler) func() {
 	t.Helper()
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 s,
+		Cache:                  CacheOptions(!r.AllowUnlabelledSecrets),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 		Controller:             config.Controller{SkipNameValidation: ptr.To(true)},
@@ -34,7 +36,7 @@ func startManager(t *testing.T, cfg *rest.Config, s *runtime.Scheme, r *FeatureF
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Client, r.Scheme = mgr.GetClient(), mgr.GetScheme()
+	r.Client, r.Scheme, r.APIReader = mgr.GetClient(), mgr.GetScheme(), mgr.GetAPIReader()
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
 	}
@@ -242,5 +244,68 @@ func TestEnvtestConflictingFeatureFlags(t *testing.T) {
 	})
 	if c := meta.FindStatusCondition(get("flag-b").Status.Conditions, "Conflict"); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("Conflict not resolved: %+v", get("flag-b").Status.Conditions)
+	}
+}
+
+// TestEnvtestTokenSecretLabel runs the manager with the label-filtered
+// Secret cache: an unlabelled token Secret is reported as SecretNotLabelled
+// (found through a metadata read, not the cache) and nothing is sent; once
+// labelled, the next resync uses it.
+func TestEnvtestTokenSecretLabel(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS not set; see TestEnvtestApprovalLifecycle")
+	}
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("starting envtest: %v", err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+	s := testScheme(t)
+	ctx := context.Background()
+	cg := newStubCheckgate(t, false)
+
+	r := newApprovalReconciler(s, nil)
+	r.ResyncInterval = 50 * time.Millisecond
+	k8s, err := client.New(cfg, client.Options{Scheme: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startManager(t, cfg, s, r)
+	defer stop()
+	sec := tokenSecret()
+	sec.Labels = nil
+	if err := k8s.Create(ctx, sec); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Create(ctx, newFF(cg.URL(), false)); err != nil {
+		t.Fatal(err)
+	}
+	get := func() *flagsv1alpha1.FeatureFlag {
+		var ff flagsv1alpha1.FeatureFlag
+		if err := k8s.Get(ctx, ffName, &ff); err != nil {
+			t.Fatal(err)
+		}
+		return &ff
+	}
+	eventually(t, "Ready reason SecretNotLabelled", func() bool { return readyReason(get()) == reasonSecretNotLabelled })
+	time.Sleep(300 * time.Millisecond) // several resyncs
+	if n := stubCalls(cg); n != 0 || readyReason(get()) != reasonSecretNotLabelled {
+		t.Fatalf("%d calls to Checkgate with an unlabelled Secret; reason %q", n, readyReason(get()))
+	}
+
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(sec), sec); err != nil {
+		t.Fatal(err)
+	}
+	sec.Labels = map[string]string{TokenSecretLabel: "true"}
+	if err := k8s.Update(ctx, sec); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "synced once the Secret is labelled", func() bool { return get().Status.Synced })
+	if cg.flag("my-flag") == nil {
+		t.Fatal("flag not created")
 	}
 }

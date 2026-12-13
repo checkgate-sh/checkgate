@@ -181,33 +181,170 @@ pub(crate) async fn audit_request(
     })
 }
 
-/// Whether the request's requester is a disabled or deleted service account
-/// (M6). Its pending requests are withdrawn when it is disabled or deleted;
-/// this refuses an approval that races that, or follows a rollback and
-/// re-upgrade. A deleted service account is recognised by its reserved
-/// address in the request's snapshot (ids come from one sequence, so a
-/// deleted person's id is never taken for one).
-async fn requester_is_stopped_service(
+/// Whether the requester of a change request can no longer have it applied
+/// (M8, review F3): a person who is disabled or deleted, or a service account
+/// that is disabled or deleted (M6). Their pending requests are withdrawn
+/// when they are stopped; this refuses an approval that races that, or one
+/// that follows a rollback and re-upgrade. The person's row is locked, so a
+/// concurrent disable is either seen here or waits for this approval (the
+/// disable skips request rows an approval holds). Ids come from one
+/// sequence, so a person's id is never a service account's.
+async fn requester_is_stopped(
     tx: &mut sqlx::PgTransaction<'_>,
     requester: Option<i64>,
-    requested_by: &str,
 ) -> Result<bool, StatusCode> {
     let Some(id) = requester else {
         return Ok(false);
     };
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1 AND disabled_at IS NOT NULL) \
-             OR ($2 = 'svc-' || $1::text || '@service.checkgate.invalid' \
-                 AND NOT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1))",
-    )
-    .bind(id)
-    .bind(requested_by)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| {
+    let failed = |e: sqlx::Error| {
+        if e.as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "40P01")
+        {
+            warn!("Approval: deadlock re-checking the requester; answered 409");
+            return StatusCode::CONFLICT;
+        }
         error!(error = %e, "Failed to read the requester's state");
         StatusCode::INTERNAL_SERVER_ERROR
-    })
+    };
+    let person: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1 FOR SHARE")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(failed)?;
+    if let Some(disabled) = person {
+        return Ok(disabled);
+    }
+    let service: Option<bool> = sqlx::query_scalar(
+        "SELECT disabled_at IS NOT NULL FROM service_accounts WHERE id = $1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(failed)?;
+    // Neither exists: the requester was deleted.
+    Ok(service.unwrap_or(true))
+}
+
+/// Whose pending work [`withdraw_pending`] withdraws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Author {
+    /// A service account (M6-7).
+    ServiceAccount,
+    /// A person (M8): disabled or deleted by an administrator.
+    Person,
+}
+
+impl Author {
+    /// The `details` key naming the author, and the reason prefix.
+    const fn labels(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::ServiceAccount => (
+                "requested_by_service_account",
+                "service_account",
+                "the service account",
+            ),
+            Self::Person => ("requested_by_user", "user", "the account"),
+        }
+    }
+}
+
+/// Incident response: what a disabled or deleted account left waiting is
+/// withdrawn in the caller's transaction, so nobody approves a change it
+/// filed before it was stopped, and no schedule it set runs if it is
+/// reactivated. Its pending change requests become `rejected` (reviewer: the
+/// administrator who stopped it, with a reason); its pending scheduled
+/// changes are deleted; each is audited. Returns the counts.
+///
+/// Rows another transaction holds (an approval or a scheduler run in
+/// progress) are skipped, never waited for: that transaction re-checks the
+/// author under a lock on the account, which the caller holds, so it sees
+/// the account stopped once this commits and refuses or cancels on its own.
+/// Waiting here instead would deadlock with it (review C-A2).
+pub(crate) async fn withdraw_pending(
+    conn: &mut sqlx::PgConnection,
+    (ctx, claims, client): (&AuthContext, &crate::auth::SessionClaims, &ClientInfo),
+    (author, account_id): (Author, i64),
+    reason: &str,
+) -> Result<(usize, usize), sqlx::Error> {
+    let (author_key, reason_prefix, who) = author.labels();
+    let requests = sqlx::query(
+        "UPDATE change_requests SET status = 'rejected', reviewed_by = $2, \
+                reviewed_by_user_id = $3, reviewed_at = NOW(), reason = $4 \
+         WHERE id IN (SELECT id FROM change_requests \
+                       WHERE requested_by_user_id = $1 AND requester_id_verified \
+                         AND status = 'pending' \
+                       FOR UPDATE SKIP LOCKED) \
+         RETURNING id, environment_id::text AS environment_id, flag_key, action",
+    )
+    .bind(account_id)
+    .bind(&claims.email)
+    .bind(claims.user_id)
+    .bind(format!("Withdrawn: {who} was {reason}."))
+    .fetch_all(&mut *conn)
+    .await?;
+    let schedules = sqlx::query(
+        "DELETE FROM scheduled_changes \
+         WHERE id IN (SELECT id FROM scheduled_changes \
+                       WHERE created_by_user_id = $1 AND executed_at IS NULL \
+                       FOR UPDATE SKIP LOCKED) \
+         RETURNING id::text AS id, environment_id::text AS environment_id, flag_key, \
+                   scheduled_at::text AS scheduled_at",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let actor = audit::Actor::from_ctx(ctx, claims);
+    let why = format!("{reason_prefix}_{reason}");
+    for r in &requests {
+        let env: String = r.get("environment_id");
+        let mut details = json!({
+            "flag_key": r.get::<String, _>("flag_key"),
+            "kind": r.get::<String, _>("action"),
+            "reason": why,
+        });
+        if let Some(map) = details.as_object_mut() {
+            map.insert(author_key.into(), json!(account_id));
+        }
+        audit::record_at(
+            conn,
+            audit::Event {
+                action: audit::Action::ChangeRequestReject,
+                outcome: audit::Outcome::Success,
+                actor: &actor,
+                client,
+                target_type: Some("change_request"),
+                target_id: Some(r.get::<i64, _>("id").to_string()),
+                details: Some(details),
+            },
+            audit::Place::environment(&env),
+        )
+        .await?;
+    }
+    for r in &schedules {
+        let env: String = r.get("environment_id");
+        audit::record_at(
+            conn,
+            audit::Event {
+                action: audit::Action::ScheduleDelete,
+                outcome: audit::Outcome::Success,
+                actor: &actor,
+                client,
+                target_type: Some("scheduled_change"),
+                target_id: Some(r.get::<String, _>("id")),
+                details: Some(json!({
+                    "flag_key": r.get::<String, _>("flag_key"),
+                    "scheduled_at": r.get::<String, _>("scheduled_at"),
+                    "scheduled_by_user_id": account_id,
+                    "reason": why,
+                })),
+            },
+            audit::Place::environment(&env),
+        )
+        .await?;
+    }
+    Ok((requests.len(), schedules.len()))
 }
 
 /// Locks and returns a pending change request, verifying it belongs to `env_id`.
@@ -339,7 +476,41 @@ pub async fn list_change_requests(
 /// requester — someone else must review it, the same way a PR author can't
 /// approve their own PR. Approving a creation whose key exists by now is
 /// `409` and leaves the request pending (reject or cancel it).
-pub async fn approve_change_request(
+///
+/// A refused approval (for example by the requester, or of a stopped
+/// requester's change) is itself audited (M8, outcome `denied`).
+pub async fn approve_change_request_route(
+    State(state): State<AppState>,
+    jar: AuthContext,
+    client: ClientInfo,
+    Path((env_id, id)): Path<(String, i64)>,
+) -> Result<Json<super::flags::FlagWithMetadata>, StatusCode> {
+    let result = approve_change_request(
+        State(state.clone()),
+        jar.clone(),
+        client.clone(),
+        Path((env_id.clone(), id)),
+    )
+    .await;
+    let place = if authz::is_uuid(&env_id) {
+        audit::Place::environment(&env_id)
+    } else {
+        audit::Place::default()
+    };
+    audit::audit_if_refused_status(
+        &state.db,
+        audit::Action::ChangeRequestApprove,
+        (&jar, &client),
+        ("change_request", id.to_string()),
+        place,
+        &result,
+    )
+    .await;
+    result
+}
+
+/// The approval behind [`approve_change_request_route`].
+pub(crate) async fn approve_change_request(
     State(state): State<AppState>,
     jar: AuthContext,
     client: ClientInfo,
@@ -379,10 +550,10 @@ pub async fn approve_change_request(
         let _ = tx.rollback().await;
         return Err(StatusCode::FORBIDDEN);
     }
-    if requester_is_stopped_service(&mut tx, requested_by_user_id, &requested_by).await? {
+    if requester_is_stopped(&mut tx, requested_by_user_id).await? {
         warn!(
             change_request_id = id,
-            "Rejected approval: the requesting service account is disabled or deleted"
+            "Rejected approval: the requester is disabled or deleted"
         );
         drop(tx); // rolls back
         return Err(StatusCode::CONFLICT);
@@ -685,7 +856,7 @@ pub fn write_router() -> Router<AppState> {
     Router::new()
         .route(
             "/environments/{env_id}/change-requests/{id}/approve",
-            post(approve_change_request),
+            post(approve_change_request_route),
         )
         .route(
             "/environments/{env_id}/change-requests/{id}/reject",

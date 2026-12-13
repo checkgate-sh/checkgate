@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { rolesApi, type GroupMember, type PermissionInfo } from '../api'
-import { Badge, formatDateTime } from './ui'
+import { Badge, formatDateTime, Timestamp } from './ui'
 
 /**
  * Plain-language labels for access administration (v0.3.0 M7): workspace
@@ -198,7 +198,7 @@ export function MembershipSource({ m }: { readonly m: Provenance }) {
       {m.expired ? (
         <Badge tone="warning">Expired: no sign-in since</Badge>
       ) : m.expires_at ? (
-        <span className="text-xs text-gray-600">expires {formatDateTime(m.expires_at)}</span>
+        <span className="text-xs text-gray-600">expires <Timestamp value={m.expires_at} /></span>
       ) : null}
     </span>
   )

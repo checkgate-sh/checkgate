@@ -14,10 +14,10 @@ import {
   Table,
   Td,
   Th,
-  formatDate,
   pageOf,
   useConfirm,
   useToast,
+  Timestamp,
 } from './ui'
 import { MembershipSource, PermissionSummary, scopeText, usePermissionCatalog, workspaceRoleLabel } from './accessLabels'
 
@@ -249,8 +249,8 @@ export function UserAccessModal({ user, onClose }: { readonly user: ApiUser; rea
                       {t.parent_token_id && <span className="block text-xs text-gray-600">Created by another of their tokens</span>}
                     </Td>
                     <Td><Badge tone={t.scope === 'read_write' ? 'warning' : 'neutral'}>{scopeText(t.scope)}</Badge></Td>
-                    <Td className="whitespace-nowrap">{t.last_used_at ? formatDate(t.last_used_at) : 'Never'}</Td>
-                    <Td className="whitespace-nowrap">{t.expires_at ? formatDate(t.expires_at) : 'Never'}</Td>
+                    <Td className="whitespace-nowrap"><Timestamp value={t.last_used_at} format="date" fallback="Never" /></Td>
+                    <Td className="whitespace-nowrap"><Timestamp value={t.expires_at} format="date" fallback="Never" /></Td>
                     <Td className="text-right">
                       <IconButton
                         label={`Revoke token ${t.name}`}

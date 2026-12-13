@@ -1371,3 +1371,164 @@ async fn admin_listings_page_and_report_totals() {
     assert_eq!(r.status(), 200);
     assert!(r.headers().get("x-checkgate-truncated").is_none());
 }
+
+/// M8 (review F1/F2): a recovery code or a link invite is only as good as
+/// the administrators who vouched for it. Disabling (or deleting, or
+/// demoting) the requester or issuer voids it, even after approval, and the
+/// disable itself withdraws what they left in flight.
+#[tokio::test]
+async fn recovery_and_invites_end_with_their_administrators() {
+    let Some(fx) = fixture_with(
+        "cg_m8_recovery_vouch",
+        &[
+            ("CHECKGATE_PUBLIC_URL", Some("http://checkgate.test")),
+            ("OIDC_ALLOW_INSECURE_HTTP", Some("true")),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let (ann_id, _ann) = fx.user("ann@acme.test").await;
+    let (ben_id, ben) = fx.user("ben@acme.test").await;
+    let (cal_id, cal) = fx.user("cal@acme.test").await;
+    let (dee_id, _dee) = fx.user("dee@acme.test").await;
+    for id in [ann_id, ben_id, cal_id] {
+        grant_admin_with(&fx.db_url, id, true).await;
+    }
+    let code_of = |url: &str| url.split('#').nth(1).unwrap().to_string();
+    let start = |code: String| {
+        let url = fx.url("/api/auth/sso-invite/start");
+        async move {
+            let (s, body) = send(
+                &reqwest::Client::new(),
+                "POST",
+                &url,
+                Some(json!({ "code": code, "provider": "none" })),
+            )
+            .await;
+            // A valid invite gets past the invite check and fails only on
+            // the unknown provider (404 without `invite_invalid`).
+            (s, body["code"].as_str() == Some("invite_invalid"))
+        }
+    };
+    let set_disabled = |id: i64, disabled: bool| {
+        let db = fx.db.clone();
+        async move {
+            // Directly, bypassing the disable route's cleanup (as a race or
+            // an older binary would); reactivating an administrator needs
+            // the database guard's approval marker.
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE users SET disabled_at = CASE WHEN $2 THEN NOW() END WHERE id = $1")
+                .bind(id)
+                .bind(disabled)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+
+    // F2: Cal's ordinary invite for Dee works while Cal is an enabled
+    // administrator, and is void while Cal is disabled (checked at
+    // redemption, independent of the cleanup on disable).
+    let (s, body) = send(
+        &cal,
+        "POST",
+        &fx.url(&format!("/api/users/{dee_id}/sso-invites")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 201, "{body}");
+    let invite = code_of(body["url"].as_str().unwrap());
+    assert_eq!(start(invite.clone()).await, (404, false));
+    set_disabled(cal_id, true).await;
+    assert_eq!(start(invite.clone()).await, (404, true), "issuer disabled");
+    set_disabled(cal_id, false).await;
+    assert_eq!(start(invite.clone()).await, (404, false));
+
+    // F1: Cal asks to recover Ann. Disabled before the approval: refused
+    // at approval, and the refusal is audited.
+    let (s, body) = send(
+        &cal,
+        "POST",
+        &fx.url(&format!("/api/users/{ann_id}/sso-invites")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 202, "{body}");
+    let request_id = body["request_id"].as_i64().unwrap();
+    let recovery = code_of(body["url"].as_str().unwrap());
+    let approve = fx.url(&format!("/api/sso-recovery-requests/{request_id}/approve"));
+    set_disabled(cal_id, true).await;
+    assert_eq!(
+        code(&ben, "POST", &approve, None).await,
+        "requester_not_admin"
+    );
+    let denied: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE action = 'admin.sso_recovery.approve' \
+         AND outcome = 'denied' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(denied["code"], "requester_not_admin");
+    // Enabled again, Ben approves; the code works.
+    set_disabled(cal_id, false).await;
+    let (s, body) = send(&ben, "POST", &approve, None).await;
+    assert_eq!(s, 204, "{body}");
+    assert_eq!(start(recovery.clone()).await, (404, false));
+    // Approved, then the requester is disabled: the code is void.
+    set_disabled(cal_id, true).await;
+    assert_eq!(
+        start(recovery.clone()).await,
+        (404, true),
+        "requester disabled"
+    );
+    set_disabled(cal_id, false).await;
+    // ...and if the approver is disabled.
+    set_disabled(ben_id, true).await;
+    assert_eq!(
+        start(recovery.clone()).await,
+        (404, true),
+        "approver disabled"
+    );
+    set_disabled(ben_id, false).await;
+    assert_eq!(start(recovery.clone()).await, (404, false));
+
+    // Disabling Cal through the API withdraws what Cal left in flight:
+    // unused invites are deleted (and stay gone on reactivation).
+    let out = request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{cal_id}/disable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    assert_eq!(out["disabled"], true);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sso_link_invites WHERE created_by = $1 AND used_at IS NULL",
+    )
+    .bind(cal_id)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE action = 'admin.user.disable' \
+         AND target_id = $1",
+    )
+    .bind(cal_id.to_string())
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(details["sso_invites_deleted"], 2, "{details}");
+    set_disabled(cal_id, false).await;
+    assert_eq!(start(invite).await, (404, true));
+    assert_eq!(start(recovery).await, (404, true));
+}

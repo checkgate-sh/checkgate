@@ -16,9 +16,11 @@ import {
   ErrorBanner,
   IconButton,
   Loading,
+  MENU_SEPARATOR,
   Notice,
   PageHeader,
   Pagination,
+  RowMenu,
   Table,
   Td,
   Th,
@@ -511,41 +513,36 @@ export default function FlagList() {
                     </Td>
                     <Td>
                       <div className="flex items-center justify-end gap-0.5">
-                        <IconButton label={`Copy key ${flag.key}`} icon={<Copy />} size="sm" className="hidden sm:inline-flex" onClick={() => copyKey(flag.key)} />
-                        {canCopyElsewhere && (
-                          <IconButton
-                            label={`Copy ${flag.key} to another environment`}
-                            icon={<ArrowRightLeft />}
-                            size="sm"
-                            className="hidden sm:inline-flex"
-                            onClick={() => setCopyingFlag(flag)}
-                          />
-                        )}
                         <IconButton
                           label={canWrite ? `Edit flag ${flag.key}` : `View flag ${flag.key}`}
                           icon={canWrite ? <Pencil /> : <Eye />}
                           size="sm"
                           onClick={() => openEdit(flag.key)}
                         />
-                        {canWrite && (
-                          <>
-                            <IconButton
-                              label={flag.archived_at ? `Restore flag ${flag.key}` : `Archive flag ${flag.key}`}
-                              icon={flag.archived_at ? <ArchiveRestore /> : <Archive />}
-                              size="sm"
-                              className="hidden sm:inline-flex"
-                              disabled={busy}
-                              onClick={() => void toggleArchived(flag)}
-                            />
-                            <IconButton
-                              label={`Delete flag ${flag.key}`}
-                              icon={<Trash2 />}
-                              tone="danger"
-                              size="sm"
-                              onClick={() => void handleDelete(flag.key)}
-                            />
-                          </>
-                        )}
+                        <RowMenu
+                          label={`More actions for ${flag.key}`}
+                          items={[
+                            { label: 'Copy key', icon: <Copy />, onSelect: () => copyKey(flag.key) },
+                            canCopyElsewhere && {
+                              label: 'Copy to another environment',
+                              icon: <ArrowRightLeft />,
+                              onSelect: () => setCopyingFlag(flag),
+                            },
+                            canWrite && {
+                              label: flag.archived_at ? 'Restore flag' : 'Archive flag',
+                              icon: flag.archived_at ? <ArchiveRestore /> : <Archive />,
+                              disabled: busy,
+                              onSelect: () => void toggleArchived(flag),
+                            },
+                            MENU_SEPARATOR,
+                            canWrite && {
+                              label: 'Delete flag',
+                              icon: <Trash2 />,
+                              tone: 'danger',
+                              onSelect: () => void handleDelete(flag.key),
+                            },
+                          ]}
+                        />
                       </div>
                     </Td>
                   </tr>

@@ -31,8 +31,14 @@
 //! route returns them. Exports cover at most [`EXPORT_MAX_DAYS`] days and
 //! [`EXPORT_MAX_ROWS`] events, read in batches of [`EXPORT_BATCH`] on
 //! short queries (no long transaction), at most [`EXPORT_CONCURRENCY`] at a
-//! time per instance; each export is itself audited. CSV cells that a
-//! spreadsheet would read as a formula are prefixed with `'`.
+//! time per instance and one per caller; each export is itself audited, and
+//! so is a refused search, read or export. CSV cells that a spreadsheet
+//! would read as a formula are prefixed with `'`.
+//!
+//! **A running export** re-checks its caller (credential, account, role,
+//! grants) before a batch, at most every `SSE_SESSION_RECHECK_SECS` and at
+//! once when any instance signals a change for them, and ends its body
+//! abnormally once that access has ended or cannot be checked.
 
 use axum::{
     Json, Router,
@@ -119,10 +125,9 @@ const SEARCH_CONCURRENCY: usize = 8;
 static SEARCHES: Semaphore = Semaphore::const_new(SEARCH_CONCURRENCY);
 /// How long a request waits for a search slot before `429`.
 const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// An export ends at most this long before now: an event is stamped with its
-/// transaction's start time and becomes visible at commit, so a window that
-/// ends a minute ago is settled and the next window (`from` = this `to`)
-/// misses nothing (review M3).
+/// An export ends at least this long before now (database clock), and never
+/// after the start of a transaction still open ([`HORIZON_SQL`], reviews M3
+/// and M8-2).
 const EXPORT_SETTLE: time::Duration = time::Duration::seconds(60);
 /// A client that reads nothing for this long loses its export (review M2).
 const EXPORT_STALL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -180,65 +185,145 @@ impl Scope {
     }
 }
 
-/// The one audit authorization rule (module docs). `project_id` comes from
-/// the query string.
-async fn resolve_scope(
-    state: &AppState,
-    ctx: &AuthContext,
+/// Why [`scope_for`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// No identity (never reached: SDK keys are kept off these routes).
+    SignIn,
+    /// Workspace-wide events, asked for by someone who is not a workspace
+    /// administrator.
+    ProjectRequired,
+    /// Not a project id.
+    NotFound,
+    /// No `audit.read` in the project (no access looks the same).
+    Forbidden,
+    /// The permission lookup failed.
+    Unavailable,
+}
+
+impl Refusal {
+    fn code(self) -> &'static str {
+        match self {
+            Refusal::SignIn | Refusal::Forbidden => "forbidden",
+            Refusal::ProjectRequired => "project_required",
+            Refusal::NotFound => "not_found",
+            Refusal::Unavailable => "internal",
+        }
+    }
+
+    /// Whether the refusal is a decision about the caller's access, recorded
+    /// as a `denied` event (a malformed id or a failed lookup is not).
+    fn is_denial(self) -> bool {
+        matches!(self, Refusal::ProjectRequired | Refusal::Forbidden)
+    }
+
+    fn error(self) -> ApiError {
+        match self {
+            Refusal::SignIn => fail(
+                StatusCode::FORBIDDEN,
+                "Sign in to read the audit log.",
+                self.code(),
+            ),
+            Refusal::ProjectRequired => fail(
+                StatusCode::FORBIDDEN,
+                "Only workspace administrators can read workspace-wide events. Choose a project to see its events.",
+                self.code(),
+            ),
+            Refusal::NotFound => fail(StatusCode::NOT_FOUND, "Project not found.", self.code()),
+            Refusal::Forbidden => fail(
+                StatusCode::FORBIDDEN,
+                "You don't have permission to read this project's audit log.",
+                self.code(),
+            ),
+            Refusal::Unavailable => fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+                self.code(),
+            ),
+        }
+    }
+}
+
+/// The one audit authorization rule (module docs), for `claims` as given:
+/// the request's claims when it starts, the caller's current ones when a
+/// running export re-checks it ([`recheck`]).
+async fn scope_for(
+    db: &sqlx::PgPool,
+    claims: &SessionClaims,
     project_id: Option<&str>,
-) -> Result<(SessionClaims, Scope), ApiError> {
-    let claims = get_session_claims(ctx).ok_or_else(|| {
-        fail(
-            StatusCode::FORBIDDEN,
-            "Sign in to read the audit log.",
-            "forbidden",
-        )
-    })?;
-    let admin = authz::is_workspace_admin(&claims);
+) -> Result<Scope, Refusal> {
+    let admin = authz::is_workspace_admin(claims);
     let caller = claims.user_id;
     match project_id {
-        None if admin => Ok((
-            claims,
-            Scope {
-                project: None,
-                admin,
-                caller,
-            },
-        )),
-        None => Err(fail(
-            StatusCode::FORBIDDEN,
-            "Only workspace administrators can read workspace-wide events. Choose a project to see its events.",
-            "project_required",
-        )),
+        None if admin => Ok(Scope {
+            project: None,
+            admin,
+            caller,
+        }),
+        None => Err(Refusal::ProjectRequired),
         Some(p) => {
             if !authz::is_uuid(p) {
-                return Err(fail(
-                    StatusCode::NOT_FOUND,
-                    "Project not found.",
-                    "not_found",
-                ));
+                return Err(Refusal::NotFound);
             }
             if !admin {
                 // The permission engine: role, groups, service-account
                 // ceiling. No access and no permission look alike.
-                authz::project_access(&state.db, ctx, p, Permission::AuditRead)
+                let permissions = authz::project_permissions(db, claims, p)
                     .await
-                    .map_err(|_| {
-                        fail(
-                            StatusCode::FORBIDDEN,
-                            "You don't have permission to read this project's audit log.",
-                            "forbidden",
-                        )
-                    })?;
+                    .map_err(|_| Refusal::Unavailable)?;
+                if !permissions.contains(Permission::AuditRead) {
+                    return Err(Refusal::Forbidden);
+                }
             }
-            Ok((
-                claims,
-                Scope {
-                    project: Some(p.to_string()),
-                    admin,
-                    caller,
-                },
-            ))
+            Ok(Scope {
+                project: Some(p.to_string()),
+                admin,
+                caller,
+            })
+        }
+    }
+}
+
+/// [`scope_for`] the request's caller. A refusal that is a decision about
+/// the caller's access (not a malformed id) is recorded as a `denied`
+/// `action` event on its own connection (review M8-5); the answer does not
+/// wait for, or depend on, that write.
+async fn resolve_scope(
+    state: &AppState,
+    ctx: &AuthContext,
+    client: &ClientInfo,
+    project_id: Option<&str>,
+    action: Action,
+) -> Result<(SessionClaims, Scope), ApiError> {
+    let claims = get_session_claims(ctx).ok_or_else(|| Refusal::SignIn.error())?;
+    match scope_for(&state.db, &claims, project_id).await {
+        Ok(scope) => Ok((claims, scope)),
+        Err(refusal) => {
+            if refusal.is_denial() {
+                warn!(
+                    user_id = claims.user_id,
+                    project_id = project_id.unwrap_or(""),
+                    reason = refusal.code(),
+                    "Audit log read refused"
+                );
+                audit::record_attempt(
+                    &state.db,
+                    audit::Event {
+                        action,
+                        outcome: Outcome::Denied,
+                        actor: &audit::Actor::from_ctx(ctx, &claims),
+                        client,
+                        target_type: None,
+                        target_id: None,
+                        details: Some(json!({
+                            "reason": refusal.code(),
+                            "project_id": project_id,
+                        })),
+                    },
+                )
+                .await;
+            }
+            Err(refusal.error())
         }
     }
 }
@@ -586,9 +671,17 @@ async fn timed_tx(
 async fn search(
     State(state): State<AppState>,
     ctx: AuthContext,
+    client: ClientInfo,
     Query(raw): Query<RawFilters>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, scope) = resolve_scope(&state, &ctx, raw.project_id.as_deref()).await?;
+    let (_, scope) = resolve_scope(
+        &state,
+        &ctx,
+        &client,
+        raw.project_id.as_deref(),
+        Action::AuditSearch,
+    )
+    .await?;
     let filters = Filters::parse(&raw)?;
     let _slot = search_slot().await?;
     let limit = raw.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
@@ -646,10 +739,18 @@ struct DetailQuery {
 async fn detail(
     State(state): State<AppState>,
     ctx: AuthContext,
+    client: ClientInfo,
     Path(id): Path<i64>,
     Query(q): Query<DetailQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, scope) = resolve_scope(&state, &ctx, q.project_id.as_deref()).await?;
+    let (_, scope) = resolve_scope(
+        &state,
+        &ctx,
+        &client,
+        q.project_id.as_deref(),
+        Action::AuditSearch,
+    )
+    .await?;
     let _slot = search_slot().await?;
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("WITH page AS (SELECT ");
     qb.push(COLUMNS).push(
@@ -722,12 +823,29 @@ const CSV_HEADER: [&str; 17] = [
     "details",
 ];
 
+/// Characters a spreadsheet may read as the start of a formula: `=`, `+`,
+/// `-`, `@`, tab, carriage return, line feed, and the fullwidth `＝ ＋ － ＠`
+/// (some spreadsheets fold them to their ASCII forms).
+const FORMULA_START: [char; 11] = [
+    '=', '+', '-', '@', '\t', '\r', '\n', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
+];
+
+/// Whether a spreadsheet could evaluate `value`: its first character, after
+/// any leading whitespace (spaces, no-break spaces, ideographic spaces;
+/// some importers trim them), starts a formula.
+fn is_formula(value: &str) -> bool {
+    value
+        .chars()
+        .find(|c| !(c.is_whitespace() && !FORMULA_START.contains(c)))
+        .is_some_and(|c| FORMULA_START.contains(&c))
+}
+
 /// One CSV field, always quoted (RFC 4180). A value a spreadsheet would
-/// evaluate (`=`, `+`, `-`, `@`, tab, carriage return first) is prefixed
-/// with `'` so it stays text (CWE-1236).
+/// evaluate ([`is_formula`]) is prefixed with `'` so it stays text
+/// (CWE-1236).
 fn csv_field(out: &mut String, value: &str) {
     out.push('"');
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if is_formula(value) {
         out.push('\'');
     }
     for ch in value.chars() {
@@ -861,17 +979,30 @@ async fn export(
     client: ClientInfo,
     Query(raw): Query<RawFilters>,
 ) -> Result<Response, ApiError> {
-    let (claims, scope) = resolve_scope(&state, &ctx, raw.project_id.as_deref()).await?;
+    // Subscribe before the access check: a revocation committed after the
+    // check publishes its signal after this point, so the export sees it.
+    let signals = state.flag_tx.subscribe();
+    let (claims, scope) = resolve_scope(
+        &state,
+        &ctx,
+        &client,
+        raw.project_id.as_deref(),
+        Action::AuditExport,
+    )
+    .await?;
+    let credential = crate::auth::credential_of(&ctx).ok_or_else(|| Refusal::SignIn.error())?;
     let format = Format::parse(raw.format.as_deref())?;
     let mut filters = Filters::parse(&raw)?;
     let from = filters
         .from
         .ok_or_else(|| bad("An export needs a start date (from).", "range_required"))?;
-    let settled = OffsetDateTime::now_utc().saturating_sub(EXPORT_SETTLE);
-    let to = filters.to.map_or(settled, |t| t.min(settled));
+    let horizon = export_horizon(&state.db)
+        .await
+        .map_err(internal("Failed to read the export horizon"))?;
+    let to = filters.to.map_or(horizon, |t| t.min(horizon));
     if from >= to {
         return Err(bad(
-            "An export ends at least a minute ago: choose an earlier start (from).",
+            "An export ends at least a minute ago, and before any change still being written: choose an earlier start (from).",
             "invalid_date",
         ));
     }
@@ -886,7 +1017,15 @@ async fn export(
         ));
     }
 
-    // The slot first: the size check is the expensive part (review M1).
+    // One export per caller, then a slot, both before the size check (the
+    // expensive part, review M1).
+    let exporter = ExporterGuard::try_new(scope.caller).ok_or_else(|| {
+        fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You already have an export running. Wait for it to finish, then try again.",
+            "export_busy",
+        )
+    })?;
     let permit = EXPORTS.try_acquire().map_err(|_| {
         fail(
             StatusCode::TOO_MANY_REQUESTS,
@@ -924,6 +1063,7 @@ async fn export(
     }
 
     // The export is itself an audit event, committed before streaming.
+    let actor = audit::Actor::from_ctx(&ctx, &claims);
     let mut conn = state
         .db
         .acquire()
@@ -934,7 +1074,7 @@ async fn export(
         audit::Event {
             action: Action::AuditExport,
             outcome: Outcome::Success,
-            actor: &audit::Actor::from_ctx(&ctx, &claims),
+            actor: &actor,
             client: &client,
             target_type: None,
             target_id: None,
@@ -976,16 +1116,23 @@ async fn export(
     // for EXPORT_STALL, or an export past EXPORT_DEADLINE, ends it and frees
     // the slot (review M2).
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
-    let db = state.db.clone();
     tokio::spawn(produce_export(
         ExportJob {
-            db,
+            db: state.db.clone(),
             filters,
             scope,
             format,
             expected: rows,
+            credential,
+            recheck: state.sse_limits.session_recheck(),
+            signals,
+            actor,
+            client,
         },
-        permit,
+        Slot {
+            _exporter: exporter,
+            _permit: permit,
+        },
         tx,
     ));
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -1014,6 +1161,94 @@ async fn export(
     Ok(response)
 }
 
+/// The latest end an export may have now, on the database's clock (review
+/// M8-2): [`EXPORT_SETTLE`] before now, and never after the start of a
+/// transaction still open in this database. An event is stamped with its
+/// transaction's start time (`occurred_at DEFAULT NOW()`) and becomes
+/// visible at commit, so every event before this horizon has committed (or
+/// never will): an export ending here is final, and the next one (`from` =
+/// this `to`) misses nothing, however long a transaction stays open.
+///
+/// Assumes every server connects with one database role (or a role that may
+/// read `pg_stat_activity.xact_start` of the others, such as a member of
+/// `pg_read_all_stats`): another role's transactions show no start time and
+/// cannot hold the horizon back. Prepared (two-phase) transactions are not
+/// counted; Checkgate uses none.
+///
+/// Only Checkgate's own transactions count (M8 review M3): those whose
+/// `application_name` is this connection's (`checkgate` unless the
+/// operator's `DATABASE_URL` names one), so an idle `psql` or reporting
+/// session cannot hold exports back. And no transaction holds the end back
+/// more than [`HORIZON_MAX_HOLD`]: an event of a Checkgate transaction open
+/// longer than that may be missed by the next window (logged as a warning
+/// when it happens).
+// GREATEST ignores NULLs in PostgreSQL: with no transaction open (`oldest`
+// NULL) the cap alone must not become the horizon, hence the CASE.
+const HORIZON_SQL: &str = "SELECT CASE WHEN o.oldest IS NULL THEN NOW() - make_interval(secs => $1) \
+            ELSE LEAST(NOW() - make_interval(secs => $1), \
+                       GREATEST(o.oldest, NOW() - make_interval(secs => $2))) END, \
+            o.oldest IS NOT NULL AND o.oldest < NOW() - make_interval(secs => $2) \
+       FROM (SELECT min(a.xact_start) AS oldest FROM pg_stat_activity a \
+              WHERE a.datname = current_database() AND a.backend_type = 'client backend' \
+                AND a.application_name = current_setting('application_name') \
+                AND a.pid <> pg_backend_pid() AND a.xact_start IS NOT NULL) o";
+
+/// Longest an open transaction holds back the end of an export (M8 review
+/// M3): bounded, so a stuck transaction cannot stall every export.
+const HORIZON_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+async fn export_horizon(db: &sqlx::PgPool) -> Result<OffsetDateTime, sqlx::Error> {
+    let (horizon, capped): (OffsetDateTime, bool) = sqlx::query_as(HORIZON_SQL)
+        .bind(EXPORT_SETTLE.as_seconds_f64())
+        .bind(HORIZON_MAX_HOLD.as_secs_f64())
+        .fetch_one(db)
+        .await?;
+    if capped {
+        warn!(
+            max_hold_secs = HORIZON_MAX_HOLD.as_secs(),
+            "Audit export: a Checkgate database transaction has been open longer than the export \
+             window waits for; events it writes may be missed by incremental exports"
+        );
+    }
+    Ok(horizon)
+}
+
+/// Callers with an export running on this instance (review M8-4).
+static EXPORTERS: std::sync::Mutex<std::collections::BTreeSet<i64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A caller's one running export on this instance; released on drop.
+struct ExporterGuard(i64);
+
+impl ExporterGuard {
+    fn try_new(caller: i64) -> Option<Self> {
+        // Only inserts and removes run under the lock, neither panics: a
+        // poisoned set is still accurate. The lock is released before a
+        // guard exists: dropping one takes it again.
+        let inserted = EXPORTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(caller);
+        inserted.then(|| Self(caller))
+    }
+}
+
+impl Drop for ExporterGuard {
+    fn drop(&mut self) {
+        EXPORTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// What a running export holds until it ends: its caller's turn and one of
+/// the [`EXPORT_CONCURRENCY`] slots.
+struct Slot {
+    _exporter: ExporterGuard,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
 struct ExportJob {
     db: sqlx::PgPool,
     filters: Filters,
@@ -1021,16 +1256,137 @@ struct ExportJob {
     format: Format,
     /// Rows counted before the first byte.
     expected: i64,
+    /// The credential the export was started with, re-checked while it runs.
+    credential: crate::auth::Credential,
+    /// Longest time between two checks (`SSE_SESSION_RECHECK_SECS`).
+    recheck: std::time::Duration,
+    /// Revocations published by any instance (Redis), subscribed before the
+    /// first check.
+    signals: tokio::sync::broadcast::Receiver<std::sync::Arc<crate::sync::SyncEvent>>,
+    /// Who started it, for the event recording an early end.
+    actor: audit::Actor,
+    client: ClientInfo,
 }
 
-/// Streams an export into `tx`, batch by batch, holding `permit` until done.
+impl ExportJob {
+    /// Records why the export ended early (an `audit.export` event of its
+    /// own; the start was recorded before the first byte).
+    async fn record_end(&self, outcome: Outcome, reason: &str, sent: i64) {
+        audit::record_attempt_at(
+            &self.db,
+            audit::Event {
+                action: Action::AuditExport,
+                outcome,
+                actor: &self.actor,
+                client: &self.client,
+                target_type: None,
+                target_id: None,
+                details: Some(json!({ "reason": reason, "rows_sent": sent })),
+            },
+            self.scope
+                .project
+                .as_deref()
+                .map_or_else(audit::Place::default, audit::Place::project),
+        )
+        .await;
+    }
+}
+
+/// Most queued signals read before a check: past it, check anyway.
+const SIGNALS_MAX: usize = 4096;
+
+/// Whether a signal since the last call concerns `caller`: their access to
+/// a project ended, or one of their credentials or group memberships
+/// changed. A lost signal (lagged receiver) counts as one.
+fn signalled(
+    signals: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<crate::sync::SyncEvent>>,
+    caller: i64,
+) -> bool {
+    use crate::sync::EventKind;
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut hit = false;
+    for _ in 0..SIGNALS_MAX {
+        match signals.try_recv() {
+            Ok(event) => {
+                hit |= match event.kind {
+                    EventKind::RecheckAccess => event.recheck_user_ids.contains(&caller),
+                    EventKind::RevokeMember => event
+                        .revocation
+                        .as_ref()
+                        .is_some_and(|r| r.user_id == caller),
+                    EventKind::Upsert
+                    | EventKind::Delete
+                    | EventKind::Resync
+                    | EventKind::Other => false,
+                };
+            }
+            Err(TryRecvError::Lagged(_)) => hit = true,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return hit,
+        }
+    }
+    true
+}
+
+/// The outcome of re-checking a running export's caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Allowed,
+    /// The credential ended, the account is gone or disabled, or the scope
+    /// would now be refused or narrowed (an administrator demoted).
+    Ended,
+    /// The check could not complete: the export ends too (fail closed; a
+    /// new export is a cheap retry).
+    Unknown,
+}
+
+/// Longest a re-check may take.
+const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Re-runs the request's authorization for the caller as they are now: the
+/// credential and account ([`crate::auth::current_claims`]), then
+/// [`scope_for`] with the current role, the same rule the request passed.
+async fn recheck(job: &ExportJob) -> Access {
+    let check = async {
+        let claims = match crate::auth::current_claims(&job.db, &job.credential).await {
+            Ok(Some(claims)) => claims,
+            Ok(None) => return Access::Ended,
+            Err(e) => {
+                warn!(error = %e, "Audit export access check failed");
+                return Access::Unknown;
+            }
+        };
+        match scope_for(&job.db, &claims, job.scope.project.as_deref()).await {
+            // A demoted administrator would now see less: end it. A
+            // promotion changes nothing (the export keeps its narrower view).
+            Ok(now) if now.admin || !job.scope.admin => Access::Allowed,
+            Ok(_) => Access::Ended,
+            Err(Refusal::Unavailable) => Access::Unknown,
+            Err(
+                Refusal::SignIn | Refusal::ProjectRequired | Refusal::NotFound | Refusal::Forbidden,
+            ) => Access::Ended,
+        }
+    };
+    tokio::time::timeout(RECHECK_TIMEOUT, check)
+        .await
+        .unwrap_or(Access::Unknown)
+}
+
+/// Streams an export into `tx`, batch by batch, holding `slot` until done.
+/// Before a batch, at most every `job.recheck` and at once on a signal for
+/// the caller, the caller's access is checked again; when it has ended the
+/// body ends abnormally (review M8-1).
 async fn produce_export(
-    job: ExportJob,
-    permit: tokio::sync::SemaphorePermit<'static>,
+    mut job: ExportJob,
+    slot: Slot,
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
-    let _permit = permit;
+    // Dropped before `tx`: the slot is free by the time the client sees the
+    // end of the body.
+    let _slot = slot;
     let started = std::time::Instant::now();
+    // The first check runs before the first batch (M8 review L3): a
+    // revocation between authentication and the subscription is caught.
+    let mut checked: Option<std::time::Instant> = None;
     let send = |chunk: Result<Bytes, std::io::Error>| {
         let tx = tx.clone();
         async move { tx.send_timeout(chunk, EXPORT_STALL).await.is_ok() }
@@ -1049,8 +1405,35 @@ async fn produce_export(
     loop {
         if started.elapsed() > EXPORT_DEADLINE {
             warn!(sent, "Audit export stopped at its deadline");
+            job.record_end(Outcome::Failure, "deadline", sent).await;
             let _sent = send(Err(abort("audit export deadline reached"))).await;
             return;
+        }
+        if signalled(&mut job.signals, job.scope.caller)
+            || checked.is_none_or(|c| c.elapsed() >= job.recheck)
+        {
+            match recheck(&job).await {
+                Access::Allowed => checked = Some(std::time::Instant::now()),
+                Access::Ended => {
+                    warn!(
+                        user_id = job.scope.caller,
+                        sent, "Audit export stopped: the caller's access ended"
+                    );
+                    job.record_end(Outcome::Denied, "access_ended", sent).await;
+                    let _sent = send(Err(abort("audit export access ended"))).await;
+                    return;
+                }
+                Access::Unknown => {
+                    warn!(
+                        user_id = job.scope.caller,
+                        sent, "Audit export stopped: its access could not be checked"
+                    );
+                    job.record_end(Outcome::Failure, "access_check_failed", sent)
+                        .await;
+                    let _sent = send(Err(abort("audit export access check failed"))).await;
+                    return;
+                }
+            }
         }
         let batch = match export_batch(&job.db, &job.filters, &job.scope, cursor).await {
             Ok(batch) => batch,
@@ -1058,6 +1441,7 @@ async fn produce_export(
                 // The status is already sent: end the body abnormally so the
                 // client sees an incomplete download, not a short one.
                 error!(error = %e, sent, "Audit export failed mid-stream");
+                job.record_end(Outcome::Failure, "query_failed", sent).await;
                 let _sent = send(Err(abort("audit export failed"))).await;
                 return;
             }
@@ -1066,17 +1450,18 @@ async fn produce_export(
             export_row(&mut buf, row, &job.scope, job.format);
         }
         let n = i64::try_from(batch.len()).unwrap_or(i64::MAX);
-        sent = sent.saturating_add(n);
+        let next = sent.saturating_add(n);
         cursor = batch.last().map(|r| (r.get("occurred_at"), r.get("id")));
         drop(batch);
-        if sent > EXPORT_MAX_ROWS {
+        if next > EXPORT_MAX_ROWS {
             // More than were counted arrived meanwhile: fail rather than end
             // short without saying so.
             warn!(
-                sent,
+                sent = next,
                 expected = job.expected,
                 "Audit export grew past its limit"
             );
+            job.record_end(Outcome::Failure, "row_limit", sent).await;
             let _sent = send(Err(abort("audit export exceeded its row limit"))).await;
             return;
         }
@@ -1084,6 +1469,7 @@ async fn produce_export(
             warn!(sent, "Audit export abandoned or stalled by the client");
             return;
         }
+        sent = next;
         if n < EXPORT_BATCH {
             info!(
                 sent,
@@ -1108,6 +1494,9 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
         .await
         .map_err(internal("Failed to read the audit retention setting"))?;
     let admin = authz::is_workspace_admin(claims);
+    let managed = audit_retention::is_operator_managed(&state.db)
+        .await
+        .map_err(internal("Failed to read the audit retention setting"))?;
     // Administrators see a shorter period waiting for approval (M7).
     let pending = if admin {
         admin_grants::pending_retention(&state.db)
@@ -1123,7 +1512,7 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
     Ok(json!({
         "retention_days": days,
         "source": source.as_str(),
-        "editable": admin && source != Source::Operator,
+        "editable": admin && source != Source::Operator && !managed,
         "reduction_needs_approval": true,
         "pending_reduction": pending,
         "min_days": MIN_WORKSPACE_DAYS,
@@ -1170,7 +1559,11 @@ async fn put_settings(
         "the audit retention period",
     )
     .await?;
-    if audit_retention::installed().operator.is_some() {
+    // This instance pinned, or another running one (review M8, F7).
+    if audit_retention::is_operator_managed(&state.db)
+        .await
+        .map_err(internal("Failed to read the retention setting"))?
+    {
         return Err(fail(
             StatusCode::CONFLICT,
             "The server operator sets the retention period (CHECKGATE_AUDIT_RETENTION_DAYS); it cannot be changed here.",
@@ -1335,6 +1728,51 @@ mod tests {
             out,
             "\"plain\",\"'=HYPERLINK(\"\"x\"\")\",\"'+1\",\"'-2\",\"'@SUM(A1)\",\"'\tx\",\"a\"\"b\",\"1,2\nz\"\r\n"
         );
+    }
+
+    #[test]
+    fn csv_defuses_formulas_behind_whitespace_and_fullwidth_signs() {
+        for value in [
+            "\nx",
+            " =1+1",
+            "\u{A0}\u{A0}+1",
+            "\u{3000}@SUM(A1)",
+            " \t-1",
+            "\u{FF1D}1+1",
+            "\u{FF0B}1",
+            "\u{FF0D}1",
+            "\u{FF20}SUM(A1)",
+            " \u{FF1D}cmd|' /C calc'!A0",
+        ] {
+            let mut out = String::new();
+            csv_field(&mut out, value);
+            assert_eq!(out, format!("\"'{value}\""), "{value:?}");
+        }
+        for value in [
+            "",
+            "   ",
+            "x=1",
+            "a-b",
+            "\u{3000}plain",
+            "2026-12-01",
+            "\u{FF1E}",
+        ] {
+            let mut out = String::new();
+            csv_field(&mut out, value);
+            assert_eq!(out, format!("\"{value}\""), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn one_export_per_caller() {
+        let first = ExporterGuard::try_new(-7).expect("a first export");
+        assert!(ExporterGuard::try_new(-7).is_none(), "a second is refused");
+        assert!(ExporterGuard::try_new(-7).is_none(), "and stays refused");
+        let other = ExporterGuard::try_new(-8).expect("another caller");
+        drop(first);
+        let again = ExporterGuard::try_new(-7).expect("free once the first ends");
+        drop((again, other));
+        assert!(EXPORTERS.lock().unwrap().is_empty());
     }
 
     #[test]

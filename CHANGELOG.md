@@ -7,361 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Security
+### Highlights
 
-- **A shorter audit retention period needs a second administrator.** In the
-  dashboard (`PUT /api/audit/settings`), shortening how long audit events
-  are kept is a request (`202`, `retention_request`) that another
-  administrator approves through `/api/admin-grant-requests` (kind
-  `audit_retention`; migration 041). A longer period, "forever" and the
-  operator's `CHECKGATE_AUDIT_RETENTION_DAYS` still apply at once. One request
-  waits at a time; a direct change cancels it. With a single administrator,
-  the operator sets the period.
-- `POST /api/auth/login`, `GET /api/auth/me` and `POST /api/setup/complete`
-  also return the account's `user_id`. Closing an expired retention request
-  is audited (`admin.admin_grant.reject`, `reason: expired`).
-- **Flag changes are audited atomically.** A flag change, its flag-history
-  row (`flag_audit_log`) and its workspace audit event are written in one
-  transaction: if the audit write fails, the change fails too (before, a
-  failed history write was only logged). The same holds for segments,
-  experiments, scheduled changes, change requests, webhooks, chat alerts and
-  project creation, which now write workspace audit events.
-- **Audit events never carry secrets.** Every event's details pass through a
-  server-side filter (secret-named keys, credential-shaped values, nesting
-  and size bounds). Webhook and chat-alert URLs are recorded by host only.
-- **Disabling or deleting a service account withdraws what it left
-  waiting**: its pending change requests are rejected and its pending
-  scheduled changes cancelled, in the same transaction, each audited.
-  Approving a request whose requester is a disabled service account is
-  refused (`409`).
-- A server started with `CHECKGATE_ADMIN_BOOTSTRAP=allow` while two or more
-  administrators are enabled warns to remove it.
-- **Two administrators for new administrators.** Creating or promoting a
-  workspace administrator, giving emergency access and reactivating a
-  disabled administrator are requests (`202`, `admin_grant_request`) that a
-  second administrator approves (`/api/admin-grant-requests`). The approver
-  must not be the requester or the account, and must have been an
-  administrator without interruption for a day before the request
-  (`users.privileged_since`, kept by a database trigger, so audit retention
-  cannot affect it; the M4 recovery approval uses it too). The database
-  refuses any administrator grant that was not approved this way. A single
-  administrator can add the second one when the operator sets
-  `CHECKGATE_ADMIN_BOOTSTRAP=allow` (warned at startup, audited). First-run
-  setup is unchanged.
-- **Refused personal access tokens stay refused.** A token the single sign-on
-  policy refuses is ended for good: relaxing a limit, turning enforcement off
-  or signing in again no longer brings it back. Changing the policy first
-  ends every token it currently refuses.
-- **Single sign-on freshness for personal access tokens** (D-10). While
-  single sign-on is required, a person's token also stops working once its
-  owner has not signed in through single sign-on for `sso_fresh_days` (30 by
-  default; `PUT /api/sso/policy`). Counted from the later of that sign-in
-  and when the rule started applying (the upgrade, or turning enforcement
-  on), so no token stops working at the upgrade. Emergency administrators
-  and service accounts are exempt.
-
-### Changed
-
-- The dashboard's per-environment **Audit Log** is now called **Flag
-  history** (same page, same `GET /api/environments/{id}/audit`).
-- A flag change writes its flag-history row and its workspace audit event
-  in one statement (one database round trip, as before 0.3.0). Migration
-  040 adds a small index of failed and refused events, so filtering the
-  audit log by result stays fast on large logs.
-- Migration 039 adds indexes on `audit_events` (and replaces
-  `audit_events_time` with `audit_events_time_id`). Additive; the rollback
-  script needs no change.
-- `DELETE /api/environments/{id}/scheduled-changes/{id}` and `PATCH` /
-  `DELETE /api/environments/{id}/integrations/{id}` answer `404` for an id
-  that is not a UUID (was `500`).
-
-- `POST /api/users` with `role: "admin"`, `PATCH /api/users/{id}` to `admin`,
-  `PUT /api/users/{id}/emergency-access` enabling it, and `POST
-  /api/users/{id}/enable` for an administrator answer `202 Accepted` with a
-  pending request instead of applying the change (see Security).
-- The rollback script deletes service-account tokens, parks their roles in
-  `rollback_parked_service_account_grants`, drops the administrator-grant
-  guard, and removes every 0.3.0 migration record (version 031 and later)
-  instead of a fixed list.
-
-- `GET /api/roles/{id}/assignments` rows for a group carry `group_id` and
-  `group_name`, with `user_id`, `email` and `name` null.
-- Disabling an account also removes its group memberships from identity
-  providers; they come back only with a sign-in after reactivation.
-
-- **Smaller server binary.** The image's server is built with a new
-  `release-server` profile (thin LTO, one codegen unit): about 12 MB
-  stripped, smaller than 0.2.1 despite single sign-on and roles. To build
-  it from source: `cargo build --profile release-server -p server --bin
-  server` (output in `target/release-server/`). Other crates keep the
-  default `release` profile.
-
-### Added
-
-- **Paged administration listings.** `GET /api/users` accepts `q`, `limit`
-  and `offset` (with `X-Total-Count`), and `GET /api/groups/{id}` accepts
-  `member_q`, `member_limit` and `member_offset` (with `member_count`). Without
-  them both answer as before. `GET /api/projects/{id}/access` sends
-  `X-Checkgate-Truncated: true` when it reached its 10,000-grant cap.
-
-- **Enterprise audit log** (v0.3.0 M6). `GET /api/audit/events` (search
-  with filters by category, action, outcome, actor, project, environment,
-  target, free text and date; cursor pages), `GET /api/audit/events/{id}`
-  (before/after details) and `GET /api/audit/export` (CSV or JSON Lines, at
-  most 31 days and 1,000,000 events, streamed, itself audited; CSV cells
-  are defused against formula injection). Workspace events are for
-  administrators; a project's events for anyone with `audit.read` there,
-  without other people's addresses. Dashboard page **Workspace → Audit
-  log**. See the [Audit log guide](docs/guide/audit-log.md).
-- **Audit retention.** `CHECKGATE_AUDIT_RETENTION_DAYS` (operator) or the
-  dashboard (administrator, at least 30 days; `GET/PUT /api/audit/settings`).
-  Default: keep forever. Old events are deleted hourly in small batches by
-  one server at a time, in the existing maintenance loop.
-- Audit coverage: every mutating route writes an event or is listed with
-  why it does not (`server/tests/audit_log.rs`, checked against the route
-  table and the action catalog). Actor types tell people, service accounts,
-  SDK keys and the server itself (`system`: scheduler, retention) apart.
-
-- **Service accounts.** Identities for CI/CD, Terraform, the Kubernetes
-  operator, the MCP server and backend automation (Workspace → Service
-  accounts; `/api/service-accounts`). Not people: no password, sign-in,
-  group, workspace role or emergency access. Project roles (built-in or
-  custom) give their permissions, capped: a service account never approves
-  or rejects change requests and never manages members, SDK keys,
-  environments or projects; approval and protected environments apply to it.
-  Tokens start with `cgs_`, are shown once, stored as SHA-256, always expire
-  (1–365 days), are scoped (`read_only`, `propose`, `read_write`), at most 10
-  per account, created and rotated only from an administrator's recent
-  dashboard session (no token mints one). Rotation with an optional grace
-  period, revoke, revoke all; disabling revokes every token and reactivation
-  restores none. Revocations, role changes and disabling close the account's
-  streams on every instance. Releases before 0.3.0 never read service
-  tokens (they answer 401). See the new Service accounts guide, including
-  moving integrations off personal tokens.
-- **Administrators revoke other people's tokens.** `GET /api/users/{id}/tokens`,
-  `DELETE /api/users/{id}/tokens[/{token_id}]` (with every token it
-  created); also in the dashboard (Users → access).
-- **Groups.** Workspace administrators create groups (Groups page; `GET/POST
-  /api/groups`, `GET/PATCH/DELETE /api/groups/{id}`, members under
-  `/api/groups/{id}/members`). A group gets a role per project from that
-  project's Members page (`PUT/DELETE /api/projects/{id}/groups/{group_id}`),
-  with the same grant ceiling, no-self-change and recent sign-in rules as
-  members. A person's permissions are their own role plus their groups'
-  roles, everywhere: every API route, the project list, streams and SDK
-  health. Removing someone from a group closes their streams on every
-  instance at once. Role usage counts and in-use checks include groups. "Who
-  has access" (`GET /api/projects/{id}/access`, `GET /api/users/{id}/access`)
-  shows each person's own and group-derived access. Groups never give
-  workspace administrator or emergency access.
-- **Groups from your identity provider.** Map values of a provider's validated
-  groups or roles claim to groups (Settings → Single sign-on → Groups and new
-  accounts; `/api/identity-providers/{id}/group-mappings`). Every sign-in sets
-  the person's memberships from that provider to exactly the mapped groups.
-  Missing, invalid or incomplete claims (Entra ID overage, more than 200
-  values) give no group access at all. They expire 24 hours after the last
-  sign-in by default (1–720, `group_grant_hours`), for personal access tokens
-  too. A sign-in that started before an administrator removed them cannot
-  bring them back. Not SCIM: Checkgate does not poll the provider.
-- **Accounts at first sign-in** (off by default; `PUT
-  /api/identity-providers/{id}/provisioning`): admit people with listed group
-  or role values, or (Entra ID with a tenant, Google Workspace with domains)
-  everyone in the organization. New accounts have no password, no project
-  access unless a group gives it, and are never linked to an existing account
-  by email.
-- **Administrator recovery needs two administrators.** A sign-in invite for
-  an administrator or emergency administrator becomes a request (`202`): the
-  requester gets the link, which works only after another administrator
-  approves (`/api/sso-recovery-requests`). The approver must not be the
-  requester or the account, and must have been an administrator for a day
-  before the request; they never see the link. With no possible approver,
-  the operator's `CHECKGATE_SSO_RECOVERY` override remains the audited way.
-  Promoting an account to administrator, or giving it emergency access,
-  unlinks identities linked through ordinary invites.
-- Accounts created at first sign-in need an email address the provider
-  marks verified in the ID token.
-- New audit events: `admin.group.*`, `project.group_grant.*`,
-  `admin.idp.group_mapping.*`, `admin.idp.provisioning.update`,
-  `auth.sso.group_sync`, `auth.sso.provision`,
-  `admin.user.external_groups.clear`, `admin.sso_recovery.*`.
-
-- **Roles and permissions.** Every request is checked against a fixed
-  permission catalog. Project roles are **Viewer**, **Editor**, **Project
-  admin** (can now manage the project's members, environments and SDK keys)
-  and **custom roles** built from any set of project permissions (Roles page;
-  `GET /api/permissions`, `GET/POST /api/roles`, `PATCH/DELETE
-  /api/roles/{id}`, `POST /api/roles/{id}/duplicate`, `GET
-  /api/roles/{id}/assignments`; at most 50). Members take `role` or `role_id`.
-  Workspace roles can now be changed (`PATCH /api/users/{id}`). Changes apply
-  to the next request on every instance. Webhooks and chat alerts stay with
-  workspace administrators. See *Roles and permissions* in the docs.
-- **Protected environments** (`POST
-  /api/projects/{id}/environments/{env}/protected`). Flag and segment writes
-  there, approvals, and deleting such an environment or its project need the
-  `flag.write_protected` permission. Independent of require-approval. No
-  environment is protected by the upgrade.
-
-- **Revocable server-side sessions.** Dashboard sessions are stored in
-  PostgreSQL and the cookie (`__Host-cg_session`, or `cg_session` with
-  `COOKIE_SECURE=false`) holds only a random id. Signing out ends the session
-  on every instance at its next request; a copied cookie stops working.
-  `SESSION_MAX_AGE_HOURS` (default 168) and `SESSION_IDLE_TIMEOUT_MINUTES`
-  (default off) set the lifetimes. Expired sessions are cleaned up hourly.
-- **My account** (dashboard): change your password, see where you are signed
-  in, sign out a single session or everywhere, manage your tokens.
-  `GET /api/account/sessions`, `DELETE /api/account/sessions/{id}`,
-  `POST /api/account/sessions/revoke-all`, `POST /api/account/password`
-  (a dashboard session is required; tokens get `403`).
-- **Disable and reactivate accounts** (Users page;
-  `POST /api/users/{id}/disable`, `POST /api/users/{id}/enable`). A disabled
-  account cannot sign in, its sessions end, and its personal access tokens
-  and streams stop working on every instance; reactivating restores the tokens,
-  never the sessions. Administrators can also list and end a person's
-  sessions (`GET`/`DELETE /api/users/{id}/sessions`,
-  `DELETE /api/users/{id}/sessions/{session_id}`). The last active workspace
-  administrator cannot be disabled or deleted.
-- **Single sign-on with OpenID Connect** (issue #106): one generic engine for
-  every standard provider, tested against Keycloak and a Kanidm-shaped
-  provider. Authorization code flow with PKCE (S256); RS256, ES256 and EdDSA
-  ID tokens (RS384/512, PS256/384/512 and ES384 on request; `HS*` and
-  unsigned tokens are always refused); RFC 9207; key rotation. Accounts are
-  linked explicitly from My account and identified by issuer and subject,
-  never by email; unlinked identities cannot sign in. SSO sessions last 8
-  hours (`SSO_SESSION_MAX_AGE_MINUTES`). Administrators configure providers in
-  Settings (`/api/identity-providers`, with a connection test); client secrets
-  are write-only and stored encrypted under the new `CHECKGATE_SECRET_KEY`
-  (bound to the provider's issuer and client ID: changing either removes it),
-  or read from `CHECKGATE_OIDC_<SLUG>_CLIENT_SECRET` together with
-  `CHECKGATE_OIDC_<SLUG>_ISSUER`, which pins where it may be sent. New settings:
-  `CHECKGATE_PUBLIC_URL`, `CHECKGATE_SECRET_KEY(_FILE)`,
-  `OIDC_ALLOW_PRIVATE_ISSUERS`, `OIDC_EXTRA_CA_FILE`, `OIDC_HTTPS_PROXY`,
-  `OIDC_CLOCK_SKEW_SECS`, `OIDC_ALLOW_INSECURE_HTTP`. Without a configured
-  provider nothing changes and no request is made to any provider.
-- **Audit events** (`audit_events` table) for sign-in success and failure,
-  logout, session revocation, password changes, account disable/enable,
-  account creation and deletion, and token creation and revocation. A
-  change and its event are committed together. No password, token or session
-  id is ever recorded. The flag audit log and its API are unchanged.
+- **Single sign-on** with any OpenID Connect provider, including groups from
+  your provider and accounts created at first sign-in.
+- **Roles and permissions**: built-in and custom roles, groups and protected
+  environments.
+- **Service accounts** for CI/CD, Terraform, Kubernetes and MCP.
+- **Audit log** for the whole workspace: search, filter, export and
+  retention settings.
+- **Redesigned administration dashboard**: clearer navigation, an approvals
+  page, accessibility fixes, and bundled fonts (works offline).
+- **Smaller server**, despite the new features.
 
 ### Security
 
-- **Privilege escalation.** Members can be given or relieved of a role only by
-  someone who holds all of its permissions in that project, and nobody but a
-  workspace administrator changes their own membership. Turning approval or
-  protection off needs the permission the control guards. Membership,
-  workspace-role and environment-policy changes re-check the caller's
-  permissions inside their transaction, and are audited with before and
-  after values (previously the approval toggle was only logged). Role and
-  workspace-role changes need a dashboard session with a recent sign-in.
-  Scheduled changes run with their author's permissions at run time. A dead
-  branch that would have given a workspace `editor` every project on a future
-  route is gone. Malformed ids in paths answer `404` instead of `500`. The
-  project list, streams and SDK health show a project only to members whose
-  role reads it (`project.read`), as every other read does.
+- New administrators, emergency access and shorter audit retention need a
+  second administrator's approval.
+- Sessions can be revoked. Disabling an account signs it out everywhere and
+  cancels what it left waiting.
+- Sign-ins, changes and refused attempts are recorded; audit events never
+  contain secrets.
+- Many hardening fixes, including webhooks (#113) and a JSON library
+  advisory (#127).
+- Kubernetes operator: it uses only token Secrets you label, and an object
+  that cannot write a flag can no longer block it (#111, #112).
 
-- **Access decisions use the account id, not the email address.** Who owns a
-  change request (and may withdraw it), who may approve it, which tokens are
-  yours, which projects you belong to and whether you are deleting yourself
-  were decided by comparing email strings. An account deleted and re-created
-  with the same address inherited the old account's pending requests, and
-  once addresses can change (single sign-on, planned for 0.3.0) a requester
-  could have approved their own request. Every such check now compares the
-  immutable user id. Email stays a display and contact attribute.
-- A request whose requester cannot be identified safely (made before this
-  release by an account that was later deleted) keeps its recorded address
-  but belongs to nobody: it cannot be approved, because its requester cannot
-  be told apart from the reviewer. A reviewer can reject it, an admin can
-  cancel it, and the change can be proposed again.
+### Upgrading from 0.2.x
 
-- **Token families.** A personal access token created by another token
-  records its parent, and revoking a token now revokes every token it
-  created, transitively. A token still cannot create a more capable or
-  longer-lived one. Tokens created before this release have no recorded
-  parent, so revoking one of them revokes only itself.
-- **Password changes** end every other session of the account and give the
-  current browser a new session id; the current password is required and is
-  checked under the sign-in lockout limits.
-- **A sign-in always issues a new session id** and ends the session the
-  browser presented, if any (session fixation).
-- **CSRF:** a mutating request authenticated by the session cookie now always
-  needs the `X-Checkgate-Request` header, even when it also carries an
-  unrelated `Authorization: Bearer` value; so do sign-in and logout.
-- **Sign-in re-checks the account** after the password check: a sign-in
-  that races a password change or a disable gets no session.
-- Failed sign-in audit events record the account by id (or that no account
-  matched), never the typed address.
-- **`SESSION_SECRET` shorter than 32 bytes** stops the server with a clear
-  error instead of a panic.
-- **Change-request ownership is never inferred.** An id filled from an email
-  address (for requests made before this release, or by an older instance
-  during a rolling upgrade) no longer decides anything: such a request cannot
-  be approved by anyone or withdrawn as one's own; reject or cancel it and
-  propose it again. Only ids written from the authenticated account count.
-- Bearer tokens are routed by prefix (`pat_` to tokens, anything else to SDK
-  keys), and a token's `last_used_at` is written at most every five minutes,
-  so a token request costs one database statement instead of three.
-- **Identity-provider requests are fenced in.** Every metadata, key, token
-  and userinfo request is checked against the destination rules (including
-  addresses taken from a provider's discovery document), follows no
-  redirects, ignores `HTTP(S)_PROXY`, is bounded in time, size and
-  concurrency, and fails closed if its HTTP client cannot be built. A
-  completed sign-in cannot be replayed, on any instance.
-- **Webhook and integration delivery fails closed** (#113). If the delivery
-  HTTP client cannot be built, the server now refuses to start instead of
-  falling back to a default client without the destination filter, the
-  redirect policy and the timeout. Link-local and cloud-metadata addresses
-  (`169.254.0.0/16`) are now also refused in their IPv4-compatible
-  (`::169.254.169.254`), 6to4 (`2002:a9fe:a9fe::/48`) and NAT64
-  (`64:ff9b::a9fe:a9fe`) spellings, whatever `WEBHOOK_ALLOW_PRIVATE_TARGETS`
-  says.
+- **Kubernetes operator: label your token Secrets** with
+  `checkgate.sh/operator-token=true` before upgrading (see the operator
+  README).
+- Project "admin" members become "editor", with the same rights as before.
+  Assign the new Project admin role where you want it.
+- `SESSION_SECRET` must be at least 32 bytes.
+- Existing sign-ins keep working for 7 days. Finish the rolling upgrade
+  before relying on disabling accounts or revoking tokens.
+- `CHECKGATE_ADMIN_BOOTSTRAP=allow` lets a lone administrator add a second
+  one, once.
+- To roll back to 0.2.1, use `scripts/rollback/v0.3.0-to-v0.2.1.sql`.
 
-### Database
-
-- Migration `20261219000041_retention_approval` lets `admin_grant_requests`
-  hold a retention request (`user_id` nullable, `retention_days`, kind
-  `audit_retention`, at most one pending). Additive and idempotent.
-- Migration `20261215000036_rbac_roles` adds `roles` (three built-in rows),
-  `project_members.role_id`, `environments.protected` (default false) and
-  `scheduled_changes.created_by_user_id`. **Existing project admins become
-  editors**: in 0.2.x a project `admin` had exactly an editor's rights, so
-  nobody's rights change (they are listed in `rbac_d07_project_admins`). To
-  give someone the new Project admin role, assign it again. A trigger maps
-  rows written by 0.2.x instances during a rolling upgrade (their `admin`
-  is stored as an editor), including writes that leave the label unchanged.
-  The rollback script restores the labels and refuses to run while an
-  environment is protected unless you confirm
-  (`checkgate.environment_protection_dropped`). It never leaves anyone with
-  more than 0.3.0 gave them: a member whose custom role lacks `audit.read`
-  is removed rather than kept as a 0.2.1 viewer (who reads the audit log),
-  and pending scheduled changes that 0.3.0 holds are moved aside rather than
-  run by 0.2.1 (`rollback_parked_project_members`,
-  `rollback_parked_scheduled_changes`).
-
-- Migration `20261212000032_credential_lifecycle` adds `user_sessions`,
-  `users.disabled_at`, `users.sessions_valid_after`,
-  `users.password_changed_at`, `personal_access_tokens.parent_token_id`
-  (`ON DELETE CASCADE`) and `change_requests.requester_id_verified`, and
-  records when sessions moved to the server (`settings.sessions_v2_since`):
-  0.2.x `lg_session` cookies are accepted, each as one revocable session,
-  for seven days after it, then refused. Migration
-  `20261212000033_audit_events` adds `audit_events`. Both are additive.
-  Drain 0.2.x instances before relying on disable, revocation or token
-  cascades: they do not enforce them. To roll back, follow
-  `scripts/rollback/v0.3.0-to-v0.2.1.sql` (it requires a new
-  `SESSION_SECRET` for 0.2.1 and keeps disabled accounts locked out).
-
-- Migration `20261211000031_identity_by_user_id` adds nullable
-  `change_requests.requested_by_user_id`, `change_requests.reviewed_by_user_id`
-  and `flag_audit_log.actor_user_id` (no foreign keys: history survives account
-  deletion), fills the change-request columns from existing rows whose
-  account already existed five minutes before the request (a margin for
-  transaction timing; rows inside it stay unresolved), and adds a trigger that
-  names the account, with the same rule, on rows written by older instances
-  during a rolling upgrade. Until every instance runs this release, older
-  instances keep deciding by email. The
-  audit log is not backfilled; older rows keep their `actor_email`. Ids this
-  migration and its trigger fill from an address are display hints only
-  (see Security). Roll back with `scripts/rollback/v0.3.0-to-v0.2.1.sql`;
-  starting the new version again re-applies the migration.
+Details are in the documentation.
 
 ## [0.2.1] - 2026-12-02
 

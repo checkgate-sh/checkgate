@@ -527,6 +527,10 @@ const NOT_ROUTED: &[(&str, &str)] = &[
         "startup with CHECKGATE_SSO_RECOVERY (oidc_m2.rs)",
     ),
     (
+        "admin.admin_grant.bootstrap_rearm",
+        "startup with CHECKGATE_ADMIN_BOOTSTRAP_REARM (audit_log.rs)",
+    ),
+    (
         "admin.idp.test_sign_in",
         "GET /api/auth/oidc/{slug}/callback (oidc_m2.rs)",
     ),
@@ -547,6 +551,10 @@ const NOT_ROUTED: &[(&str, &str)] = &[
         "POST/PATCH of a flag in an approval environment",
     ),
     ("audit.export", "GET /api/audit/export"),
+    (
+        "audit.search",
+        "GET /api/audit/events and /events/{id}, refused",
+    ),
     ("audit.retention.purge", "the retention pass (system)"),
 ];
 
@@ -3325,7 +3333,7 @@ async fn shorter_retention_needs_a_second_administrator() {
     let (s, body) = put(&fx.admin, json!({ "retention_days": 45 })).await;
     assert_eq!(s, 202);
     let pinned_id = body["retention_request"]["id"].as_i64().unwrap();
-    let pinned = Server::spawn(
+    let mut pinned = Server::spawn(
         &fx.db_url,
         &fx.redis_url,
         &[("CHECKGATE_AUDIT_RETENTION_DAYS", Some("0"))],
@@ -3354,6 +3362,12 @@ async fn shorter_retention_needs_a_second_administrator() {
         request_outcome(&fx.db, pinned_id).await.0.as_deref(),
         Some("cancelled")
     );
+    // While the pinned instance runs, the unpinned one refuses changes too
+    // (review M8, F7); once it has stopped, they are allowed again.
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 40 })).await;
+    assert_eq!((s, body["code"].as_str()), (409, Some("operator_managed")));
+    pinned.terminate();
+    assert!(pinned.wait_exit(Duration::from_secs(30)).await.is_some());
 
     // A single enabled administrator cannot shorten it: the operator does.
     sqlx::query("UPDATE users SET disabled_at = NOW() WHERE email = 'second@acme.test'")
@@ -3838,8 +3852,9 @@ async fn bootstrap_applies_only_while_one_administrator_is_enabled() {
         "{}",
         server.log()
     );
-    // The hazard the docs describe: back to one enabled administrator, the
-    // path opens again. Disabling an administrator needs no second one.
+    // M8 (review F6): back to one enabled administrator, the path does NOT
+    // reopen. Disabling an administrator needs no second one, so before M8 a
+    // single administrator could reopen it alone.
     let admin = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
     request(
         &admin,
@@ -3854,21 +3869,349 @@ async fn bootstrap_applies_only_while_one_administrator_is_enabled() {
         "PATCH",
         &server.url(&format!("/api/users/{bo}")),
         Some(json!({ "role": "admin" })),
-        200,
+        409,
     )
     .await;
-    assert_eq!(
-        out["bootstrap"], true,
-        "documented: remove the variable once a second administrator exists"
-    );
+    assert_eq!(out["code"], "bootstrap_consumed", "{out}");
     let db = sqlx::PgPool::connect(&db_url).await.unwrap();
-    let uses: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_events WHERE action = 'admin.admin_grant.bootstrap'",
+    let count = |action: &'static str, outcome: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_events WHERE action = $1 AND outcome = $2",
+            )
+            .bind(action)
+            .bind(outcome)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count("admin.admin_grant.bootstrap", "success").await, 1);
+    // The refusal is audited, with its code.
+    let refused: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE action = 'admin.user.role.update' \
+         AND outcome = 'denied' ORDER BY id DESC LIMIT 1",
     )
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(uses, 2, "every use audited");
+    assert_eq!(refused["code"], "bootstrap_consumed");
+
+    // The operator re-arms it, deliberately: once per value, audited.
+    let rearm = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        (
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM",
+            Some("incident-2026-12-13"),
+        ),
+    ];
+    let server = server.restart(&db_url, &env.redis_url, &rearm).await;
+    assert!(
+        server
+            .log()
+            .contains("CHECKGATE_ADMIN_BOOTSTRAP_REARM applied"),
+        "{}",
+        server.log()
+    );
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "success").await,
+        1
+    );
+    let admin = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let out = request(
+        &admin,
+        "PATCH",
+        &server.url(&format!("/api/users/{bo}")),
+        Some(json!({ "role": "admin" })),
+        200,
+    )
+    .await;
+    assert_eq!(out["bootstrap"], true);
+    assert_eq!(count("admin.admin_grant.bootstrap", "success").await, 2);
+    // Restarted with the same value: nothing re-arms, the bootstrap stays
+    // consumed (a variable left set is not a standing door).
+    let server = server.restart(&db_url, &env.redis_url, &rearm).await;
+    assert!(server.log().contains("already applied"), "{}", server.log());
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "success").await,
+        1
+    );
+    // A new value while two administrators are enabled is refused, audited.
+    let other = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        ("CHECKGATE_ADMIN_BOOTSTRAP_REARM", Some("another-value")),
+    ];
+    let server = server.restart(&db_url, &env.redis_url, &other).await;
+    assert!(
+        server
+            .log()
+            .contains("CHECKGATE_ADMIN_BOOTSTRAP_REARM refused"),
+        "{}",
+        server.log()
+    );
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "denied").await,
+        1
+    );
+    let (consumed, reason): (bool, Option<String>) =
+        sqlx::query_as("SELECT consumed_at IS NOT NULL, consumed_reason FROM admin_bootstrap")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(consumed);
+    assert_eq!(reason.as_deref(), Some("bootstrap"));
+    drop(server);
+}
+
+#[tokio::test]
+async fn concurrent_bootstraps_apply_once() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let db_url = env.fresh_database("cg_audit_bootstrap_race").await;
+    let vars = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+    ];
+    let server = Server::spawn(&db_url, &env.redis_url, &vars).await;
+    let (admin, _, _) = complete_setup(&server).await;
+    let mut ids = Vec::new();
+    for name in ["ann", "bo", "cy", "di"] {
+        ids.push(
+            request(
+                &admin,
+                "POST",
+                &server.url("/api/users"),
+                Some(json!({ "name": name, "email": format!("{name}@acme.test"),
+                             "role": "viewer", "password": PASSWORD })),
+                200,
+            )
+            .await["id"]
+                .as_i64()
+                .unwrap(),
+        );
+    }
+    // Four promotions at once from the only administrator: before M8 the
+    // live count was not locked and several could pass; now one bootstraps
+    // and the others either file a request (a second administrator now
+    // exists) or are refused.
+    let calls = ids.iter().map(|id| {
+        let admin = admin.clone();
+        let url = server.url(&format!("/api/users/{id}"));
+        async move {
+            admin
+                .patch(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&json!({ "role": "admin" }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    });
+    let statuses = futures_util::future::join_all(calls).await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    let db = sqlx::PgPool::connect(&db_url).await.unwrap();
+    let admins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(admins, 2, "{statuses:?}");
+}
+
+#[tokio::test]
+async fn disabling_a_person_withdraws_what_they_left_waiting() {
+    let Some(fx) = Fx::new("cg_audit_person_incident", &[]).await else {
+        return;
+    };
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!(
+            "/api/projects/{}/environments/{}/require-approval",
+            fx.project, fx.prod
+        )),
+        Some(json!({ "require_approval": true })),
+        200,
+    )
+    .await;
+    fx.flag(&fx.prod, "gate").await;
+    fx.flag(&fx.env, "timed").await;
+    let eve = fx.user("eve@acme.test").await;
+    fx.member(&fx.project, eve, json!({ "role": "editor" }))
+        .await;
+    let eve_session = login(&fx.server, "eve@acme.test", PASSWORD).await;
+    let cr = request(
+        &eve_session,
+        "PATCH",
+        &fx.url(&format!("/api/environments/{}/flags/gate", fx.prod)),
+        Some(json!({ "description": "from eve" })),
+        202,
+    )
+    .await;
+    let cr_id = cr["id"].as_i64().unwrap();
+    request(
+        &eve_session,
+        "POST",
+        &fx.url(&format!(
+            "/api/environments/{}/flags/timed/scheduled-changes",
+            fx.env
+        )),
+        Some(
+            json!({ "scheduled_at": "2099-01-01T00:00:00Z", "patch": { "description": "later" } }),
+        ),
+        200,
+    )
+    .await;
+
+    // Disabled during an incident: what she left waiting is withdrawn.
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{eve}/disable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, reason FROM change_requests WHERE id = $1")
+            .bind(cr_id)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "rejected");
+    assert!(reason.unwrap().contains("disabled"));
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE executed_at IS NULL")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+    let (reason, by, disable): (Value, Value, Value) = sqlx::query_as(
+        "SELECT r.details->'reason', r.details->'requested_by_user', d.details \
+           FROM audit_events r, audit_events d \
+          WHERE r.action = 'change_request.reject' AND d.action = 'admin.user.disable'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(reason, json!("user_disabled"));
+    assert_eq!(by, json!(eve));
+    assert_eq!(disable["change_requests_withdrawn"], 1);
+    assert_eq!(disable["scheduled_changes_cancelled"], 1);
+
+    // A request left pending from an older state is refused at approval;
+    // the refusal is audited.
+    sqlx::query("UPDATE change_requests SET status = 'pending', reason = NULL WHERE id = $1")
+        .bind(cr_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let approve = fx.url(&format!(
+        "/api/environments/{}/change-requests/{cr_id}/approve",
+        fx.prod
+    ));
+    let r = fx
+        .admin2
+        .post(&approve)
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "requester disabled");
+    let denied: (String, Value) = sqlx::query_as(
+        "SELECT environment_id::text, details FROM audit_events \
+          WHERE action = 'change_request.approve' AND outcome = 'denied'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(denied.0, fx.prod);
+    assert_eq!(denied.1["status"], 409);
+
+    // Reactivated: nothing revives (the request stays refused, no schedule).
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{eve}/enable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    sqlx::query("UPDATE change_requests SET status = 'rejected' WHERE id = $1")
+        .bind(cr_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE executed_at IS NULL")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+
+    // A schedule of a deleted author (one that raced the delete, or was
+    // written by an older binary) is cancelled by the scheduler, never
+    // retried forever.
+    request(
+        &fx.admin,
+        "DELETE",
+        &fx.url(&format!("/api/users/{eve}")),
+        None,
+        204,
+    )
+    .await;
+    let raced: String = sqlx::query_scalar(
+        "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch, created_by_user_id) \
+         VALUES ($1::uuid, 'timed', NOW() - interval '1 minute', '{\"description\": \"raced\"}', $2) \
+         RETURNING id::text",
+    )
+    .bind(&fx.env)
+    .bind(eve)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    let mut cancelled = false;
+    for _ in 0..90 {
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE id = $1::uuid")
+                .bind(&raced)
+                .fetch_one(&fx.db)
+                .await
+                .unwrap();
+        if left == 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(cancelled, "the scheduler cancels it within its 60 s tick");
+    let reason: Value = sqlx::query_scalar(
+        "SELECT details->'reason' FROM audit_events \
+         WHERE action = 'schedule.delete' AND target_id = $1",
+    )
+    .bind(&raced)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(reason, json!("author_deleted"));
+    let flag = request(
+        &fx.admin,
+        "GET",
+        &fx.url(&format!("/api/environments/{}/flags/timed", fx.env)),
+        None,
+        200,
+    )
+    .await;
+    assert_ne!(flag["description"], "raced");
 }
 
 // ---------------------------------------------------------------------------
@@ -4029,4 +4372,618 @@ async fn rollback_and_reupgrade_keep_the_audit_log_as_written() {
         keys.contains("before-rollback") && keys.contains("during-rollback"),
         "{keys:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M8: running exports, the export window, refused reads, replica settings
+// ---------------------------------------------------------------------------
+
+/// Events of `project` ten minutes old (inside an export window), each with
+/// about 1.5 KiB of details: enough that an export outruns every buffer
+/// between the server and a client that stops reading.
+async fn bulk_events(db: &sqlx::PgPool, project: &str, n: i64) {
+    sqlx::query(
+        "INSERT INTO audit_events (occurred_at, actor_type, action, outcome, target_id, project_id, details) \
+         SELECT NOW() - interval '10 minutes', 'system', 'flag.update', 'success', g::text, $1::uuid, \
+                jsonb_build_object('pad', repeat('x', 1500)) \
+         FROM generate_series(1, $2) g",
+    )
+    .bind(project)
+    .bind(n)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// How an export a client read in two parts ended.
+#[derive(Debug)]
+struct Ended {
+    /// Lines received (CSV: header included).
+    lines: usize,
+    /// The body ended abnormally (an incomplete transfer).
+    broken: bool,
+}
+
+/// Reads the first chunk of `r`, runs `between`, waits `pause`, then reads
+/// the rest.
+async fn read_around<F: std::future::Future<Output = ()>>(
+    mut r: reqwest::Response,
+    between: F,
+    pause: Duration,
+) -> Ended {
+    assert_eq!(r.status(), 200);
+    let mut lines = 0usize;
+    let first = r.chunk().await.unwrap().expect("a first chunk");
+    lines += first.iter().filter(|b| **b == b'\n').count();
+    between.await;
+    tokio::time::sleep(pause).await;
+    loop {
+        match r.chunk().await {
+            Ok(Some(c)) => lines += c.iter().filter(|b| **b == b'\n').count(),
+            Ok(None) => {
+                return Ended {
+                    lines,
+                    broken: false,
+                };
+            }
+            Err(_) => {
+                return Ended {
+                    lines,
+                    broken: true,
+                };
+            }
+        }
+    }
+}
+
+/// `(outcome, details.reason)` of the newest `audit.export` event that is
+/// not a start.
+async fn last_export_end(db: &sqlx::PgPool) -> (String, String) {
+    sqlx::query_as(
+        "SELECT outcome, details->>'reason' FROM audit_events \
+         WHERE action = 'audit.export' AND details ? 'reason' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_running_export_ends_when_its_callers_access_ends() {
+    let Some(fx) = Fx::new(
+        "cg_audit_export_revoke",
+        &[("SSE_SESSION_RECHECK_SECS", Some("1"))],
+    )
+    .await
+    else {
+        return;
+    };
+    const N: i64 = 30_000;
+    bulk_events(&fx.db, &fx.project, N).await;
+    let from = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let project_url = fx.url(&format!(
+        "/api/audit/export?format=ndjson&project_id={}&from={from}",
+        fx.project
+    ));
+    let workspace_url = fx.url(&format!("/api/audit/export?format=ndjson&from={from}"));
+    // Longer than SSE_SESSION_RECHECK_SECS: the next batch is re-checked.
+    let pause = Duration::from_millis(2500);
+    let total = |lines: usize| i64::try_from(lines).unwrap() >= N;
+
+    // A project viewer, signed in.
+    let fxr = &fx;
+    let viewer = |n: u32| async move {
+        let email = format!("viewer{n}@acme.test");
+        let id = fxr.user(&email).await;
+        fxr.member(&fxr.project, id, json!({ "role": "viewer" }))
+            .await;
+        (id, login(&fxr.server, &email, PASSWORD).await)
+    };
+
+    // Control: nothing changes, the whole export arrives, though the slow
+    // client is re-checked several times. Meanwhile the same person cannot
+    // start a second export, and someone else can.
+    let (_, c) = viewer(0).await;
+    let r = c.get(&project_url).send().await.unwrap();
+    let ended = read_around(
+        r,
+        async {
+            let (s, body) = get(&c, &project_url).await;
+            assert_eq!((s, body["code"].as_str()), (429, Some("export_busy")));
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already have an export")
+            );
+            let other = fx.admin.get(&project_url).send().await.unwrap();
+            assert_eq!(other.status(), 200, "another caller's export");
+            drop(other);
+        },
+        pause,
+    )
+    .await;
+    assert!(!ended.broken && total(ended.lines), "{ended:?}");
+    // The slot is free again once the body has ended.
+    let again = c.get(&project_url).send().await.unwrap();
+    assert_eq!(again.status(), 200);
+    drop(again);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Each way access can end while an export streams.
+    let session_revoked = viewer(1).await;
+    let disabled = viewer(2).await;
+    let role_removed = viewer(3).await;
+    let (token_owner, token_session) = viewer(4).await;
+    let pat = request(
+        &token_session,
+        "POST",
+        &fx.url("/api/tokens"),
+        Some(json!({ "name": "siem", "scope": "read_only" })),
+        200,
+    )
+    .await;
+    let pat_c = bearer_client(pat["token"].as_str().unwrap());
+    // Access through a group membership from a provider, expiring soon.
+    let grouped_id = fx.user("grouped@acme.test").await;
+    let grouped = login(&fx.server, "grouped@acme.test", PASSWORD).await;
+    let provider: i64 = sqlx::query_scalar(
+        "INSERT INTO identity_providers (slug, display_name, issuer, client_id) \
+         VALUES ('ext', 'External', 'https://idp.example/ext', 'cg') RETURNING id",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    let group: i64 =
+        sqlx::query_scalar("INSERT INTO groups (name) VALUES ('Auditors') RETURNING id")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO group_project_roles (group_id, project_id, role_id) \
+         VALUES ($1, $2::uuid, (SELECT id FROM roles WHERE builtin_key = 'viewer'))",
+    )
+    .bind(group)
+    .bind(&fx.project)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    // A second workspace administrator, to be demoted.
+    let demoted_id = fx.user("demoted@acme.test").await;
+    grant_admin(&fx.db_url, demoted_id).await;
+    let demoted = login(&fx.server, "demoted@acme.test", PASSWORD).await;
+
+    let db = &fx.db;
+    let sql = |q: &'static str, id: i64| async move {
+        sqlx::query(q).bind(id).execute(db).await.unwrap();
+    };
+    for case in [
+        "session revoked",
+        "token revoked",
+        "account disabled",
+        "project role removed",
+        "group membership expired",
+        "administrator demoted",
+    ] {
+        let (r, between): (_, std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) = match case
+        {
+            "session revoked" => (
+                session_revoked.1.get(&project_url).send().await.unwrap(),
+                Box::pin(sql(
+                    "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1",
+                    session_revoked.0,
+                )),
+            ),
+            "token revoked" => (
+                pat_c.get(&project_url).send().await.unwrap(),
+                Box::pin(sql(
+                    "UPDATE personal_access_tokens SET expires_at = NOW() WHERE user_id = $1",
+                    token_owner,
+                )),
+            ),
+            "account disabled" => (
+                disabled.1.get(&project_url).send().await.unwrap(),
+                Box::pin(sql(
+                    "UPDATE users SET disabled_at = NOW() WHERE id = $1",
+                    disabled.0,
+                )),
+            ),
+            "project role removed" => {
+                let url = fx.url(&format!(
+                    "/api/projects/{}/members/{}",
+                    fx.project, role_removed.0
+                ));
+                let admin = fx.admin.clone();
+                (
+                    role_removed.1.get(&project_url).send().await.unwrap(),
+                    Box::pin(async move {
+                        let r = admin
+                            .delete(url)
+                            .header("X-Checkgate-Request", "true")
+                            .send()
+                            .await
+                            .unwrap();
+                        assert!(r.status().is_success(), "{}", r.status());
+                    }),
+                )
+            }
+            "group membership expired" => {
+                sqlx::query(
+                    "INSERT INTO group_members (group_id, user_id, provider_id, expires_at) \
+                         VALUES ($1, $2, $3, NOW() + interval '2 seconds')",
+                )
+                .bind(group)
+                .bind(grouped_id)
+                .bind(provider)
+                .execute(&fx.db)
+                .await
+                .unwrap();
+                (
+                    grouped.get(&project_url).send().await.unwrap(),
+                    // Nothing to do: the membership runs out by itself.
+                    Box::pin(tokio::time::sleep(Duration::from_secs(2))),
+                )
+            }
+            "administrator demoted" => (
+                demoted.get(&workspace_url).send().await.unwrap(),
+                Box::pin(sql(
+                    "UPDATE users SET role = 'viewer' WHERE id = $1",
+                    demoted_id,
+                )),
+            ),
+            _ => unreachable!(),
+        };
+        let ended = read_around(r, between, pause).await;
+        assert!(
+            ended.broken,
+            "{case}: the export must end abnormally: {ended:?}"
+        );
+        assert!(!total(ended.lines), "{case}: {ended:?}");
+        // The early end is recorded (after the client saw it).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            last_export_end(&fx.db).await,
+            ("denied".to_string(), "access_ended".to_string()),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_export_ends_at_once_when_access_ends_on_another_instance() {
+    let channel = format!("cg-audit-export-{}", std::process::id());
+    let vars: [(&str, Option<&str>); 2] = [
+        // No periodic re-check within the test: only the signal can end it.
+        ("SSE_SESSION_RECHECK_SECS", Some("3600")),
+        ("REDIS_CHANNEL", Some(&channel)),
+    ];
+    let Some(fx) = Fx::new("cg_audit_export_signal", &vars).await else {
+        return;
+    };
+    let mut other_vars: Vec<(&str, Option<&str>)> = vec![
+        ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+        ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+        ("CHECKGATE_PUBLIC_URL", Some("https://checkgate.test")),
+    ];
+    other_vars.extend_from_slice(&vars);
+    let other = Server::spawn(&fx.db_url, &fx.redis_url, &other_vars).await;
+    const N: i64 = 30_000;
+    bulk_events(&fx.db, &fx.project, N).await;
+    let viewer = fx.user("viewer@acme.test").await;
+    fx.member(&fx.project, viewer, json!({ "role": "viewer" }))
+        .await;
+    let c = login(&fx.server, "viewer@acme.test", PASSWORD).await;
+    let from = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let r = c
+        .get(fx.url(&format!(
+            "/api/audit/export?format=csv&project_id={}&from={from}",
+            fx.project
+        )))
+        .send()
+        .await
+        .unwrap();
+    // An administrator ends the viewer's sessions on the other instance.
+    let admin = login(&other, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let revoke = async {
+        let r = admin
+            .delete(other.url(&format!("/api/users/{viewer}/sessions")))
+            .header("X-Checkgate-Request", "true")
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    };
+    let ended = read_around(r, revoke, Duration::from_secs(1)).await;
+    assert!(ended.broken, "{ended:?}");
+    assert!(i64::try_from(ended.lines).unwrap() < N, "{ended:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        last_export_end(&fx.db).await,
+        ("denied".to_string(), "access_ended".to_string())
+    );
+}
+
+#[tokio::test]
+async fn an_open_transaction_holds_back_the_export_window() {
+    let Some(fx) = Fx::new("cg_audit_horizon", &[]).await else {
+        return;
+    };
+    let fmt = |t: time::OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    // Another tool's session, idle in a transaction for the whole test (M8
+    // review M3): it must not hold any export back.
+    let mut other = <sqlx::PgConnection as sqlx::Connection>::connect(&format!(
+        "{}?application_name=psql",
+        fx.db_url
+    ))
+    .await
+    .unwrap();
+    let mut other_tx = sqlx::Connection::begin(&mut other).await.unwrap();
+    let other_started: time::OffsetDateTime = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *other_tx)
+        .await
+        .unwrap();
+    // A change that has written its event but not committed yet, and stays
+    // open longer than the minute an export keeps back, on a Checkgate
+    // server's connection (same application name).
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&format!(
+        "{}?application_name=checkgate",
+        fx.db_url
+    ))
+    .await
+    .unwrap();
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    let started: time::OffsetDateTime = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_events (actor_type, action, outcome, target_id) \
+         VALUES ('system', 'auth.login', 'success', 'late-commit')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let export = |from: String| {
+        let url = fx.url(&format!("/api/audit/export?format=ndjson&from={from}"));
+        let admin = fx.admin.clone();
+        async move {
+            let r = admin.get(url).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let to = time::OffsetDateTime::parse(
+                r.headers()["x-checkgate-export-to"].to_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap();
+            (to, r.text().await.unwrap())
+        }
+    };
+    let (to, body) = export(fmt(started - time::Duration::minutes(10))).await;
+    assert!(
+        to <= started,
+        "the window ends before the open transaction started: {to} > {started}"
+    );
+    assert!(!body.contains("late-commit"));
+    tx.commit().await.unwrap();
+    // The next export, from where the last one ended, has the event.
+    let (next_to, body) = export(fmt(to)).await;
+    assert!(next_to > started);
+    assert!(body.contains("late-commit"), "{body}");
+    // And with no transaction open the window ends a minute before now.
+    let lag = time::OffsetDateTime::now_utc() - next_to;
+    assert!(
+        lag >= time::Duration::seconds(59) && lag < time::Duration::seconds(120),
+        "{lag}"
+    );
+    // The other tool's transaction, still open and older, held nothing back
+    // (held, the window would end exactly at its start).
+    assert!(
+        next_to > other_started + time::Duration::seconds(1),
+        "{next_to} held back by another tool's transaction ({other_started})"
+    );
+    other_tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_audit_reads_are_recorded() {
+    let Some(fx) = Fx::new("cg_audit_refused", &[]).await else {
+        return;
+    };
+    let viewer = fx.user("viewer@acme.test").await;
+    fx.member(&fx.project, viewer, json!({ "role": "viewer" }))
+        .await;
+    let c = login(&fx.server, "viewer@acme.test", PASSWORD).await;
+    let from = "2026-01-01T00:00:00Z";
+    let mark = fx.mark().await;
+    for (path, status, code) in [
+        // Another project: no access.
+        (
+            format!("/api/audit/events?project_id={}", fx.other_project),
+            403,
+            "forbidden",
+        ),
+        // Workspace-wide: administrators only.
+        ("/api/audit/events".to_string(), 403, "project_required"),
+        (
+            format!("/api/audit/events/1?project_id={}", fx.other_project),
+            403,
+            "forbidden",
+        ),
+        (
+            format!(
+                "/api/audit/export?project_id={}&from={from}",
+                fx.other_project
+            ),
+            403,
+            "forbidden",
+        ),
+        (
+            format!("/api/audit/export?from={from}"),
+            403,
+            "project_required",
+        ),
+        // Not a project id: answered, not recorded.
+        (
+            "/api/audit/events?project_id=nope".to_string(),
+            404,
+            "not_found",
+        ),
+        // Allowed: not recorded either (a search is not an event).
+        (
+            format!("/api/audit/events?project_id={}", fx.project),
+            200,
+            "",
+        ),
+    ] {
+        let (s, body) = get(&c, &fx.url(&path)).await;
+        assert_eq!(s, status, "{path}: {body}");
+        if !code.is_empty() {
+            assert_eq!(body["code"], code, "{path}");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows: Vec<(String, String, Option<i64>, Value)> = sqlx::query_as(
+        "SELECT action, outcome, actor_id, details FROM audit_events WHERE id > $1 ORDER BY id",
+    )
+    .bind(mark)
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    let got: Vec<(&str, &str, Option<i64>, &str)> = rows
+        .iter()
+        .map(|(a, o, actor, d)| {
+            (
+                a.as_str(),
+                o.as_str(),
+                *actor,
+                d["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let v = Some(viewer);
+    assert_eq!(
+        got,
+        vec![
+            ("audit.search", "denied", v, "forbidden"),
+            ("audit.search", "denied", v, "project_required"),
+            ("audit.search", "denied", v, "forbidden"),
+            ("audit.export", "denied", v, "forbidden"),
+            ("audit.export", "denied", v, "project_required"),
+        ]
+    );
+    assert_eq!(rows[0].3["project_id"], fx.other_project.as_str());
+    // Recorded at workspace level: the other project's viewers do not see
+    // who probed it, administrators do.
+    let project: Option<String> =
+        sqlx::query_scalar("SELECT project_id::text FROM audit_events WHERE id > $1 LIMIT 1")
+            .bind(mark)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(project, None);
+}
+
+#[tokio::test]
+async fn replicas_with_different_retention_settings_neither_purge_nor_allow_changes() {
+    let Some(fx) = Fx::new(
+        "cg_audit_pin_mismatch",
+        &[
+            ("ANALYTICS_RETENTION_INTERVAL_SECS", Some("1")),
+            ("ANALYTICS_RETENTION_BATCH_SIZE", Some("100")),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let pins = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key LIKE 'audit_retention_pin:%' ORDER BY value",
+        )
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
+    };
+    // This instance records that it is not pinned.
+    let own = pins().await;
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert!(own[0].starts_with("none@"), "{own:?}");
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], true);
+
+    // A replica started with CHECKGATE_AUDIT_RETENTION_DAYS=0 (keep forever).
+    let mut other = Server::spawn(
+        &fx.db_url,
+        &fx.redis_url,
+        &[
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+            ("CHECKGATE_AUDIT_RETENTION_DAYS", Some("0")),
+        ],
+    )
+    .await;
+    let both = pins().await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.iter().any(|p| p.starts_with("forever@")), "{both:?}");
+
+    // The unpinned instance now refuses changes, like a pinned one.
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], false);
+    let r = fx
+        .admin
+        .put(fx.url("/api/audit/settings"))
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "retention_days": 3650 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "operator_managed");
+
+    // A workspace period set earlier (by hand here), and old events: the
+    // unpinned instance would delete them, but the replicas disagree.
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('audit_retention_days', '30')")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    old_events(&fx.db, 50, 40).await;
+    let old = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE occurred_at < NOW() - interval '35 days'",
+        )
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+    };
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(old().await, 50, "no pass while the replicas disagree");
+    assert!(
+        fx.server
+            .log()
+            .contains("different CHECKGATE_AUDIT_RETENTION_DAYS"),
+        "the unpinned instance says why"
+    );
+
+    // The pinned replica stops (gracefully): its record goes, and the
+    // remaining instance applies the workspace period again.
+    other.terminate();
+    assert!(other.wait_exit(Duration::from_secs(30)).await.is_some());
+    assert_eq!(pins().await.len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while old().await > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no purge after the replica left"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], true);
 }

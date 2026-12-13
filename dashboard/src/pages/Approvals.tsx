@@ -17,11 +17,10 @@ import {
   Table,
   Td,
   Th,
-  formatDateTime,
-  relativeTime,
   useConfirm,
   useToast,
   type Tone,
+  Timestamp,
 } from '../components/ui'
 
 /** What a request asks for, in plain words. */
@@ -164,8 +163,8 @@ export default function Approvals() {
                     <p className="font-medium text-gray-900">{requestTitle(r)}</p>
                     <p className="mt-0.5 text-sm text-gray-600">
                       {r.user_email && <span className="mr-2">{r.user_email}</span>}
-                      Asked by {mine ? 'you' : r.requested_by_name ?? 'a former administrator'} {relativeTime(r.created_at)}
-                      {' · '}expires {formatDateTime(r.expires_at)}
+                      Asked by {mine ? 'you' : r.requested_by_name ?? 'a former administrator'} <Timestamp value={r.created_at} format="relative" />
+                      {' · '}expires <Timestamp value={r.expires_at} />
                     </p>
                     {r.kind === 'audit_retention' && (
                       <p className="mt-1 text-sm text-gray-700">
@@ -233,7 +232,7 @@ export default function Approvals() {
                 <div className="min-w-0 flex-1">
                   <p className="font-medium text-gray-900">Recover sign-in for {r.user_name}</p>
                   <p className="mt-0.5 text-sm text-gray-600">
-                    {r.user_email} · asked by {r.requested_by_email ?? 'a former administrator'} · expires {formatDateTime(r.expires_at)}
+                    {r.user_email} · asked by {r.requested_by_email ?? 'a former administrator'} · expires <Timestamp value={r.expires_at} />
                   </p>
                 </div>
                 <div className="flex shrink-0 gap-2">
@@ -291,7 +290,7 @@ export default function Approvals() {
                 <Td>{r.requested_by_name ?? '—'}</Td>
                 <Td className="whitespace-nowrap">
                   {r.decided_by_name ? `${r.decided_by_name}, ` : ''}
-                  {formatDateTime(r.decided_at)}
+                  <Timestamp value={r.decided_at} />
                 </Td>
               </tr>
             ))}

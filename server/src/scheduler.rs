@@ -52,11 +52,12 @@ pub(crate) async fn execute_due(state: &AppState) {
         let key: String = row.get("flag_key");
         let patch: serde_json::Value = row.get("patch");
         let created_by: Option<i64> = row.get("created_by_user_id");
-        // A change set by a service account that is now disabled is cancelled,
-        // never held for its reactivation (M6 incident response; disabling
-        // cancels them too, this covers one that raced the disable).
+        // A change whose author is stopped (a person or service account
+        // disabled or deleted) is cancelled, never held for a reactivation
+        // (M6 for service accounts, M8 for people; disabling withdraws them
+        // too, this covers one that raced the disable).
         if let Some(author) = created_by {
-            match cancel_if_disabled_service(&mut tx, &id, &env_id, &key, author).await {
+            match cancel_if_author_stopped(&mut tx, &id, &env_id, &key, author).await {
                 Ok(false) => {}
                 Ok(true) => {
                     if let Err(e) = tx.commit().await {
@@ -65,7 +66,7 @@ pub(crate) async fn execute_due(state: &AppState) {
                     }
                     info!(
                         id,
-                        key, "Scheduler: change of a disabled service account cancelled"
+                        key, "Scheduler: change of a disabled or deleted author cancelled"
                     );
                     continue;
                 }
@@ -176,24 +177,39 @@ pub(crate) async fn execute_due(state: &AppState) {
     }
 }
 
-/// Deletes the scheduled change `id` (audited, `system` actor) when its
-/// author `author` is a disabled service account. Returns whether it did.
-async fn cancel_if_disabled_service(
+/// Cancels a due change whose author can no longer have it applied: a person
+/// or service account that is disabled, or that no longer exists. The
+/// author's row is read `FOR SHARE`: a disable in progress (which skips this
+/// claimed job instead of waiting for it) commits first and is seen here.
+async fn cancel_if_author_stopped(
     tx: &mut sqlx::PgTransaction<'_>,
     id: &str,
     env_id: &str,
     key: &str,
     author: i64,
 ) -> Result<bool, sqlx::Error> {
-    let disabled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM service_accounts WHERE id = $1 AND disabled_at IS NOT NULL)",
-    )
-    .bind(author)
-    .fetch_one(&mut **tx)
-    .await?;
-    if !disabled {
-        return Ok(false);
-    }
+    let person: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1 FOR SHARE")
+            .bind(author)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let reason = match person {
+        Some(false) => return Ok(false),
+        Some(true) => "user_disabled",
+        None => {
+            let service: Option<bool> = sqlx::query_scalar(
+                "SELECT disabled_at IS NOT NULL FROM service_accounts WHERE id = $1 FOR SHARE",
+            )
+            .bind(author)
+            .fetch_optional(&mut **tx)
+            .await?;
+            match service {
+                Some(false) => return Ok(false),
+                Some(true) => "service_account_disabled",
+                None => "author_deleted",
+            }
+        }
+    };
     sqlx::query("DELETE FROM scheduled_changes WHERE id = $1::uuid")
         .bind(id)
         .execute(&mut **tx)
@@ -213,7 +229,7 @@ async fn cancel_if_disabled_service(
             details: Some(serde_json::json!({
                 "flag_key": key,
                 "scheduled_by_user_id": author,
-                "reason": "service_account_disabled",
+                "reason": reason,
             })),
         },
         crate::audit_events::Place::environment(env_id),

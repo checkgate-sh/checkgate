@@ -14,7 +14,7 @@ use crate::stream::SseLimits;
 use crate::sync::{SyncEvent, SyncState};
 
 /// A single SDK key row loaded from the database.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SdkKeyEntry {
     pub id: i64,
     pub name: String,
@@ -22,6 +22,19 @@ pub struct SdkKeyEntry {
     /// UUID of the environment this key is scoped to (used for SSE stream filtering).
     /// `None` for legacy env-var keys that carry no environment scope.
     pub environment_id: Option<String>,
+}
+
+/// The key value (including the operator's `SDK_KEY`) never appears in debug
+/// output (M8, review C-I1).
+impl std::fmt::Debug for SdkKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkKeyEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("environment_id", &self.environment_id)
+            .finish()
+    }
 }
 
 /// Live SSE connection tracked in-memory for the SDK health dashboard.

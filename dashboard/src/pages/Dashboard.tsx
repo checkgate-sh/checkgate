@@ -21,7 +21,7 @@ import {
   buttonClass,
   codeClass,
   formatCount,
-  formatDateTime,
+  Timestamp,
 } from '../components/ui'
 
 const RECENT_ROWS = 8
@@ -212,7 +212,7 @@ export default function Dashboard() {
                   </Link>
                   <span className="ml-2 text-sm text-gray-600">{patchSummaryText(sc.patch)}</span>
                 </div>
-                <span className="shrink-0 text-xs tabular-nums text-gray-600">{formatDateTime(sc.scheduled_at)}</span>
+                <Timestamp className="shrink-0 text-xs tabular-nums text-gray-600" value={sc.scheduled_at} />
               </li>
             ))}
           </ul>

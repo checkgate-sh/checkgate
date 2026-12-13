@@ -5,6 +5,7 @@ import { tokensApi, type NewTokenResponse, type TokenInfo, type TokenScope } fro
 import {
   Button,
   CredentialKinds,
+  Dialog,
   EmptyState,
   ErrorBanner,
   Field,
@@ -16,12 +17,11 @@ import {
   Td,
   Th,
   codeClass,
-  formatDate,
   inputClass,
-  relativeTime,
   selectClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from './ui'
 
 /** Plain words for a token scope (never the raw id). */
@@ -81,6 +81,12 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
     }
   }
 
+  function closeCreate() {
+    setShowCreateForm(false)
+    setNewName('')
+    setCreateError('')
+  }
+
   async function handleRevoke(t: TokenInfo) {
     const ok = await confirm({
       title: `Revoke token "${t.name}"?`,
@@ -109,11 +115,9 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
       description="Tokens for scripts and tools you run yourself. A token acts as you, with at most your own access, and can be revoked at any time."
       bodyClassName=""
       actions={
-        !showCreateForm && (
-          <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setShowCreateForm(true)}>
-            New token
-          </Button>
-        )
+        <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setShowCreateForm(true)}>
+          New token
+        </Button>
       }
     >
       <div className="space-y-4 p-5">
@@ -129,14 +133,26 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
         )}
       </div>
 
-      {showCreateForm && (
-        <form onSubmit={e => void handleCreate(e)} className="space-y-4 border-y border-gray-200 bg-gray-50 p-5">
+      <Dialog
+        open={showCreateForm}
+        onClose={closeCreate}
+        dismissible={!creating}
+        title="New personal access token"
+        description="The token acts as you, with at most your own access. It is shown once."
+        footer={
+          <>
+            <Button onClick={closeCreate} disabled={creating}>Cancel</Button>
+            <Button type="submit" form="new-token-form" variant="primary" loading={creating} disabled={!newName.trim()}>Create token</Button>
+          </>
+        }
+      >
+        <form id="new-token-form" onSubmit={e => void handleCreate(e)} className="space-y-4">
           {createError && <ErrorBanner message={createError} />}
           <Field label="Token name" hint="For example: Terraform on my laptop">
             {props => (
               <input
                 {...props}
-                autoFocus
+                data-autofocus
                 type="text"
                 value={newName}
                 onChange={e => setNewName(e.target.value)}
@@ -175,12 +191,8 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
               )}
             </Field>
           </div>
-          <div className="flex gap-2">
-            <Button type="submit" variant="primary" loading={creating} disabled={!newName.trim()}>Create token</Button>
-            <Button onClick={() => { setShowCreateForm(false); setNewName(''); setCreateError('') }}>Cancel</Button>
-          </div>
         </form>
-      )}
+      </Dialog>
 
       {loadError ? (
         <ErrorBanner className="m-5" message={loadError} onRetry={() => void load()} />
@@ -211,8 +223,8 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
               <Td className="font-medium text-gray-900">{t.name}</Td>
               <Td><code className={codeClass}>{t.prefix}</code></Td>
               <Td>{scopeLabel(t.scope)}</Td>
-              <Td className="whitespace-nowrap">{t.expires_at ? formatDate(t.expires_at) : 'Never'}</Td>
-              <Td className="whitespace-nowrap text-gray-600">{t.last_used_at ? relativeTime(t.last_used_at) : 'Never used'}</Td>
+              <Td className="whitespace-nowrap"><Timestamp value={t.expires_at} format="date" fallback="Never" /></Td>
+              <Td className="whitespace-nowrap text-gray-600"><Timestamp value={t.last_used_at} format="relative" fallback="Never used" /></Td>
               <Td className="text-right">
                 <IconButton
                   label={`Revoke token ${t.name}`}

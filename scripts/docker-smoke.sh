@@ -157,7 +157,13 @@ expect 200 "$(status_of "$AIO" /health/ready)" "readiness"
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$AIO")" != "unhealthy" ] || fail "container HEALTHCHECK reports unhealthy"
 HEADERS="$(curl -sI "http://127.0.0.1:$(port_of "$AIO")/")"
 grep -qi '^x-content-type-options: nosniff' <<<"$HEADERS" || fail "dashboard index lacks security headers"
-grep -qi '^content-security-policy:.*fonts.googleapis.com' <<<"$HEADERS" || fail "dashboard CSP does not allow its web fonts"
+# Fonts are self-hosted (v0.3.0 M8): the dashboard policy allows its own
+# origin only, no third-party font host, and the font licenses ship.
+grep -qi "^content-security-policy:.*font-src 'self';" <<<"$HEADERS" || fail "dashboard CSP does not allow its self-hosted fonts"
+! grep -qiE '^content-security-policy:.*(googleapis|gstatic)' <<<"$HEADERS" || fail "dashboard CSP still allows a third-party font host"
+# (The dashboard fallback answers 200 for any path: check the content.)
+curl -s "http://127.0.0.1:$(port_of "$AIO")/licenses/OFL-Inter.txt" | grep -q "SIL Open Font License" \
+  || fail "the image does not serve the bundled font license"
 
 TOKEN="$(docker exec "$AIO" cat /var/lib/checkgate/setup-token)"
 [ "${#TOKEN}" -eq 64 ] || fail "generated setup token has unexpected length"
