@@ -256,11 +256,13 @@ struct Seeded {
     sdk: reqwest::Client,
     project: String,
     env: String,
+    /// One environment per worker, each with `flag-1` (M8).
+    worker_envs: Vec<String>,
 }
 
 /// A workspace with a project editor (the measured identity), 50 flags, a
 /// `read_only` token of the editor and an SDK key.
-async fn seed(base: &str) -> Seeded {
+async fn seed(base: &str, workers: usize) -> Seeded {
     let anon = reqwest::Client::new();
     let setup_key = anon
         .get(format!("{base}/api/setup/key"))
@@ -350,6 +352,27 @@ async fn seed(base: &str) -> Seeded {
         .unwrap()
         .to_string();
     let service = seed_service_account(base, &admin, &project).await;
+    let mut worker_envs = Vec::new();
+    for i in 0..workers {
+        let e = send(
+            &admin,
+            "POST",
+            &format!("{base}/api/projects/{project}/environments"),
+            Some(json!({ "name": format!("Bench {i}"), "slug": format!("bench-{i}") })),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        send(
+            &admin,
+            "POST",
+            &format!("{base}/api/environments/{e}/flags"),
+            Some(json!({ "key": "flag-1", "is_enabled": true, "rollout_percentage": 50, "rules": [] })),
+        )
+        .await;
+        worker_envs.push(e);
+    }
     Seeded {
         session,
         pat: with_header("authorization", &format!("Bearer {token}")),
@@ -360,6 +383,7 @@ async fn seed(base: &str) -> Seeded {
         ),
         project,
         env,
+        worker_envs,
     }
 }
 
@@ -413,6 +437,10 @@ struct Scenario {
     url: String,
     client: reqwest::Client,
     body: Option<Value>,
+    /// When not empty, worker `w` sends `per_worker[w % len]` (method, URL,
+    /// body) instead, with `{w}` in the URL replaced by `w`: several flags
+    /// or environments, or a mix of reads and writes.
+    per_worker: Vec<(&'static str, String, Option<Value>)>,
 }
 
 fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
@@ -425,6 +453,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/projects"),
             client: s.session.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
         Scenario {
             name: "session GET /api/projects/{id}/keys",
@@ -432,6 +461,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/projects/{project}/keys"),
             client: s.session.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
         Scenario {
             name: "session GET /api/environments/{env}/flags",
@@ -439,6 +469,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/environments/{env}/flags"),
             client: s.session.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
         Scenario {
             name: "PAT GET /api/environments/{env}/flags",
@@ -446,6 +477,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/environments/{env}/flags"),
             client: s.pat.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
         Scenario {
             name: "PAT GET /api/tokens",
@@ -453,6 +485,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/tokens"),
             client: s.pat.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
         Scenario {
             name: "session PATCH flag (audit write)",
@@ -460,6 +493,59 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/environments/{env}/flags/flag-1"),
             client: s.session.clone(),
             body: Some(json!({ "description": "bench" })),
+            per_worker: Vec::new(),
+        },
+        // M8 (G5): the same write without same-row contention, and across
+        // environments, and mixed with reads.
+        Scenario {
+            name: "session PATCH distinct flags, one environment",
+            method: "PATCH",
+            url: String::new(),
+            client: s.session.clone(),
+            body: None,
+            per_worker: vec![(
+                "PATCH",
+                format!("{base}/api/environments/{env}/flags/flag-{{w}}"),
+                Some(json!({ "description": "bench" })),
+            )],
+        },
+        Scenario {
+            name: "session PATCH, one environment per worker",
+            method: "PATCH",
+            url: String::new(),
+            client: s.session.clone(),
+            body: None,
+            per_worker: s
+                .worker_envs
+                .iter()
+                .map(|e| {
+                    (
+                        "PATCH",
+                        format!("{base}/api/environments/{e}/flags/flag-1"),
+                        Some(json!({ "description": "bench" })),
+                    )
+                })
+                .collect(),
+        },
+        Scenario {
+            name: "mixed: 6 readers (flag list), 2 writers (distinct flags)",
+            method: "GET",
+            url: String::new(),
+            client: s.session.clone(),
+            body: None,
+            per_worker: (0..8)
+                .map(|w| {
+                    if w < 6 {
+                        ("GET", format!("{base}/api/environments/{env}/flags"), None)
+                    } else {
+                        (
+                            "PATCH",
+                            format!("{base}/api/environments/{env}/flags/flag-{{w}}"),
+                            Some(json!({ "description": "bench" })),
+                        )
+                    }
+                })
+                .collect(),
         },
         Scenario {
             name: "SDK GET /flags/snapshot",
@@ -467,6 +553,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/flags/snapshot"),
             client: s.sdk.clone(),
             body: None,
+            per_worker: Vec::new(),
         },
     ];
     if let Some(service) = &s.service {
@@ -476,6 +563,7 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             url: format!("{base}/api/environments/{env}/flags"),
             client: service.clone(),
             body: None,
+            per_worker: Vec::new(),
         });
     }
     list
@@ -490,15 +578,21 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
 }
 
 /// Closed loop: `concurrency` workers, each sending the next request when the
-/// previous one completes. Returns (latencies in µs, errors).
-async fn drive(sc: &Scenario, concurrency: usize, dur: Duration) -> (Vec<u64>, u64) {
+/// previous one completes. Returns (latencies in µs, each marked true for a
+/// write, errors).
+async fn drive(sc: &Scenario, concurrency: usize, dur: Duration) -> (Vec<(u64, bool)>, u64) {
     let deadline = Instant::now() + dur;
     let mut tasks = Vec::new();
-    for _ in 0..concurrency {
+    for w in 0..concurrency {
         let client = sc.client.clone();
-        let url = sc.url.clone();
-        let method: reqwest::Method = sc.method.parse().unwrap();
-        let body = sc.body.clone();
+        let (method, url, body) = if sc.per_worker.is_empty() {
+            (sc.method, sc.url.clone(), sc.body.clone())
+        } else {
+            let (m, u, b) = &sc.per_worker[w % sc.per_worker.len()];
+            (*m, u.replace("{w}", &w.to_string()), b.clone())
+        };
+        let write = method != "GET";
+        let method: reqwest::Method = method.parse().unwrap();
         tasks.push(tokio::spawn(async move {
             let mut lat = Vec::new();
             let mut errors = 0_u64;
@@ -513,7 +607,7 @@ async fn drive(sc: &Scenario, concurrency: usize, dur: Duration) -> (Vec<u64>, u
                 match req.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         let _ = resp.bytes().await;
-                        lat.push(t.elapsed().as_micros() as u64);
+                        lat.push((t.elapsed().as_micros() as u64, write));
                     }
                     _ => errors += 1,
                 }
@@ -545,7 +639,7 @@ async fn main() {
             let db = fresh_database(&a.database_url, &format!("cg_mgmt_{label}_{round}")).await;
             let server = start(bin, &db, &a.redis_url, label).await;
             let pid = server.child.id();
-            let seeded = seed(&server.base).await;
+            let seeded = seed(&server.base, a.concurrency).await;
             let (_, idle_rss) = cpu_and_rss(pid);
             for sc in scenarios(&server.base, &seeded) {
                 drive(&sc, a.concurrency, Duration::from_secs(a.warmup_secs)).await;
@@ -564,8 +658,11 @@ async fn main() {
                     })
                 };
                 let started = Instant::now();
-                let (mut lat, errors) =
-                    drive(&sc, a.concurrency, Duration::from_secs(a.secs)).await;
+                let (tagged, errors) = drive(&sc, a.concurrency, Duration::from_secs(a.secs)).await;
+                let mut lat: Vec<u64> = tagged.iter().map(|(l, _)| *l).collect();
+                let mut writes: Vec<u64> =
+                    tagged.iter().filter(|(_, w)| *w).map(|(l, _)| *l).collect();
+                writes.sort_unstable();
                 let elapsed = started.elapsed().as_secs_f64();
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 let peak_rss = sampler.await.unwrap();
@@ -582,6 +679,11 @@ async fn main() {
                     "server_cpu_ms_per_1k": if n > 0.0 { (cpu1 - cpu0) * 1000.0 / n * 1000.0 } else { 0.0 },
                     "rss_kib_after": rss, "peak_rss_kib": peak_rss.max(rss), "idle_rss_kib": idle_rss,
                     "load_average": load_average(),
+                    "writes": writes.len(),
+                    "write_rps": writes.len() as f64 / elapsed,
+                    "write_p50_ms": if writes.is_empty() { 0.0 } else { percentile(&writes, 0.50) },
+                    "write_p95_ms": if writes.is_empty() { 0.0 } else { percentile(&writes, 0.95) },
+                    "write_p99_ms": if writes.is_empty() { 0.0 } else { percentile(&writes, 0.99) },
                 });
                 eprintln!("{run}");
                 runs.push(run);

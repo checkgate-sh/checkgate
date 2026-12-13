@@ -396,7 +396,7 @@ pub async fn approve_change_request(
             super::flags::create_from_request_in_tx(&mut tx, &env_id, &flag_key, patch).await?,
         ),
         "update" => Applied::Update(
-            super::flags::apply_patch_in_tx(&mut tx, &env_id, &flag_key, patch).await?,
+            super::flags::apply_patch_in_tx(&mut tx, &env, &env_id, &flag_key, patch).await?,
         ),
         other => {
             error!(

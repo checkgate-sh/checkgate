@@ -798,10 +798,47 @@ pub(super) async fn merge_and_validate(
     db: impl sqlx::PgExecutor<'_>,
     env_id: &str,
     key: &str,
-    mut patch: serde_json::Value,
+    patch: serde_json::Value,
 ) -> Result<
     (
         serde_json::Value,
+        serde_json::Value,
+        Flag,
+        Option<Vec<String>>,
+        Option<Option<String>>,
+    ),
+    StatusCode,
+> {
+    if !patch.is_object() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let before_val: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM flags WHERE key = $1 AND environment_id = $2::uuid")
+            .bind(key)
+            .bind(env_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "PostgreSQL read failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .ok_or_else(|| {
+                info!("Flag not found for PATCH");
+                StatusCode::NOT_FOUND
+            })?;
+    let (flag_val, flag, new_tags, new_owner_email) = merge_patch(&before_val, patch)?;
+    Ok((before_val, flag_val, flag, new_tags, new_owner_email))
+}
+
+/// The pure part of [`merge_and_validate`]: `patch` merged over the stored
+/// `before` data and validated, with `tags`/`owner_email` pulled out. No
+/// database access, so the write path runs it on the row it already holds
+/// (M8: one round trip fewer under the flag's row lock).
+pub(crate) fn merge_patch(
+    before_val: &serde_json::Value,
+    mut patch: serde_json::Value,
+) -> Result<
+    (
         serde_json::Value,
         Flag,
         Option<Vec<String>>,
@@ -829,21 +866,6 @@ pub(super) async fn merge_and_validate(
         }
     }
 
-    let before_val: serde_json::Value =
-        sqlx::query_scalar("SELECT data FROM flags WHERE key = $1 AND environment_id = $2::uuid")
-            .bind(key)
-            .bind(env_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "PostgreSQL read failed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-            .ok_or_else(|| {
-                info!("Flag not found for PATCH");
-                StatusCode::NOT_FOUND
-            })?;
-
     let mut flag_val = before_val.clone();
     if let (serde_json::Value::Object(map), serde_json::Value::Object(patch_map)) =
         (&mut flag_val, patch)
@@ -870,7 +892,7 @@ pub(super) async fn merge_and_validate(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    Ok((before_val, flag_val, flag, new_tags, new_owner_email))
+    Ok((flag_val, flag, new_tags, new_owner_email))
 }
 
 /// Flag mutation and its before/after values, held until the enclosing transaction commits.
@@ -884,18 +906,21 @@ pub(crate) struct AppliedPatch {
 
 pub(crate) async fn apply_patch_in_tx(
     db_tx: &mut sqlx::PgTransaction<'_>,
+    _env_locked: &EnvLock,
     env_id: &str,
     key: &str,
     patch: serde_json::Value,
 ) -> Result<AppliedPatch, StatusCode> {
-    // Every patch path (direct, scheduled, change-request approval) serializes
-    // with segment writes here, before taking the flag's row lock.
-    lock_environment(db_tx, env_id).await?;
-
-    // Re-select FOR UPDATE inside the write transaction — `merge_and_validate`
-    // above may have run against a plain (non-locking) read for a dry-run.
+    // Every patch path (direct, scheduled, change-request approval) already
+    // holds the environment's shared lock (`_env_locked`, from
+    // `lock_environment_state`), so it serializes with segment writes before
+    // taking the flag's row lock (M8: not taken a second time).
+    //
+    // The row lock and the stored data in one statement (M8): writers of one
+    // flag queue on this lock, so every round trip after it lengthens the
+    // queue. The merge below is pure.
     let rec = sqlx::query(
-        "SELECT tags, owner_email, archived_at FROM flags \
+        "SELECT data, tags, owner_email, archived_at FROM flags \
          WHERE key = $1 AND environment_id = $2::uuid FOR UPDATE",
     )
     .bind(key)
@@ -908,8 +933,11 @@ pub(crate) async fn apply_patch_in_tx(
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
 
-    let (before_val, flag_val, flag, new_tags, new_owner_email) =
-        merge_and_validate(&mut **db_tx, env_id, key, patch).await?;
+    let before_val: serde_json::Value = rec.try_get("data").map_err(|e| {
+        error!(error = %e, "Stored flag data unreadable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let (flag_val, flag, new_tags, new_owner_email) = merge_patch(&before_val, patch)?;
 
     // Only touch tags/owner_email if the patch provided them — otherwise keep
     // whatever is already stored (read above under the same row lock).
@@ -1056,7 +1084,7 @@ async fn patch_flag(
     let claims = get_session_claims(&jar);
     let actor = claims.as_ref().map(SessionClaims::actor);
     if !require_approval && !crate::auth::is_propose_token(&jar) {
-        let applied = apply_patch_in_tx(&mut tx, &path.env_id, &path.key, patch).await?;
+        let applied = apply_patch_in_tx(&mut tx, &env, &path.env_id, &path.key, patch).await?;
         audit_patch(
             &mut tx,
             &audit::Actor::from_request(&jar),
