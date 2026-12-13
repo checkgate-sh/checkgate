@@ -160,9 +160,9 @@ describe('FlagList permissions', () => {
     await screen.findByText('dark_mode')
     expect(screen.queryByRole('button', { name: /new flag/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: 'Flag dark_mode' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /delete flag/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /archive flag/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /to another environment/i })).not.toBeInTheDocument()
+    // The More menu offers only copying the key.
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for dark_mode' }))
+    expect(screen.getAllByRole('menuitem').map(i => i.textContent)).toEqual(['Copy key'])
     expect(screen.getByText('On')).toBeInTheDocument()
     expect(screen.getByText(/you can view flags here/i)).toBeInTheDocument()
   })
@@ -195,18 +195,26 @@ describe('FlagList permissions', () => {
 })
 
 describe('FlagList row actions', () => {
-  it('shows always-visible actions with specific labels', async () => {
+  it('keeps Edit on the row and puts the other actions in one More menu', async () => {
+    const user = userEvent.setup()
     renderList()
     await screen.findByText('dark_mode')
-    for (const name of [
-      'Copy key dark_mode',
-      'Copy dark_mode to another environment',
-      'Edit flag dark_mode',
-      'Archive flag dark_mode',
-      'Delete flag dark_mode',
-    ]) {
-      expect(screen.getByRole('button', { name })).toBeVisible()
-    }
+    expect(screen.getByRole('button', { name: 'Edit flag dark_mode' })).toBeVisible()
+    const more = screen.getByRole('button', { name: 'More actions for dark_mode' })
+    expect(more).toHaveAttribute('aria-haspopup', 'menu')
+    expect(more).toHaveAttribute('aria-expanded', 'false')
+    await user.click(more)
+    const menu = screen.getByRole('menu', { name: 'More actions for dark_mode' })
+    expect(within(menu).getAllByRole('menuitem').map(i => i.textContent)).toEqual([
+      'Copy key',
+      'Copy to another environment',
+      'Archive flag',
+      'Delete flag',
+    ])
+    expect(within(menu).getByRole('menuitem', { name: 'Copy key' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(more).toHaveFocus()
     expect(screen.getByRole('switch', { name: 'Flag dark_mode' })).toHaveAttribute('aria-checked', 'true')
   })
 
@@ -216,13 +224,18 @@ describe('FlagList row actions', () => {
     renderList()
     await screen.findByText('dark_mode')
 
-    await user.click(screen.getByRole('button', { name: 'Delete flag dark_mode' }))
+    const more = screen.getByRole('button', { name: 'More actions for dark_mode' })
+    await user.click(more)
+    await user.click(screen.getByRole('menuitem', { name: 'Delete flag' }))
     let dialog = await screen.findByRole('dialog', { name: 'Delete flag dark_mode?' })
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(api.deleteFlag).not.toHaveBeenCalled()
     expect(screen.getByText('dark_mode')).toBeInTheDocument()
+    // Focus is back on the menu button that started it.
+    expect(more).toHaveFocus()
 
-    await user.click(screen.getByRole('button', { name: 'Delete flag dark_mode' }))
+    await user.click(more)
+    await user.click(screen.getByRole('menuitem', { name: 'Delete flag' }))
     dialog = await screen.findByRole('dialog', { name: 'Delete flag dark_mode?' })
     await user.click(within(dialog).getByRole('button', { name: 'Delete flag' }))
     await waitFor(() => expect(api.deleteFlag).toHaveBeenCalledWith('env-1', 'dark_mode'))
@@ -272,7 +285,8 @@ describe('FlagList row actions', () => {
     renderList()
     await screen.findByText('dark_mode')
 
-    await user.click(screen.getByRole('button', { name: 'Copy dark_mode to another environment' }))
+    await user.click(screen.getByRole('button', { name: 'More actions for dark_mode' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Copy to another environment' }))
     const dialog = await screen.findByRole('dialog', { name: 'Copy dark_mode to another environment' })
     await user.selectOptions(within(dialog).getByLabelText('Environment'), 'env-2')
     await user.click(within(dialog).getByRole('button', { name: 'Copy to Production' }))
@@ -286,7 +300,8 @@ describe('FlagList row actions', () => {
     const user = userEvent.setup()
     renderList()
     await screen.findByText('dark_mode')
-    await user.click(screen.getByRole('button', { name: 'Copy dark_mode to another environment' }))
+    await user.click(screen.getByRole('button', { name: 'More actions for dark_mode' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Copy to another environment' }))
     const dialog = await screen.findByRole('dialog', { name: 'Copy dark_mode to another environment' })
     const option = within(dialog).getByRole('option', { name: /production/i })
     expect(option).toBeDisabled()

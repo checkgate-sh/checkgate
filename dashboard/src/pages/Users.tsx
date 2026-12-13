@@ -29,21 +29,21 @@ import {
   ErrorBanner,
   Field,
   IconButton,
+  MENU_SEPARATOR,
   Loading,
   Notice,
   PageHeader,
   Pagination,
+  RowMenu,
   SecretReveal,
   Table,
   Td,
   Th,
-  formatDate,
-  formatDateTime,
   inputClass,
-  relativeTime,
-  selectClass,
   useConfirm,
+  selectClass,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 const PAGE = 50
@@ -151,7 +151,7 @@ function SessionsDialog({ user, onClose, onChanged }: {
                 </p>
                 <p className="text-xs text-gray-600">
                   {s.client_ip ?? 'Unknown address'} · {SIGN_IN_METHOD[s.auth_method] ?? 'Other sign-in'} · last active{' '}
-                  {relativeTime(s.last_seen_at)}
+                  <Timestamp value={s.last_seen_at} format="relative" />
                 </p>
               </div>
               <Button
@@ -567,44 +567,42 @@ export default function Users() {
               </Td>
               <Td className="hidden md:table-cell"><StatusBadge user={user} /></Td>
               {isAdmin && <Td className="hidden lg:table-cell">{user.active_sessions ?? 0}</Td>}
-              <Td className="hidden whitespace-nowrap lg:table-cell">{formatDate(user.created_at)}</Td>
+              <Td className="hidden whitespace-nowrap lg:table-cell"><Timestamp value={user.created_at} format="date" /></Td>
               {isAdmin && (
                 <Td>
-                  <div className="flex justify-end gap-0.5">
+                  <div className="flex items-center justify-end gap-0.5">
                     <IconButton label={`Access of ${user.name}`} icon={<Layers />} onClick={() => setAccessOf(user)} />
                     <IconButton label={`Sessions of ${user.name}`} icon={<MonitorSmartphone />} onClick={() => setSessionsOf(user)} />
-                    {!user.disabled_at && (
-                      <IconButton
-                        label={`Single sign-on invite for ${user.name}`}
-                        icon={<Link2 />}
-                        onClick={() => void createInvite(user)}
-                      />
-                    )}
-                    {user.role === 'admin' && (
-                      <IconButton
-                        label={`${user.emergency_access ? 'Remove emergency access from' : 'Give emergency access to'} ${user.name}`}
-                        icon={<LifeBuoy />}
-                        aria-pressed={Boolean(user.emergency_access)}
-                        className={user.emergency_access ? 'text-amber-800' : ''}
-                        onClick={() => void toggleEmergency(user)}
-                      />
-                    )}
-                    {user.disabled_at ? (
-                      <IconButton label={`Reactivate ${user.name}`} icon={<RotateCcw />} onClick={() => void handleEnable(user)} />
-                    ) : (
-                      <IconButton
-                        label={isMe(user) ? 'You cannot disable your own account' : `Disable ${user.name}`}
-                        icon={<Ban />}
-                        disabled={isMe(user)}
-                        onClick={() => void handleDisable(user)}
-                      />
-                    )}
-                    <IconButton
-                      label={isMe(user) ? 'You cannot remove your own account' : `Remove ${user.name}`}
-                      icon={<Trash2 />}
-                      tone="danger"
-                      disabled={isMe(user)}
-                      onClick={() => void handleRemove(user)}
+                    <RowMenu
+                      label={`More actions for ${user.name}`}
+                      items={[
+                        !user.disabled_at && {
+                          label: 'Single sign-on invite',
+                          icon: <Link2 />,
+                          onSelect: () => void createInvite(user),
+                        },
+                        user.role === 'admin' && {
+                          label: user.emergency_access ? 'Remove emergency access' : 'Give emergency access',
+                          icon: <LifeBuoy />,
+                          onSelect: () => void toggleEmergency(user),
+                        },
+                        MENU_SEPARATOR,
+                        user.disabled_at
+                          ? { label: 'Reactivate account', icon: <RotateCcw />, onSelect: () => void handleEnable(user) }
+                          : {
+                              label: isMe(user) ? 'You cannot disable your own account' : 'Disable account',
+                              icon: <Ban />,
+                              disabled: isMe(user),
+                              onSelect: () => void handleDisable(user),
+                            },
+                        {
+                          label: isMe(user) ? 'You cannot remove your own account' : 'Remove user',
+                          icon: <Trash2 />,
+                          tone: 'danger',
+                          disabled: isMe(user),
+                          onSelect: () => void handleRemove(user),
+                        },
+                      ]}
                     />
                   </div>
                 </Td>
@@ -673,7 +671,7 @@ export default function Users() {
             ) : (
               'Whoever opens it links their identity provider account to this Checkgate account. '
             )}
-            Send it to {link.user.email} through a channel you trust. It works once, until {formatDateTime(link.expires_at)}.
+            Send it to {link.user.email} through a channel you trust. It works once, until <Timestamp value={link.expires_at} />.
           </p>
         </SecretReveal>
       )}
