@@ -3329,7 +3329,7 @@ async fn shorter_retention_needs_a_second_administrator() {
     let (s, body) = put(&fx.admin, json!({ "retention_days": 45 })).await;
     assert_eq!(s, 202);
     let pinned_id = body["retention_request"]["id"].as_i64().unwrap();
-    let pinned = Server::spawn(
+    let mut pinned = Server::spawn(
         &fx.db_url,
         &fx.redis_url,
         &[("CHECKGATE_AUDIT_RETENTION_DAYS", Some("0"))],
@@ -3358,6 +3358,12 @@ async fn shorter_retention_needs_a_second_administrator() {
         request_outcome(&fx.db, pinned_id).await.0.as_deref(),
         Some("cancelled")
     );
+    // While the pinned instance runs, the unpinned one refuses changes too
+    // (review M8, F7); once it has stopped, they are allowed again.
+    let (s, body) = put(&fx.admin, json!({ "retention_days": 40 })).await;
+    assert_eq!((s, body["code"].as_str()), (409, Some("operator_managed")));
+    pinned.terminate();
+    assert!(pinned.wait_exit(Duration::from_secs(30)).await.is_some());
 
     // A single enabled administrator cannot shorten it: the operator does.
     sqlx::query("UPDATE users SET disabled_at = NOW() WHERE email = 'second@acme.test'")
@@ -4525,4 +4531,102 @@ async fn refused_audit_reads_are_recorded() {
             .await
             .unwrap();
     assert_eq!(project, None);
+}
+
+#[tokio::test]
+async fn replicas_with_different_retention_settings_neither_purge_nor_allow_changes() {
+    let Some(fx) = Fx::new(
+        "cg_audit_pin_mismatch",
+        &[
+            ("ANALYTICS_RETENTION_INTERVAL_SECS", Some("1")),
+            ("ANALYTICS_RETENTION_BATCH_SIZE", Some("100")),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let pins = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key LIKE 'audit_retention_pin:%' ORDER BY value",
+        )
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
+    };
+    // This instance records that it is not pinned.
+    let own = pins().await;
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert!(own[0].starts_with("none@"), "{own:?}");
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], true);
+
+    // A replica started with CHECKGATE_AUDIT_RETENTION_DAYS=0 (keep forever).
+    let mut other = Server::spawn(
+        &fx.db_url,
+        &fx.redis_url,
+        &[
+            ("RATE_LIMIT_AUTH_PER_MINUTE", Some("0")),
+            ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+            ("CHECKGATE_AUDIT_RETENTION_DAYS", Some("0")),
+        ],
+    )
+    .await;
+    let both = pins().await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.iter().any(|p| p.starts_with("forever@")), "{both:?}");
+
+    // The unpinned instance now refuses changes, like a pinned one.
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], false);
+    let r = fx
+        .admin
+        .put(fx.url("/api/audit/settings"))
+        .header("X-Checkgate-Request", "true")
+        .json(&json!({ "retention_days": 3650 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "operator_managed");
+
+    // A workspace period set earlier (by hand here), and old events: the
+    // unpinned instance would delete them, but the replicas disagree.
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('audit_retention_days', '30')")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    old_events(&fx.db, 50, 40).await;
+    let old = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE occurred_at < NOW() - interval '35 days'",
+        )
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+    };
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(old().await, 50, "no pass while the replicas disagree");
+    assert!(
+        fx.server
+            .log()
+            .contains("different CHECKGATE_AUDIT_RETENTION_DAYS"),
+        "the unpinned instance says why"
+    );
+
+    // The pinned replica stops (gracefully): its record goes, and the
+    // remaining instance applies the workspace period again.
+    other.terminate();
+    assert!(other.wait_exit(Duration::from_secs(30)).await.is_some());
+    assert_eq!(pins().await.len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while old().await > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no purge after the replica left"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (_, s) = get(&fx.admin, &fx.url("/api/audit/settings")).await;
+    assert_eq!(s["editable"], true);
 }

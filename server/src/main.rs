@@ -611,6 +611,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler = tokio::spawn(scheduler::run(app_state.clone(), shutdown.clone()));
     // Expired session cleanup (hourly, one instance at a time cluster-wide).
     let session_cleanup = tokio::spawn(sessions::run_cleanup(db.clone(), shutdown.clone()));
+    // This instance's CHECKGATE_AUDIT_RETENTION_DAYS, for the others to
+    // compare (recorded now, refreshed hourly, removed at shutdown).
+    if let Err(e) = audit_retention::record_pin(&db, audit_retention_config).await {
+        warn!(error = %e, "Could not record this instance's audit retention setting");
+    }
+    let retention_pin = tokio::spawn(audit_retention::run_pin_heartbeat(
+        db.clone(),
+        audit_retention_config,
+        shutdown.clone(),
+    ));
     // Analytics retention (multi-instance safe: one pass at a time cluster-wide).
     let retention = tokio::spawn(analytics_retention::run(
         db.clone(),
@@ -810,6 +820,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("scheduler", scheduler),
         ("analytics retention", retention),
         ("session cleanup", session_cleanup),
+        ("audit retention setting", retention_pin),
     ] {
         // Each was cancelled above and stops at its next await point.
         if tokio::time::timeout(Duration::from_secs(2), task)

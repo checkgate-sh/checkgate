@@ -848,9 +848,13 @@ pub async fn approve(
             )
         }
         Asked::Retention { days } => {
-            // The operator's variable pins the period on this instance; an
-            // approval must not write a value it would then ignore.
-            if crate::audit_retention::installed().operator.is_some() {
+            // The operator's variable pins the period on this instance, or
+            // on another running one (review M8, F7); an approval must not
+            // write a value it would then ignore.
+            if crate::audit_retention::is_operator_managed(&mut *tx)
+                .await
+                .map_err(internal("Failed to read the retention setting"))?
+            {
                 return Err(fail(
                     StatusCode::CONFLICT,
                     "The server operator sets the retention period (CHECKGATE_AUDIT_RETENTION_DAYS); it cannot be changed here.",

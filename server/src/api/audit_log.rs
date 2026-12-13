@@ -1463,6 +1463,9 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
         .await
         .map_err(internal("Failed to read the audit retention setting"))?;
     let admin = authz::is_workspace_admin(claims);
+    let managed = audit_retention::is_operator_managed(&state.db)
+        .await
+        .map_err(internal("Failed to read the audit retention setting"))?;
     // Administrators see a shorter period waiting for approval (M7).
     let pending = if admin {
         admin_grants::pending_retention(&state.db)
@@ -1478,7 +1481,7 @@ async fn settings_json(state: &AppState, claims: &SessionClaims) -> Result<Value
     Ok(json!({
         "retention_days": days,
         "source": source.as_str(),
-        "editable": admin && source != Source::Operator,
+        "editable": admin && source != Source::Operator && !managed,
         "reduction_needs_approval": true,
         "pending_reduction": pending,
         "min_days": MIN_WORKSPACE_DAYS,
@@ -1525,7 +1528,11 @@ async fn put_settings(
         "the audit retention period",
     )
     .await?;
-    if audit_retention::installed().operator.is_some() {
+    // This instance pinned, or another running one (review M8, F7).
+    if audit_retention::is_operator_managed(&state.db)
+        .await
+        .map_err(internal("Failed to read the retention setting"))?
+    {
         return Err(fail(
             StatusCode::CONFLICT,
             "The server operator sets the retention period (CHECKGATE_AUDIT_RETENTION_DAYS); it cannot be changed here.",
