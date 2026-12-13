@@ -3,7 +3,7 @@ import { RefreshCw, Wifi } from 'lucide-react'
 import { healthApi } from '../api'
 import type { ConnectedClient, EnvironmentHealth } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
-import { Badge, Button, Card, EmptyState, ErrorBanner, Loading, PageHeader, SectionCard, Table, Td, Th, codeClass } from '../components/ui'
+import { Badge, Button, Card, EmptyState, ErrorBanner, Loading, PageHeader, SectionCard, Table, Td, Th, codeClass, formatDateTime } from '../components/ui'
 
 const REFRESH_MS = 10_000
 
@@ -43,7 +43,8 @@ export function agoText(unixSecs: number, nowSecs: number): string {
 
 function Ago({ unixSecs }: { readonly unixSecs: number }) {
   const now = useSyncExternalStore(subscribeClock, () => clockNow)
-  return <time dateTime={new Date(unixSecs * 1000).toISOString()}>{agoText(unixSecs, now)}</time>
+  const iso = new Date(unixSecs * 1000).toISOString()
+  return <time dateTime={iso} title={`${formatDateTime(iso, { seconds: true })} (${iso})`}>{agoText(unixSecs, now)}</time>
 }
 
 export default function SdkHealth() {

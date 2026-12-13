@@ -27,7 +27,7 @@ import {
 } from '../components/ui'
 
 // ---------------------------------------------------------------------------
-// Colour options
+// Color options
 // ---------------------------------------------------------------------------
 
 const COLORS = [
@@ -153,8 +153,8 @@ function CreateEnvironmentDialog({ open, onClose }: { open: boolean; onClose: ()
           )}
         </Field>
         <fieldset>
-          <legend className={labelClass}>Colour</legend>
-          <div role="radiogroup" aria-label="Colour" className="mt-2 flex flex-wrap gap-2">
+          <legend className={labelClass}>Color</legend>
+          <div role="radiogroup" aria-label="Color" className="mt-2 flex flex-wrap gap-2">
             {COLORS.map(c => {
               const selected = color === c.value
               return (

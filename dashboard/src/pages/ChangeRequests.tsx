@@ -14,13 +14,13 @@ import {
   Loading,
   Notice,
   PageHeader,
-  formatDateTime,
   labelClass,
   selectClass,
   useConfirm,
   usePrompt,
   useToast,
   type Tone,
+  Timestamp,
 } from '../components/ui'
 
 const STATUS_LABEL: Record<ChangeRequestStatus, string> = {
@@ -187,7 +187,7 @@ export default function ChangeRequests() {
                         {cr.action === 'create' && <Badge tone="info">New flag</Badge>}
                       </div>
                       <p className="mt-1 text-xs text-gray-600">
-                        Requested by {cr.requested_by} · {formatDateTime(cr.created_at)}
+                        Requested by {cr.requested_by} · <Timestamp value={cr.created_at} />
                         {cr.reviewed_by && ` · reviewed by ${cr.reviewed_by}`}
                       </p>
                       {cr.reason && <p className="mt-1 text-sm text-red-800">Reason: {cr.reason}</p>}
