@@ -1477,8 +1477,25 @@ async fn recovery_and_invites_end_with_their_administrators() {
     .await
     .unwrap();
     assert_eq!(denied["code"], "requester_not_admin");
-    // Enabled again, Ben approves; the code works.
+    // The refusal cancelled the request (M8 review M1): its code stays void
+    // with Cal enabled again. Cal asks again; Ben approves; the code works.
     set_disabled(cal_id, false).await;
+    assert_eq!(
+        start(recovery.clone()).await,
+        (404, true),
+        "cancelled request"
+    );
+    let (s, body) = send(
+        &cal,
+        "POST",
+        &fx.url(&format!("/api/users/{ann_id}/sso-invites")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 202, "{body}");
+    let request_id = body["request_id"].as_i64().unwrap();
+    let recovery = code_of(body["url"].as_str().unwrap());
+    let approve = fx.url(&format!("/api/sso-recovery-requests/{request_id}/approve"));
     let (s, body) = send(&ben, "POST", &approve, None).await;
     assert_eq!(s, 204, "{body}");
     assert_eq!(start(recovery.clone()).await, (404, false));
@@ -1527,6 +1544,8 @@ async fn recovery_and_invites_end_with_their_administrators() {
     .fetch_one(&fx.db)
     .await
     .unwrap();
+    // Dee's invite and the current recovery link (asking again replaced the
+    // cancelled request's link).
     assert_eq!(details["sso_invites_deleted"], 2, "{details}");
     set_disabled(cal_id, false).await;
     assert_eq!(start(invite).await, (404, true));

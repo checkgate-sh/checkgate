@@ -91,6 +91,20 @@ fn fail_code(status: StatusCode, msg: &str, code: &str) -> ApiError {
 
 fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
     move |e| {
+        // A deadlock with a concurrent change (e.g. disabling an
+        // administrator while their request is approved): retryable, as in
+        // admin_grants (M8 review M2).
+        if e.as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "40P01")
+        {
+            warn!("{what}: deadlock with a concurrent change; answered 409");
+            return fail_code(
+                StatusCode::CONFLICT,
+                "Another change happened at the same time. Try again.",
+                "concurrent_change",
+            );
+        }
         error!(error = %e, "{what}");
         fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error.")
     }
@@ -1223,6 +1237,34 @@ pub(crate) async fn approve_recovery(
             by = claims.user_id,
             "Recovery approval refused: the requester is no longer an enabled administrator"
         );
+        // Closed here, not left pending (M8 review M1).
+        sqlx::query(
+            "UPDATE sso_recovery_requests SET outcome = 'cancelled', decided_at = NOW() \
+             WHERE id = $1 AND outcome IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to cancel the recovery request"))?;
+        audit::record(
+            &mut tx,
+            audit::Event {
+                action: Action::RecoveryReject,
+                outcome: Outcome::Success,
+                actor: &audit::Actor::system("approval"),
+                client: &client,
+                target_type: Some("user"),
+                target_id: Some(target.to_string()),
+                details: Some(
+                    serde_json::json!({ "request_id": id, "reason": "requester_not_admin" }),
+                ),
+            },
+        )
+        .await
+        .map_err(internal("Failed to audit the cancellation"))?;
+        tx.commit()
+            .await
+            .map_err(internal("Failed to commit the cancellation"))?;
         return Err(fail_code(
             StatusCode::CONFLICT,
             "Whoever asked for this recovery is no longer an enabled administrator. Reject it, and ask again if it is still needed.",

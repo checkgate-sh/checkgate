@@ -354,16 +354,17 @@ async fn administrator_grants_need_a_second_administrator() {
         (409, Some("requester_not_admin")),
         "{out}"
     );
+    // The refusal closed it (M8 review M1): nothing is left to reject, and
+    // it cannot be approved once the requester is an administrator again.
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM admin_grant_requests WHERE id = $1")
+            .bind(second)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("cancelled"));
     grant_admin(&url, admin_id).await;
     let admin = login(&a, ADMIN_EMAIL, ADMIN_PASSWORD).await;
-    request(
-        &admin,
-        "POST",
-        &a.url(&format!("/api/admin-grant-requests/{second}/reject")),
-        None,
-        204,
-    )
-    .await;
     assert_eq!(role_of(&db, dee).await.0, "viewer");
     let listed = request(
         &admin,

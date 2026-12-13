@@ -4117,14 +4117,16 @@ async fn disabling_a_person_withdraws_what_they_left_waiting() {
         .await
         .unwrap();
     assert_eq!(r.status(), 409, "requester disabled");
-    let denied: (String, Value) = sqlx::query_as(
+    // Recorded at workspace level (M8 review L2): a refusal never writes
+    // into a project's log on the caller's say-so.
+    let denied: (Option<String>, Value) = sqlx::query_as(
         "SELECT environment_id::text, details FROM audit_events \
           WHERE action = 'change_request.approve' AND outcome = 'denied'",
     )
     .fetch_one(&fx.db)
     .await
     .unwrap();
-    assert_eq!(denied.0, fx.prod);
+    assert_eq!(denied.0, None);
     assert_eq!(denied.1["status"], 409);
 
     // Reactivated: nothing revives (the request stays refused, no schedule).
@@ -4362,4 +4364,142 @@ async fn rollback_and_reupgrade_keep_the_audit_log_as_written() {
         keys.contains("before-rollback") && keys.contains("during-rollback"),
         "{keys:?}"
     );
+}
+
+/// M8 review M1: a disable skips rows an approval holds (SKIP LOCKED), so a
+/// request can survive it. The approval that then refuses closes it, and a
+/// reactivation withdraws whatever is still pending, so nothing revives.
+/// The skipped row is simulated by disabling the account directly.
+#[tokio::test]
+async fn a_request_a_disable_skipped_is_closed_and_never_revives() {
+    let Some(fx) = Fx::new("cg_audit_skipped_withdrawal", &[]).await else {
+        return;
+    };
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!(
+            "/api/projects/{}/environments/{}/require-approval",
+            fx.project, fx.prod
+        )),
+        Some(json!({ "require_approval": true })),
+        200,
+    )
+    .await;
+    fx.flag(&fx.prod, "gate").await;
+    fx.flag(&fx.prod, "gate2").await;
+    let eve = fx.user("eve@acme.test").await;
+    fx.member(&fx.project, eve, json!({ "role": "editor" }))
+        .await;
+    let eve_session = login(&fx.server, "eve@acme.test", PASSWORD).await;
+    let mut ids = Vec::new();
+    for key in ["gate", "gate2"] {
+        let cr = request(
+            &eve_session,
+            "PATCH",
+            &fx.url(&format!("/api/environments/{}/flags/{key}", fx.prod)),
+            Some(json!({ "description": "from eve" })),
+            202,
+        )
+        .await;
+        ids.push(cr["id"].as_i64().unwrap());
+    }
+    // Disabled without the route's withdrawal (as if it skipped the rows).
+    sqlx::query("UPDATE users SET disabled_at = NOW() WHERE id = $1")
+        .bind(eve)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let status_of = |id: i64| {
+        let db = fx.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM change_requests WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    // The approval refuses and closes the request.
+    let r = fx
+        .admin2
+        .post(fx.url(&format!(
+            "/api/environments/{}/change-requests/{}/approve",
+            fx.prod, ids[0]
+        )))
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(status_of(ids[0]).await, "rejected");
+    let (actor, reason): (String, Value) = sqlx::query_as(
+        "SELECT actor_type, details->'reason' FROM audit_events \
+         WHERE action = 'change_request.reject' AND target_id = $1",
+    )
+    .bind(ids[0].to_string())
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (actor.as_str(), reason),
+        ("system", json!("requester_stopped"))
+    );
+    // Reactivating withdraws the other one before the account is back.
+    assert_eq!(status_of(ids[1]).await, "pending");
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{eve}/enable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    assert_eq!(status_of(ids[1]).await, "rejected");
+    let r = fx
+        .admin2
+        .post(fx.url(&format!(
+            "/api/environments/{}/change-requests/{}/approve",
+            fx.prod, ids[1]
+        )))
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+
+    // The same for an administrator grant: the setup administrator asks to
+    // promote someone, is then disabled directly; the tenured second
+    // administrator's approval refuses and cancels the request.
+    let ann = fx.user("ann@acme.test").await;
+    let out = request(
+        &fx.admin,
+        "PATCH",
+        &fx.url(&format!("/api/users/{ann}")),
+        Some(json!({ "role": "admin" })),
+        202,
+    )
+    .await;
+    let grant = out["admin_grant_request"]["id"].as_i64().unwrap();
+    sqlx::query("UPDATE users SET disabled_at = NOW() WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let out = request(
+        &fx.admin2,
+        "POST",
+        &fx.url(&format!("/api/admin-grant-requests/{grant}/approve")),
+        None,
+        409,
+    )
+    .await;
+    assert_eq!(out["code"], "requester_not_admin");
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM admin_grant_requests WHERE id = $1")
+            .bind(grant)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("cancelled"));
 }

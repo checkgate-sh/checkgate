@@ -1096,6 +1096,35 @@ pub(crate) async fn approve(
         None => None,
     };
     if requester_role.as_deref() != Some("admin") {
+        // Closed here, not left pending (M8 review M1): a disable that raced
+        // this approval skipped the row it holds.
+        sqlx::query(
+            "UPDATE admin_grant_requests SET outcome = 'cancelled', decided_at = NOW() \
+             WHERE id = $1 AND outcome IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("Failed to cancel the request"))?;
+        let (target_type, target_id) = request.asked.audit_target();
+        audit::record(
+            &mut tx,
+            audit::Event {
+                action: Action::AdminGrantReject,
+                outcome: Outcome::Success,
+                actor: &audit::Actor::system("approval"),
+                client: &client,
+                target_type: Some(target_type),
+                target_id,
+                details: Some(json!({ "request_id": id, "kind": request.asked.kind_str(),
+                                      "reason": "requester_not_admin" })),
+            },
+        )
+        .await
+        .map_err(internal("Failed to audit the cancellation"))?;
+        tx.commit()
+            .await
+            .map_err(internal("Failed to commit the cancellation"))?;
         return Err(fail(
             StatusCode::CONFLICT,
             "Whoever asked for this is no longer an administrator. Reject it, and ask again if it is still needed.",

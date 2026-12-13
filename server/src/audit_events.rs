@@ -753,8 +753,9 @@ pub(crate) async fn record_attempt(db: &sqlx::PgPool, event: Event<'_>) {
 /// Records a refused sensitive operation (M8): outcome `denied` and the
 /// refusal's machine `code` (or its status) in `details`, written on its own
 /// connection because the caller's transaction rolls back. Only refusals
-/// (403, 409, 422) are recorded; not-found, validation of the request shape
-/// and server errors are not. `audit_events` has no foreign keys, so this
+/// (403, 409, 422) are recorded; not-found and server errors are not. Some
+/// refusals answer 422 (e.g. removing the last administrator), so a
+/// malformed request answered 422 by a wrapped handler is recorded too. `audit_events` has no foreign keys, so this
 /// insert never waits on a row the refused transaction still locks.
 pub(crate) async fn record_refusal(
     db: &sqlx::PgPool,
