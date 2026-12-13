@@ -88,7 +88,8 @@ Giving emergency access needs a **second administrator's approval**
 In a workspace with a single administrator, nobody can approve: the server
 operator starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, the
 administrator gives themselves emergency access (or adds a second
-administrator), and the operator removes the variable. Requiring single
+administrator), and the operator removes the variable. The bootstrap works
+once per workspace (see [Self-hosting](/self-hosting)). Requiring single
 sign-on needs a usable emergency administrator, so plan this step first.
 
 ## Sensitive changes need a recent sign-in

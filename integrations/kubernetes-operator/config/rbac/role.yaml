@@ -17,8 +17,6 @@ rules:
   resources:
   - featureflags
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch

@@ -495,9 +495,10 @@ async fn dashboard_files_get_security_headers() {
         assert_eq!(h["x-content-type-options"], "nosniff", "{path}");
         assert_eq!(h["x-frame-options"], "DENY", "{path}");
         let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("font-src 'self';"), "{path}: dashboard CSP");
         assert!(
-            csp.contains("https://fonts.googleapis.com"),
-            "{path}: dashboard CSP"
+            !csp.contains("googleapis") && !csp.contains("gstatic"),
+            "{path}: no third-party font origin (fonts are self-hosted)"
         );
         assert!(csp.contains("frame-ancestors 'none'"), "{path}");
     }
@@ -509,8 +510,8 @@ async fn dashboard_files_get_security_headers() {
         .unwrap()
         .to_string();
     assert!(
-        !csp.contains("fonts.googleapis.com"),
-        "API responses keep the strict policy"
+        !csp.contains("font-src") && !csp.contains("frame-ancestors"),
+        "API responses keep their own policy"
     );
 }
 

@@ -79,12 +79,12 @@ pub async fn security_headers(req: Request<Body>, next: Next) -> Response {
     response
 }
 
-/// The dashboard's policy: the API policy plus the web fonts its
-/// `index.html` loads, and no framing or foreign form targets.
+/// The dashboard's policy: the API policy plus its self-hosted fonts (no
+/// third-party origin since M8: the dashboard works air-gapped), and no
+/// framing or foreign form targets.
 const DASHBOARD_CSP: &str = "default-src 'self'; script-src 'self'; \
-    style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
-    font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; \
-    frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; \
+    connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /// Paths served by the dashboard fallback rather than an API route. The
 /// dashboard has client-side routes such as `/flags`, so only the exact API
@@ -240,7 +240,7 @@ pub fn admin_write_router() -> Router<AppState> {
         .route("/sso/policy", put(crate::identity::policy::put_policy))
         .route(
             "/users/{id}/emergency-access",
-            put(crate::identity::policy::set_emergency),
+            put(crate::identity::policy::set_emergency_route),
         )
         .route(
             "/users/{id}/sso-invites",
@@ -260,7 +260,7 @@ pub fn admin_write_router() -> Router<AppState> {
         )
         .route(
             "/sso-recovery-requests/{id}/approve",
-            post(crate::identity::policy::approve_recovery),
+            post(crate::identity::policy::approve_recovery_route),
         )
         .route(
             "/sso-recovery-requests/{id}/reject",
@@ -268,7 +268,7 @@ pub fn admin_write_router() -> Router<AppState> {
         )
         .route(
             "/admin-grant-requests/{id}/approve",
-            post(crate::identity::admin_grants::approve),
+            post(crate::identity::admin_grants::approve_route),
         )
         .route(
             "/admin-grant-requests/{id}/reject",

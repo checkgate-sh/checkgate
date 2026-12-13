@@ -14,10 +14,10 @@ import {
   Loading,
   PageHeader,
   Pagination,
-  formatDateTime,
   inputClass,
   labelClass,
   type Tone,
+  Timestamp,
 } from '../components/ui'
 
 const ACTIONS: Record<AuditEntry['action'], { label: string; tone: Tone; icon: typeof Plus }> = {
@@ -191,7 +191,7 @@ export default function AuditLog() {
                     </div>
                     <div className="shrink-0 text-xs text-gray-600 sm:text-right">
                       <p className="font-medium text-gray-800">{entry.actor_email ?? 'An SDK key or automation'}</p>
-                      <p className="mt-0.5 tabular-nums">{formatDateTime(entry.created_at)}</p>
+                      <p className="mt-0.5 tabular-nums"><Timestamp value={entry.created_at} /></p>
                     </div>
                   </li>
                 )

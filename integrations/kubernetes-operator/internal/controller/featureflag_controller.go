@@ -5,14 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -65,12 +72,106 @@ type FeatureFlagReconciler struct {
 	// FeatureFlag could otherwise send any Secret in the cluster to a server
 	// of their choosing.
 	AllowCrossNamespaceSecrets bool
+	// AllowUnlabelledSecrets lets a FeatureFlag use a token Secret that does
+	// not carry the TokenSecretLabel label (the 0.2.x behaviour). Off by
+	// default: only Secrets labelled as Checkgate tokens are ever sent, so a
+	// FeatureFlag cannot send an unrelated Secret of its namespace anywhere.
+	AllowUnlabelledSecrets bool
+	// AllowedServers, when not empty, lists the only Checkgate servers
+	// (scheme://host[:port], see ParseAllowedServers) a token is sent to.
+	AllowedServers []string
+	// APIReader, when set, tells a token Secret the label-filtered cache
+	// cannot see apart from a missing one, by reading only its metadata (so
+	// the value of an unlabelled Secret is never read).
+	APIReader client.Reader
 }
 
-// errSecretNotAllowed refuses a token Secret in another namespace.
-var errSecretNotAllowed = errors.New("cross-namespace token Secret refused")
+// TokenSecretLabel marks a Secret as a Checkgate token the operator may use
+// (value "true"). Only such Secrets are cached and sent, unless the operator
+// runs with --require-token-label=false.
+const TokenSecretLabel = "checkgate.sh/operator-token"
 
-// +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;create;update;patch;delete
+// Ready reasons of a FeatureFlag the operator refuses to act for. These are
+// configuration problems only a person can fix: no backoff loop, nothing is
+// sent to Checkgate.
+const (
+	reasonSecretNotAllowed  = "SecretNotAllowed"
+	reasonSecretNotLabelled = "SecretNotLabelled"
+	reasonServerNotAllowed  = "ServerNotAllowed"
+	// reasonCredentialRejected: Checkgate answered 401 or 403. Such a
+	// FeatureFlag cannot manage its flag, so it never outranks another one
+	// for it (conflicts.go).
+	reasonCredentialRejected = "CredentialRejected"
+)
+
+// refusal is a configuration problem that stops the operator from using a
+// FeatureFlag's token at all.
+type refusal struct {
+	reason, msg string
+}
+
+func (e *refusal) Error() string { return e.msg }
+
+// CacheOptions returns the manager's cache options. With requireTokenLabel,
+// the Secret informer only holds Secrets labelled TokenSecretLabel=true:
+// other Secrets never enter the operator's memory, and a FeatureFlag naming
+// one sees it as missing.
+func CacheOptions(requireTokenLabel bool) cache.Options {
+	if !requireTokenLabel {
+		return cache.Options{}
+	}
+	return cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Label: tokenSecretSelector()},
+		},
+	}
+}
+
+func tokenSecretSelector() labels.Selector {
+	return labels.SelectorFromSet(labels.Set{TokenSecretLabel: "true"})
+}
+
+// ParseAllowedServers parses a comma-separated allow-list of Checkgate
+// servers (scheme://host[:port]; no path, query or credentials). Empty
+// entries are ignored; an empty list allows any server.
+func ParseAllowedServers(list string) ([]string, error) {
+	var out []string
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		u, err := url.Parse(entry)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("allowed server %q is not scheme://host[:port] with scheme http or https", entry)
+		}
+		if u.User != nil || strings.TrimRight(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("allowed server %q must be scheme://host[:port] only (no credentials, path, query or fragment)", entry)
+		}
+		out = append(out, serverOrigin(u))
+	}
+	return out, nil
+}
+
+// serverOrigin is u's scheme://host[:port], case-folded, without the
+// scheme's default port.
+func serverOrigin(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=flags.checkgate.io,resources=featureflags/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
@@ -130,9 +231,10 @@ func (r *FeatureFlagReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	if errors.Is(err, errSecretNotAllowed) {
+	var ref *refusal
+	if errors.As(err, &ref) {
 		// A configuration problem only a person can fix: no backoff loop.
-		return r.markWaitingFor(ctx, &ff, "SecretNotAllowed", err.Error(), r.resyncInterval())
+		return r.markWaitingFor(ctx, &ff, ref.reason, ref.msg, r.resyncInterval())
 	}
 	if err != nil {
 		return r.markFailed(ctx, &ff, "ClientError", err)
@@ -230,27 +332,87 @@ func (r *FeatureFlagReconciler) secretAllowed(ff *flagsv1alpha1.FeatureFlag) boo
 	return r.AllowCrossNamespaceSecrets || secretNamespace(ff) == ff.Namespace
 }
 
-// buildClient resolves the token Secret and constructs a Checkgate client.
-func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, error) {
+// preflight refuses ff before its token Secret is read: a Secret in another
+// namespace (see AllowCrossNamespaceSecrets) or a server outside
+// AllowedServers.
+func (r *FeatureFlagReconciler) preflight(ff *flagsv1alpha1.FeatureFlag) error {
+	if !r.secretAllowed(ff) {
+		ns := secretNamespace(ff)
+		return &refusal{reasonSecretNotAllowed, fmt.Sprintf("cross-namespace token Secret refused: spec.server.tokenSecretRef.namespace is %q, not the FeatureFlag's namespace %q; "+
+			"put the token Secret in %q, or run the operator with --allow-cross-namespace-secrets",
+			ns, ff.Namespace, ff.Namespace)}
+	}
+	if len(r.AllowedServers) > 0 {
+		origin := ""
+		if u, err := url.Parse(ff.Spec.Server.URL); err == nil && u.Host != "" {
+			origin = serverOrigin(u)
+		}
+		if origin == "" || !slices.Contains(r.AllowedServers, origin) {
+			return &refusal{reasonServerNotAllowed, fmt.Sprintf("server %q is not in the operator's --allowed-server-urls (%s); the token is not sent",
+				redactURL(ff.Spec.Server.URL), strings.Join(r.AllowedServers, ", "))}
+		}
+	}
+	return nil
+}
+
+// redactURL drops credentials, query and fragment from a URL before it is
+// shown in status.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<unparseable URL>"
+	}
+	u.User, u.RawQuery, u.Fragment = nil, "", ""
+	return u.String()
+}
+
+// readToken reads ff's token from its Secret through the (cached) client.
+// A Secret without TokenSecretLabel is refused unless AllowUnlabelledSecrets.
+func (r *FeatureFlagReconciler) readToken(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (string, error) {
 	ref := ff.Spec.Server.TokenSecretRef
 	ns := secretNamespace(ff)
-	if !r.secretAllowed(ff) {
-		return nil, fmt.Errorf("%w: spec.server.tokenSecretRef.namespace is %q, not the FeatureFlag's namespace %q; "+
-			"put the token Secret in %q, or run the operator with --allow-cross-namespace-secrets",
-			errSecretNotAllowed, ns, ff.Namespace, ff.Namespace)
-	}
 	secretKey := ref.Key
 	if secretKey == "" {
 		secretKey = "token"
 	}
-
 	var secret corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &secret); err != nil {
-		return nil, fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
+		return "", fmt.Errorf("reading token secret %s/%s: %w", ns, ref.Name, err)
+	}
+	if !r.AllowUnlabelledSecrets && !tokenSecretSelector().Matches(labels.Set(secret.Labels)) {
+		return "", notLabelled(ns, ref.Name)
 	}
 	raw, ok := secret.Data[secretKey]
 	if !ok || len(raw) == 0 {
-		return nil, fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
+		return "", fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
+	}
+	return string(raw), nil
+}
+
+func notLabelled(ns, name string) error {
+	return &refusal{reasonSecretNotLabelled, fmt.Sprintf("token Secret %s/%s is not labelled %s=true; label it to let the operator use it "+
+		"(kubectl label secret -n %s %s %s=true), or run the operator with --require-token-label=false",
+		ns, name, TokenSecretLabel, ns, name, TokenSecretLabel)}
+}
+
+// buildClient resolves the token Secret and constructs a Checkgate client.
+func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (FlagAPI, error) {
+	if err := r.preflight(ff); err != nil {
+		return nil, err
+	}
+	token, err := r.readToken(ctx, ff)
+	if err != nil {
+		// The label-filtered cache cannot see an unlabelled Secret: say so
+		// rather than report it missing.
+		if apierrors.IsNotFound(err) && !r.AllowUnlabelledSecrets && r.APIReader != nil {
+			ns, name := secretNamespace(ff), ff.Spec.Server.TokenSecretRef.Name
+			meta := &metav1.PartialObjectMetadata{}
+			meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+			if gerr := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, meta); gerr == nil {
+				return nil, notLabelled(ns, name)
+			}
+		}
+		return nil, err
 	}
 
 	factory := r.NewClient
@@ -259,7 +421,7 @@ func (r *FeatureFlagReconciler) buildClient(ctx context.Context, ff *flagsv1alph
 			return checkgate.NewClient(baseURL, token, checkgate.WithUserAgent("checkgate-operator"))
 		}
 	}
-	return factory(ff.Spec.Server.URL, string(raw))
+	return factory(ff.Spec.Server.URL, token)
 }
 
 func (r *FeatureFlagReconciler) markSynced(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (ctrl.Result, error) {
@@ -299,17 +461,30 @@ func (r *FeatureFlagReconciler) pendingPollInterval() time.Duration {
 
 func (r *FeatureFlagReconciler) markFailed(ctx context.Context, ff *flagsv1alpha1.FeatureFlag, reason string, cause error) (ctrl.Result, error) {
 	ff.Status.Synced = false
+	if credentialRejected(cause) {
+		// The token cannot manage the flag: another FeatureFlag for it may
+		// (conflicts.go). Recorded for this generation of the spec.
+		reason = reasonCredentialRejected
+	}
 	meta.SetStatusCondition(&ff.Status.Conditions, metav1.Condition{
-		Type:    "Ready",
-		Status:  metav1.ConditionFalse,
-		Reason:  reason,
-		Message: cause.Error(),
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            cause.Error(),
+		ObservedGeneration: ff.Generation,
 	})
 	if err := r.Status().Update(ctx, ff); err != nil {
 		return ctrl.Result{}, err
 	}
 	// Surface the error to controller-runtime so it backs off and retries.
 	return ctrl.Result{}, cause
+}
+
+// credentialRejected reports whether Checkgate refused the token (401 or 403).
+func credentialRejected(err error) bool {
+	var apiErr *checkgate.APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
 }
 
 // specToFlag maps a FeatureFlagSpec to a Checkgate API flag.

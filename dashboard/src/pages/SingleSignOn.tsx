@@ -26,13 +26,12 @@ import {
   Notice,
   SectionCard,
   codeClass,
-  formatDate,
-  formatDateTime,
   inputClass,
   labelClass,
   selectClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 import { ClaimPreview, CompatibilityBadge, PRESET_GUIDE, PresetCards } from './SsoAdmin'
 
@@ -45,7 +44,7 @@ export function ssoErrorMessage(code: string | null): string | null {
     case 'expired':
       return 'Your sign-in took too long or was started in another tab. Please try again.'
     case 'cancelled':
-      return 'Sign-in was cancelled at the identity provider.'
+      return 'Sign-in was canceled at the identity provider.'
     case 'provider_error':
       return 'The identity provider could not complete the sign-in. Try again, or ask a workspace administrator.'
     case 'unavailable':
@@ -210,8 +209,8 @@ export function LinkedIdentitiesSection() {
                         {!i.provider_enabled && <Badge tone="warning">Turned off by an administrator</Badge>}
                       </p>
                       <p className="mt-0.5 text-sm text-gray-600">
-                        {i.email_at_link ?? 'No email shared'} · linked {formatDate(i.linked_at)}
-                        {i.last_login_at ? ` · last used ${formatDateTime(i.last_login_at)}` : ' · not used yet'}
+                        {i.email_at_link ?? 'No email shared'} · linked <Timestamp value={i.linked_at} format="date" />
+                        {i.last_login_at ? <> · last used <Timestamp value={i.last_login_at} /></> : ' · not used yet'}
                       </p>
                     </div>
                     <Button
@@ -767,7 +766,7 @@ export function SingleSignOnSection() {
                     <CompatibilityBadge c={p.compatibility} />
                     {p.verified ? (
                       <Badge tone="success" title="A test sign-in succeeded since the last change.">
-                        Test sign-in passed{p.verified_at ? ` ${formatDateTime(p.verified_at)}` : ''}
+                        Test sign-in passed{p.verified_at ? <> <Timestamp value={p.verified_at} /></> : ''}
                       </Badge>
                     ) : (
                       <Badge tone="warning" title="Run a test sign-in before relying on it or requiring single sign-on.">

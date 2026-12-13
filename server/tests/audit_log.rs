@@ -527,6 +527,10 @@ const NOT_ROUTED: &[(&str, &str)] = &[
         "startup with CHECKGATE_SSO_RECOVERY (oidc_m2.rs)",
     ),
     (
+        "admin.admin_grant.bootstrap_rearm",
+        "startup with CHECKGATE_ADMIN_BOOTSTRAP_REARM (audit_log.rs)",
+    ),
+    (
         "admin.idp.test_sign_in",
         "GET /api/auth/oidc/{slug}/callback (oidc_m2.rs)",
     ),
@@ -3848,8 +3852,9 @@ async fn bootstrap_applies_only_while_one_administrator_is_enabled() {
         "{}",
         server.log()
     );
-    // The hazard the docs describe: back to one enabled administrator, the
-    // path opens again. Disabling an administrator needs no second one.
+    // M8 (review F6): back to one enabled administrator, the path does NOT
+    // reopen. Disabling an administrator needs no second one, so before M8 a
+    // single administrator could reopen it alone.
     let admin = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
     request(
         &admin,
@@ -3864,21 +3869,349 @@ async fn bootstrap_applies_only_while_one_administrator_is_enabled() {
         "PATCH",
         &server.url(&format!("/api/users/{bo}")),
         Some(json!({ "role": "admin" })),
-        200,
+        409,
     )
     .await;
-    assert_eq!(
-        out["bootstrap"], true,
-        "documented: remove the variable once a second administrator exists"
-    );
+    assert_eq!(out["code"], "bootstrap_consumed", "{out}");
     let db = sqlx::PgPool::connect(&db_url).await.unwrap();
-    let uses: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_events WHERE action = 'admin.admin_grant.bootstrap'",
+    let count = |action: &'static str, outcome: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_events WHERE action = $1 AND outcome = $2",
+            )
+            .bind(action)
+            .bind(outcome)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count("admin.admin_grant.bootstrap", "success").await, 1);
+    // The refusal is audited, with its code.
+    let refused: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE action = 'admin.user.role.update' \
+         AND outcome = 'denied' ORDER BY id DESC LIMIT 1",
     )
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(uses, 2, "every use audited");
+    assert_eq!(refused["code"], "bootstrap_consumed");
+
+    // The operator re-arms it, deliberately: once per value, audited.
+    let rearm = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        (
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM",
+            Some("incident-2026-12-13"),
+        ),
+    ];
+    let server = server.restart(&db_url, &env.redis_url, &rearm).await;
+    assert!(
+        server
+            .log()
+            .contains("CHECKGATE_ADMIN_BOOTSTRAP_REARM applied"),
+        "{}",
+        server.log()
+    );
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "success").await,
+        1
+    );
+    let admin = login(&server, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let out = request(
+        &admin,
+        "PATCH",
+        &server.url(&format!("/api/users/{bo}")),
+        Some(json!({ "role": "admin" })),
+        200,
+    )
+    .await;
+    assert_eq!(out["bootstrap"], true);
+    assert_eq!(count("admin.admin_grant.bootstrap", "success").await, 2);
+    // Restarted with the same value: nothing re-arms, the bootstrap stays
+    // consumed (a variable left set is not a standing door).
+    let server = server.restart(&db_url, &env.redis_url, &rearm).await;
+    assert!(server.log().contains("already applied"), "{}", server.log());
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "success").await,
+        1
+    );
+    // A new value while two administrators are enabled is refused, audited.
+    let other = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        ("CHECKGATE_ADMIN_BOOTSTRAP_REARM", Some("another-value")),
+    ];
+    let server = server.restart(&db_url, &env.redis_url, &other).await;
+    assert!(
+        server
+            .log()
+            .contains("CHECKGATE_ADMIN_BOOTSTRAP_REARM refused"),
+        "{}",
+        server.log()
+    );
+    assert_eq!(
+        count("admin.admin_grant.bootstrap_rearm", "denied").await,
+        1
+    );
+    let (consumed, reason): (bool, Option<String>) =
+        sqlx::query_as("SELECT consumed_at IS NOT NULL, consumed_reason FROM admin_bootstrap")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(consumed);
+    assert_eq!(reason.as_deref(), Some("bootstrap"));
+    drop(server);
+}
+
+#[tokio::test]
+async fn concurrent_bootstraps_apply_once() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let db_url = env.fresh_database("cg_audit_bootstrap_race").await;
+    let vars = [
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
+        ("RATE_LIMIT_API_PER_MINUTE", Some("0")),
+    ];
+    let server = Server::spawn(&db_url, &env.redis_url, &vars).await;
+    let (admin, _, _) = complete_setup(&server).await;
+    let mut ids = Vec::new();
+    for name in ["ann", "bo", "cy", "di"] {
+        ids.push(
+            request(
+                &admin,
+                "POST",
+                &server.url("/api/users"),
+                Some(json!({ "name": name, "email": format!("{name}@acme.test"),
+                             "role": "viewer", "password": PASSWORD })),
+                200,
+            )
+            .await["id"]
+                .as_i64()
+                .unwrap(),
+        );
+    }
+    // Four promotions at once from the only administrator: before M8 the
+    // live count was not locked and several could pass; now one bootstraps
+    // and the others either file a request (a second administrator now
+    // exists) or are refused.
+    let calls = ids.iter().map(|id| {
+        let admin = admin.clone();
+        let url = server.url(&format!("/api/users/{id}"));
+        async move {
+            admin
+                .patch(url)
+                .header("X-Checkgate-Request", "true")
+                .json(&json!({ "role": "admin" }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    });
+    let statuses = futures_util::future::join_all(calls).await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    let db = sqlx::PgPool::connect(&db_url).await.unwrap();
+    let admins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(admins, 2, "{statuses:?}");
+}
+
+#[tokio::test]
+async fn disabling_a_person_withdraws_what_they_left_waiting() {
+    let Some(fx) = Fx::new("cg_audit_person_incident", &[]).await else {
+        return;
+    };
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!(
+            "/api/projects/{}/environments/{}/require-approval",
+            fx.project, fx.prod
+        )),
+        Some(json!({ "require_approval": true })),
+        200,
+    )
+    .await;
+    fx.flag(&fx.prod, "gate").await;
+    fx.flag(&fx.env, "timed").await;
+    let eve = fx.user("eve@acme.test").await;
+    fx.member(&fx.project, eve, json!({ "role": "editor" }))
+        .await;
+    let eve_session = login(&fx.server, "eve@acme.test", PASSWORD).await;
+    let cr = request(
+        &eve_session,
+        "PATCH",
+        &fx.url(&format!("/api/environments/{}/flags/gate", fx.prod)),
+        Some(json!({ "description": "from eve" })),
+        202,
+    )
+    .await;
+    let cr_id = cr["id"].as_i64().unwrap();
+    request(
+        &eve_session,
+        "POST",
+        &fx.url(&format!(
+            "/api/environments/{}/flags/timed/scheduled-changes",
+            fx.env
+        )),
+        Some(
+            json!({ "scheduled_at": "2099-01-01T00:00:00Z", "patch": { "description": "later" } }),
+        ),
+        200,
+    )
+    .await;
+
+    // Disabled during an incident: what she left waiting is withdrawn.
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{eve}/disable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, reason FROM change_requests WHERE id = $1")
+            .bind(cr_id)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "rejected");
+    assert!(reason.unwrap().contains("disabled"));
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE executed_at IS NULL")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+    let (reason, by, disable): (Value, Value, Value) = sqlx::query_as(
+        "SELECT r.details->'reason', r.details->'requested_by_user', d.details \
+           FROM audit_events r, audit_events d \
+          WHERE r.action = 'change_request.reject' AND d.action = 'admin.user.disable'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(reason, json!("user_disabled"));
+    assert_eq!(by, json!(eve));
+    assert_eq!(disable["change_requests_withdrawn"], 1);
+    assert_eq!(disable["scheduled_changes_cancelled"], 1);
+
+    // A request left pending from an older state is refused at approval;
+    // the refusal is audited.
+    sqlx::query("UPDATE change_requests SET status = 'pending', reason = NULL WHERE id = $1")
+        .bind(cr_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let approve = fx.url(&format!(
+        "/api/environments/{}/change-requests/{cr_id}/approve",
+        fx.prod
+    ));
+    let r = fx
+        .admin2
+        .post(&approve)
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "requester disabled");
+    let denied: (String, Value) = sqlx::query_as(
+        "SELECT environment_id::text, details FROM audit_events \
+          WHERE action = 'change_request.approve' AND outcome = 'denied'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(denied.0, fx.prod);
+    assert_eq!(denied.1["status"], 409);
+
+    // Reactivated: nothing revives (the request stays refused, no schedule).
+    request(
+        &fx.admin,
+        "POST",
+        &fx.url(&format!("/api/users/{eve}/enable")),
+        Some(json!({})),
+        200,
+    )
+    .await;
+    sqlx::query("UPDATE change_requests SET status = 'rejected' WHERE id = $1")
+        .bind(cr_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE executed_at IS NULL")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+
+    // A schedule of a deleted author (one that raced the delete, or was
+    // written by an older binary) is cancelled by the scheduler, never
+    // retried forever.
+    request(
+        &fx.admin,
+        "DELETE",
+        &fx.url(&format!("/api/users/{eve}")),
+        None,
+        204,
+    )
+    .await;
+    let raced: String = sqlx::query_scalar(
+        "INSERT INTO scheduled_changes (environment_id, flag_key, scheduled_at, patch, created_by_user_id) \
+         VALUES ($1::uuid, 'timed', NOW() - interval '1 minute', '{\"description\": \"raced\"}', $2) \
+         RETURNING id::text",
+    )
+    .bind(&fx.env)
+    .bind(eve)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    let mut cancelled = false;
+    for _ in 0..90 {
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_changes WHERE id = $1::uuid")
+                .bind(&raced)
+                .fetch_one(&fx.db)
+                .await
+                .unwrap();
+        if left == 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(cancelled, "the scheduler cancels it within its 60 s tick");
+    let reason: Value = sqlx::query_scalar(
+        "SELECT details->'reason' FROM audit_events \
+         WHERE action = 'schedule.delete' AND target_id = $1",
+    )
+    .bind(&raced)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(reason, json!("author_deleted"));
+    let flag = request(
+        &fx.admin,
+        "GET",
+        &fx.url(&format!("/api/environments/{}/flags/timed", fx.env)),
+        None,
+        200,
+    )
+    .await;
+    assert_ne!(flag["description"], "raced");
 }
 
 // ---------------------------------------------------------------------------

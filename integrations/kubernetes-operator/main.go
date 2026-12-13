@@ -28,13 +28,19 @@ func init() {
 
 func main() {
 	var metricsAddr, probeAddr string
-	var enableLeaderElection, allowCrossNamespaceSecrets bool
+	var enableLeaderElection, allowCrossNamespaceSecrets, requireTokenLabel bool
+	var allowedServerURLs string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller-manager.")
 	flag.BoolVar(&allowCrossNamespaceSecrets, "allow-cross-namespace-secrets", false,
 		"Let a FeatureFlag use a token Secret from another namespace (spec.server.tokenSecretRef.namespace). "+
 			"Only for clusters where everyone who can create FeatureFlags may read those Secrets.")
+	flag.BoolVar(&requireTokenLabel, "require-token-label", true,
+		"Only use token Secrets labelled "+controller.TokenSecretLabel+"=true, and cache no other Secrets. "+
+			"Set to false for the 0.2.x behaviour (any Secret the FeatureFlag names).")
+	flag.StringVar(&allowedServerURLs, "allowed-server-urls", "",
+		"Comma-separated Checkgate servers (scheme://host[:port]) tokens may be sent to. Empty: any server.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -42,8 +48,21 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog := ctrl.Log.WithName("setup")
 
+	allowedServers, err := controller.ParseAllowedServers(allowedServerURLs)
+	if err != nil {
+		setupLog.Error(err, "invalid --allowed-server-urls")
+		os.Exit(1)
+	}
+	if !requireTokenLabel {
+		setupLog.Info("--require-token-label=false: any Secret a FeatureFlag names may be sent as its token")
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		// With the token label required, only labelled Secrets are cached
+		// (the ClusterRole still needs list/watch on Secrets for the
+		// informer, but unlabelled ones never reach the operator).
+		Cache:                  controller.CacheOptions(requireTokenLabel),
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -58,6 +77,9 @@ func main() {
 		Client:                     mgr.GetClient(),
 		Scheme:                     mgr.GetScheme(),
 		AllowCrossNamespaceSecrets: allowCrossNamespaceSecrets,
+		AllowUnlabelledSecrets:     !requireTokenLabel,
+		AllowedServers:             allowedServers,
+		APIReader:                  mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FeatureFlag")
 		os.Exit(1)

@@ -251,7 +251,7 @@ function CreateDialog({
         <ErrorBanner message={err} />
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="Name">
-            {p => <input {...p} className={inputClass} value={name} onChange={e => updateName(e.target.value)} placeholder="Checkout button colour" />}
+            {p => <input {...p} className={inputClass} value={name} onChange={e => updateName(e.target.value)} placeholder="Checkout button color" />}
           </Field>
           <Field label="Key">
             {p => (
@@ -263,7 +263,7 @@ function CreateDialog({
                   setKeyTouched(true)
                   setKey(e.target.value)
                 }}
-                placeholder="checkout-button-colour"
+                placeholder="checkout-button-color"
               />
             )}
           </Field>
