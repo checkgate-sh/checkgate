@@ -5,7 +5,7 @@ use crate::sessions::{self, ClientInfo, RevokeReason};
 use crate::state::AppState;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -59,14 +59,57 @@ pub struct CreateUserRequest {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Optional paging for `GET /api/users` (M7, [`super::listing`]): `q`
+/// matches name or email; without `limit` every account is listed, as
+/// before. A paged answer carries `X-Total-Count`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListUsersQuery {
+    q: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
 pub async fn list_users(
     State(state): State<AppState>,
     jar: AuthContext,
-) -> Result<Json<Vec<UserInfo>>, StatusCode> {
+    Query(params): Query<ListUsersQuery>,
+) -> Response {
+    list_users_page(&state, &jar, &params)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn list_users_page(
+    state: &AppState,
+    jar: &AuthContext,
+    params: &ListUsersQuery,
+) -> Result<Response, StatusCode> {
     // Only workspace admins — editors/viewers cannot enumerate all workspace accounts.
-    if get_session_claims(&jar).is_none_or(|claims| !crate::authz::is_workspace_admin(&claims)) {
+    if get_session_claims(jar).is_none_or(|claims| !crate::authz::is_workspace_admin(&claims)) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let page = match super::listing::Page::parse(params.q.as_deref(), params.limit, params.offset) {
+        Ok(page) => page,
+        Err(msg) => return Ok(super::listing::bad_page(msg).into_response()),
+    };
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to list users");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let total: Option<i64> = if page.paged() {
+        Some(
+            sqlx::query_scalar(
+                "SELECT count(*) FROM users u \
+                 WHERE $1::text IS NULL OR u.name ILIKE $1 OR u.email ILIKE $1",
+            )
+            .bind(page.pattern.as_deref())
+            .fetch_one(&state.db)
+            .await
+            .map_err(failed)?,
+        )
+    } else {
+        None
+    };
 
     let rows = sqlx::query(
         "SELECT u.id, u.name, u.email, u.role, u.created_at, u.disabled_at, \
@@ -77,14 +120,16 @@ pub async fn list_users(
                 ) AS active_sessions, u.emergency_access, \
                 (SELECT count(*) FROM user_identities i JOIN identity_providers p \
                    ON p.id = i.provider_id WHERE i.user_id = u.id AND p.enabled) AS sso_identities \
-         FROM users u ORDER BY u.created_at ASC",
+         FROM users u \
+         WHERE $1::text IS NULL OR u.name ILIKE $1 OR u.email ILIKE $1 \
+         ORDER BY u.created_at ASC, u.id ASC LIMIT $2 OFFSET $3",
     )
+    .bind(page.pattern.as_deref())
+    .bind(page.limit)
+    .bind(page.offset)
     .fetch_all(&state.db)
     .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to list users");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(failed)?;
 
     let users = rows
         .iter()
@@ -111,9 +156,12 @@ pub async fn list_users(
                 sso_identities: row.get("sso_identities"),
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
 
-    Ok(Json(users))
+    Ok(match total {
+        Some(total) => (super::listing::total_headers(total), Json(users)).into_response(),
+        None => Json(users).into_response(),
+    })
 }
 
 pub async fn create_user(

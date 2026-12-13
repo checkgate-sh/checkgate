@@ -1245,3 +1245,129 @@ async fn group_names_and_limits() {
     let list = request(&fx.admin, "GET", &fx.url("/api/groups"), None, 200).await;
     assert_eq!(list.as_array().unwrap().len(), 500);
 }
+
+/// M7: the user list and group members page on request (with a total), and
+/// answer as before without paging parameters.
+#[tokio::test]
+async fn admin_listings_page_and_report_totals() {
+    let Some(fx) = fixture("cg_groups_listing_pages").await else {
+        return;
+    };
+    let group = request(
+        &fx.admin,
+        "POST",
+        &fx.url("/api/groups"),
+        Some(json!({ "name": "Paged" })),
+        201,
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let mut viewer = None;
+    for n in 1..=12 {
+        let (id, client) = fx.user(&format!("page-{n:02}@acme.test")).await;
+        request(
+            &fx.admin,
+            "POST",
+            &fx.url(&format!("/api/groups/{group}/members")),
+            Some(json!({ "user_id": id })),
+            204,
+        )
+        .await;
+        viewer = Some(client);
+    }
+    let get = |path: String| {
+        let c = fx.admin.clone();
+        let url = fx.url(&path);
+        async move {
+            let r = c.get(url).send().await.unwrap();
+            let status = r.status().as_u16();
+            let total = r
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<i64>().ok());
+            (
+                status,
+                total,
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // Unchanged without parameters: every account, no total.
+    let (s, total, all) = get("/api/users".into()).await;
+    assert_eq!((s, total), (200, None));
+    let everyone = all.as_array().unwrap().len();
+    assert!(everyone >= 13, "{everyone}");
+
+    let (s, total, page) = get("/api/users?limit=5".into()).await;
+    assert_eq!(
+        (s, total, page.as_array().unwrap().len()),
+        (200, Some(i64::try_from(everyone).unwrap()), 5)
+    );
+    let (_, total, page) = get("/api/users?q=PAGE-&limit=5&offset=10".into()).await;
+    assert_eq!(total, Some(12), "case-insensitive name or email");
+    let emails: Vec<&str> = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["email"].as_str())
+        .collect();
+    assert_eq!(emails, ["page-11@acme.test", "page-12@acme.test"]);
+    let (_, total, _) = get("/api/users?q=page_&limit=5".into()).await;
+    assert_eq!(total, Some(0), "wildcards are literal");
+    for bad in ["limit=0", "limit=501", "offset=1000001"] {
+        let (s, _, body) = get(format!("/api/users?{bad}")).await;
+        assert_eq!(
+            (s, body["code"].as_str()),
+            (400, Some("invalid_page")),
+            "{bad}"
+        );
+    }
+    let viewer = viewer.unwrap();
+    assert_eq!(
+        status(&viewer, "GET", &fx.url("/api/users?limit=5"), None).await,
+        403
+    );
+
+    // Group members.
+    let (_, _, detail) = get(format!("/api/groups/{group}")).await;
+    assert_eq!(
+        (
+            detail["members"].as_array().unwrap().len(),
+            detail["member_count"].as_i64()
+        ),
+        (12, Some(12))
+    );
+    let (_, _, detail) = get(format!(
+        "/api/groups/{group}?member_limit=5&member_offset=5"
+    ))
+    .await;
+    let names: Vec<&str> = detail["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["email"].as_str())
+        .collect();
+    assert_eq!(names.len(), 5);
+    assert_eq!(names[0], "page-06@acme.test");
+    assert_eq!(detail["member_count"], 12);
+    let (_, _, detail) = get(format!(
+        "/api/groups/{group}?member_q=page-1&member_limit=50"
+    ))
+    .await;
+    assert_eq!(detail["member_count"], 3);
+    let (s, _, _) = get(format!("/api/groups/{group}?member_limit=0")).await;
+    assert_eq!(s, 400);
+
+    // Project access: complete here, so no truncation marker.
+    let r = fx
+        .admin
+        .get(fx.url(&format!("/api/projects/{}/access", fx.project)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-checkgate-truncated").is_none());
+}

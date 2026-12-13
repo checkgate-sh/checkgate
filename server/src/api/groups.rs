@@ -3,7 +3,9 @@
 //! Workspace (workspace admin; `workspace.groups.manage`):
 //! - `GET    /api/groups`                              every group, with counts
 //! - `POST   /api/groups`                              create `{name, description}`
-//! - `GET    /api/groups/{id}`                         members, project roles, mappings
+//! - `GET    /api/groups/{id}`                         members, project roles, mappings;
+//!   optional `member_q`, `member_limit`, `member_offset` page the members
+//!   (M7; `member_count` is the number matching)
 //! - `PATCH  /api/groups/{id}`                         rename, describe
 //! - `DELETE /api/groups/{id}`                         delete (members and grants go with it)
 //! - `POST   /api/groups/{id}/members`                 add a person `{user_id}` (manual)
@@ -18,6 +20,7 @@
 //! - `DELETE /api/projects/{id}/groups/{group_id}`     take it away
 //! - `GET    /api/projects/{id}/group-candidates`      groups to pick from (dashboard session)
 //! - `GET    /api/projects/{id}/access`                effective access of everyone here
+//!   (`X-Checkgate-Truncated: true` when it stopped at its 10,000-grant cap)
 //!
 //! **Rules.**
 //! - A group holds project roles only. It never makes anyone a workspace
@@ -129,6 +132,9 @@ pub struct GroupDetail {
     #[serde(flatten)]
     pub group: GroupSummary,
     pub members: Vec<GroupMember>,
+    /// Members matching `member_q` (all of them without it); `members`
+    /// holds one page of them when `member_limit` is given (M7).
+    pub member_count: i64,
     pub grants: Vec<GroupGrant>,
     /// Identity provider claim values that fill the group (the summary's
     /// `mappings` is their count).
@@ -410,12 +416,27 @@ async fn list_groups(
     Ok(Json(rows.iter().map(summary).collect()))
 }
 
+/// Optional member paging for `GET /api/groups/{id}` (M7).
+#[derive(Debug, Default, Deserialize)]
+struct MemberPageQuery {
+    member_q: Option<String>,
+    member_limit: Option<u32>,
+    member_offset: Option<u32>,
+}
+
 async fn get_group(
     State(state): State<AppState>,
     ctx: AuthContext,
     Path(id): Path<i64>,
+    Query(params): Query<MemberPageQuery>,
 ) -> Result<Json<GroupDetail>, ApiError> {
     workspace_admin(&ctx)?;
+    let page = super::listing::Page::parse(
+        params.member_q.as_deref(),
+        params.member_limit,
+        params.member_offset,
+    )
+    .map_err(super::listing::bad_page)?;
     let row = sqlx::query(&format!(
         "SELECT {SUMMARY_COLUMNS} FROM groups g WHERE g.id = $1"
     ))
@@ -430,9 +451,13 @@ async fn get_group(
                 p.slug, m.expires_at, COALESCE(m.expires_at <= NOW(), false) AS expired, m.added_at \
          FROM group_members m JOIN users u ON u.id = m.user_id \
          LEFT JOIN identity_providers p ON p.id = m.provider_id \
-         WHERE m.group_id = $1 ORDER BY u.name, u.id, m.provider_id NULLS FIRST",
+         WHERE m.group_id = $1 AND ($2::text IS NULL OR u.name ILIKE $2 OR u.email ILIKE $2) \
+         ORDER BY u.name, u.id, m.provider_id NULLS FIRST LIMIT $3 OFFSET $4",
     )
     .bind(id)
+    .bind(page.pattern.as_deref())
+    .bind(page.limit)
+    .bind(page.offset)
     .fetch_all(&state.db)
     .await
     .map_err(internal("Failed to list group members"))?
@@ -478,9 +503,19 @@ async fn get_group(
         value: r.get("value"),
     })
     .collect();
+    let member_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM group_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.group_id = $1 AND ($2::text IS NULL OR u.name ILIKE $2 OR u.email ILIKE $2)",
+    )
+    .bind(id)
+    .bind(page.pattern.as_deref())
+    .fetch_one(&state.db)
+    .await
+    .map_err(internal("Failed to count group members"))?;
     Ok(Json(GroupDetail {
         group,
         members,
+        member_count,
         grants,
         mapping_rules,
     }))
@@ -1206,7 +1241,7 @@ async fn project_access_list(
     State(state): State<AppState>,
     ctx: AuthContext,
     Path(project_id): Path<String>,
-) -> Result<Json<Vec<ProjectAccess>>, ApiError> {
+) -> Result<(axum::http::HeaderMap, Json<Vec<ProjectAccess>>), ApiError> {
     authz::project_access(&state.db, &ctx, &project_id, Permission::MembersManage)
         .await
         .map_err(bare)?;
@@ -1231,6 +1266,13 @@ async fn project_access_list(
     .fetch_all(&state.db)
     .await
     .map_err(internal("Failed to list effective access"))?;
+    let mut headers = axum::http::HeaderMap::new();
+    if i64::try_from(rows.len()).is_ok_and(|n| n >= ACCESS_ROWS_MAX) {
+        headers.insert(
+            super::listing::TRUNCATED_HEADER,
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
     let mut people: BTreeMap<i64, (String, String, bool, bool)> = BTreeMap::new();
     let grants = rows
         .iter()
@@ -1249,23 +1291,29 @@ async fn project_access_list(
             grant_row(r, (name, user_id))
         })
         .collect();
-    Ok(Json(
-        fold_access(grants)
-            .into_iter()
-            .filter_map(|((_, user_id), direct, groups, permissions)| {
-                let (name, email, disabled, service) = people.remove(&user_id)?;
-                Some(ProjectAccess {
-                    user_id,
-                    service,
-                    name,
-                    email,
-                    disabled,
-                    direct,
-                    groups,
-                    permissions: project_permission_ids(authz::for_principal(permissions, service)),
+    Ok((
+        headers,
+        Json(
+            fold_access(grants)
+                .into_iter()
+                .filter_map(|((_, user_id), direct, groups, permissions)| {
+                    let (name, email, disabled, service) = people.remove(&user_id)?;
+                    Some(ProjectAccess {
+                        user_id,
+                        service,
+                        name,
+                        email,
+                        disabled,
+                        direct,
+                        groups,
+                        permissions: project_permission_ids(authz::for_principal(
+                            permissions,
+                            service,
+                        )),
+                    })
                 })
-            })
-            .collect(),
+                .collect(),
+        ),
     ))
 }
 
