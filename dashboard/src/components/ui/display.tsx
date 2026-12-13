@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef, useState, type ElementType, type ReactNode } from 'react'
+import { useContext, useEffect, useId, useRef, useState, type ElementType, type ReactNode } from 'react'
+import { UNSAFE_LocationContext } from 'react-router-dom'
 import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Copy, Info, Loader2, XCircle } from 'lucide-react'
 import { cardClass, hintClass, labelClass, tdClass, thClass } from './styles'
+import { pageFor } from '../../navigation'
 
 // ---------------------------------------------------------------------------
 // Page structure
@@ -24,16 +26,17 @@ export function PageHeader({
   /** Small context under the title (e.g. the environment). */
   readonly meta?: ReactNode
 }) {
+  const Shown = Icon ?? useNavIcon()
   return (
     <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
       <div className="flex min-w-0 items-start gap-3">
-        {Icon && (
+        {Shown && (
           <span className="mt-0.5 hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700 sm:flex" aria-hidden="true">
-            <Icon className="h-5 w-5" />
+            <Shown className="h-5 w-5" />
           </span>
         )}
         <div className="min-w-0">
-          <h1 className="font-display text-xl font-semibold tracking-tight text-gray-900 sm:text-2xl">{title}</h1>
+          <h1 tabIndex={-1} data-page-heading className="font-display text-xl font-semibold tracking-tight text-gray-900 focus:outline-none sm:text-2xl">{title}</h1>
           {description && <p className="mt-1 max-w-3xl text-sm text-gray-600">{description}</p>}
           {meta && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600">{meta}</div>}
         </div>
@@ -41,6 +44,13 @@ export function PageHeader({
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
     </header>
   )
+}
+
+/** The navigation icon of the current page (so every header shows the sidebar's icon). */
+function useNavIcon(): ElementType | undefined {
+  // The location context is absent outside a router (some unit tests).
+  const location = useContext(UNSAFE_LocationContext)?.location
+  return location ? pageFor(location.pathname).item?.icon : undefined
 }
 
 /** A white surface. */
@@ -241,7 +251,7 @@ export function Table({
   return (
     <div
       ref={scrollRef}
-      className={`overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-600 ${className}`}
+      className={`relative overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-600 ${className}`}
       tabIndex={overflows ? 0 : undefined}
       role={overflows ? 'region' : undefined}
       aria-label={overflows ? `${caption} (scrolls sideways)` : undefined}
@@ -296,12 +306,17 @@ export function Pagination({
   const to = offset + count
   const hasNext = total != null ? to < total : count === pageSize
   const fmt = (n: number) => n.toLocaleString()
+  // "1 project", not "1–1 of 1 projects".
+  const one = noun.endsWith('s') ? noun.slice(0, -1) : noun
+  const whole = offset === 0 && total != null && total === count
   return (
     <div className="flex flex-col gap-2 border-t border-gray-200 px-4 py-3 text-sm text-gray-700 sm:flex-row sm:items-center sm:justify-between">
       <p aria-live="polite">
         {count === 0
           ? `No ${noun}`
-          : total != null
+          : whole
+            ? `${fmt(count)} ${count === 1 ? one : noun}`
+            : total != null
             ? `Showing ${fmt(from)}–${fmt(to)} of ${fmt(total)} ${noun}`
             : `Showing ${fmt(from)}–${fmt(to)} ${noun}`}
         {truncatedAt != null && (
@@ -314,17 +329,17 @@ export function Pagination({
         <nav aria-label={`${noun} pages`} className="flex gap-2">
           <button
             type="button"
-            disabled={offset === 0}
-            onClick={() => onChange(Math.max(0, offset - pageSize))}
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-gray-300 bg-white px-2.5 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+            aria-disabled={offset === 0 || undefined}
+            onClick={() => offset > 0 && onChange(Math.max(0, offset - pageSize))}
+            className="inline-flex h-8 items-center gap-1 rounded-lg border border-gray-300 bg-white px-2.5 text-sm font-medium text-gray-800 hover:bg-gray-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" /> Previous
           </button>
           <button
             type="button"
-            disabled={!hasNext}
-            onClick={() => onChange(offset + pageSize)}
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-gray-300 bg-white px-2.5 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+            aria-disabled={!hasNext || undefined}
+            onClick={() => hasNext && onChange(offset + pageSize)}
+            className="inline-flex h-8 items-center gap-1 rounded-lg border border-gray-300 bg-white px-2.5 text-sm font-medium text-gray-800 hover:bg-gray-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
           >
             Next <ChevronRight className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -375,7 +390,7 @@ export function Field({
       </label>
       <div className="mt-1.5">{children({ id, 'aria-describedby': describedBy, 'aria-invalid': error ? true : undefined })}</div>
       {hint && <p id={hintId} className={hintClass}>{hint}</p>}
-      {error && <p id={errId} className="mt-1 text-xs font-medium text-red-700">{error}</p>}
+      {error && <p id={errId} role="alert" className="mt-1 text-xs font-medium text-red-700">{error}</p>}
     </div>
   )
 }
@@ -405,13 +420,16 @@ export function Toggle({
       role="switch"
       aria-checked={checked}
       aria-label={showLabel ? undefined : label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className="group inline-flex items-center gap-2 rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+      // aria-disabled keeps focus on a switch that is busy (WCAG 2.4.3).
+      aria-disabled={disabled || undefined}
+      onClick={() => {
+        if (!disabled) onChange(!checked)
+      }}
+      className="group inline-flex items-center gap-2 rounded-full focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
     >
       <span
         className={`relative inline-flex ${track} shrink-0 items-center rounded-full p-0.5 transition-colors group-focus-visible:ring-2 group-focus-visible:ring-brand-600 group-focus-visible:ring-offset-2 ${
-          checked ? 'bg-brand-600' : 'bg-gray-300'
+          checked ? 'bg-brand-600' : 'bg-gray-500'
         }`}
       >
         <span className={`${knob} rounded-full bg-white shadow transition-transform ${checked ? shift : 'translate-x-0'}`} />
@@ -526,6 +544,7 @@ export function SecretReveal({
   onDismiss,
   children,
   dismissLabel = 'I have stored it',
+  hashedOnServer = false,
 }: {
   readonly title: ReactNode
   readonly value: string
@@ -534,13 +553,21 @@ export function SecretReveal({
   readonly onDismiss: () => void
   readonly children?: ReactNode
   readonly dismissLabel?: string
+  /**
+   * The server keeps only a hash of it (personal access tokens, service
+   * account tokens): say so. Leave unset for values stored as they are
+   * (SDK keys), so the page never claims more than is true.
+   */
+  readonly hashedOnServer?: boolean
 }) {
   const id = useId()
   return (
     <section aria-labelledby={id} className="rounded-lg border border-amber-300 bg-amber-50 p-4">
       <p id={id} className="text-sm font-semibold text-amber-950" role="status">{title}</p>
       <p className="mt-0.5 text-sm text-amber-950">
-        Copy it now and keep it somewhere safe. Checkgate stores only a hash and will not show it again.
+        {hashedOnServer
+          ? 'Copy it now and keep it somewhere safe. Checkgate stores only a hash and cannot show it again.'
+          : 'Copy it now and keep it somewhere safe. This page will not show it again.'}
       </p>
       <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
         <code className="block min-w-0 flex-1 select-all overflow-x-auto whitespace-nowrap rounded-md border border-amber-200 bg-white px-3 py-2 font-mono text-sm text-gray-900">

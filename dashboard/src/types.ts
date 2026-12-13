@@ -235,6 +235,8 @@ export type UserRole = 'admin' | 'editor' | 'viewer'
 
 export interface User {
   id: string
+  /** The numeric account id, when the server reports it (v0.3.0 M7). */
+  accountId?: number
   email: string
   name: string
   role: UserRole

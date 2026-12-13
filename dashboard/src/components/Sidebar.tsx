@@ -1,9 +1,10 @@
 import { NavLink, useLocation } from 'react-router-dom'
 import { ChevronRight, LogOut, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
-import { visibleNav, type NavItem } from '../navigation'
+import { DEFAULT_CLOSED_SECTIONS, visibleNav, type NavItem } from '../navigation'
+import { usePendingApprovals } from '../hooks/usePendingApprovals'
 
 const KEY_SIDEBAR_COLLAPSED = 'lg_sidebar_collapsed'
 const KEY_CLOSED_GROUPS = 'lg_sidebar_closed_groups'
@@ -14,15 +15,17 @@ export function roleLabel(role: string | undefined): string {
   return 'Member'
 }
 
-function NavItemLink({ item, collapsed, onNavigate }: { item: NavItem; collapsed: boolean; onNavigate?: () => void }) {
+function NavItemLink({ item, collapsed, onNavigate, badge }: { item: NavItem; collapsed: boolean; onNavigate?: () => void; badge?: number | null }) {
   const { to, icon: Icon, label, end } = item
+  const count = badge && badge > 0 ? badge : null
+  const name = count ? `${label}, ${count} waiting` : label
   return (
     <NavLink
       to={to}
       end={end}
       onClick={onNavigate}
-      aria-label={collapsed ? label : undefined}
-      title={collapsed ? label : undefined}
+      aria-label={collapsed || count ? name : undefined}
+      title={collapsed ? name : undefined}
       className={({ isActive }) =>
         `flex items-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 ${
           collapsed ? 'h-9 w-9 justify-center' : 'gap-2.5 px-2.5 py-1.5'
@@ -31,8 +34,14 @@ function NavItemLink({ item, collapsed, onNavigate }: { item: NavItem; collapsed
     >
       {({ isActive }) => (
         <>
-          <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-brand-700' : 'text-gray-500'}`} aria-hidden="true" />
-          {!collapsed && <span className="truncate">{label}</span>}
+          <span className="relative shrink-0">
+            <Icon className={`h-4 w-4 ${isActive ? 'text-brand-700' : 'text-gray-500'}`} aria-hidden="true" />
+            {collapsed && count && <span aria-hidden="true" className="absolute -right-1.5 -top-1.5 h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-white" />}
+          </span>
+          {!collapsed && <span className="flex-1 truncate">{label}</span>}
+          {!collapsed && count && (
+            <span aria-hidden="true" className="rounded-full bg-amber-100 px-1.5 text-xs font-semibold text-amber-900">{count}</span>
+          )}
         </>
       )}
     </NavLink>
@@ -46,20 +55,23 @@ function NavItemLink({ item, collapsed, onNavigate }: { item: NavItem; collapsed
  */
 export default function Sidebar({ variant = 'static', onNavigate }: { readonly variant?: 'static' | 'drawer'; readonly onNavigate?: () => void }) {
   const { session, logout } = useAuth()
-  const { activeProject } = useProject()
+  const { activeProject, projects, loading: projectsLoading } = useProject()
   const { pathname } = useLocation()
   const [collapsedPref, setCollapsed] = useState(() => localStorage.getItem(KEY_SIDEBAR_COLLAPSED) === 'true')
   const collapsed = variant === 'static' && collapsedPref
   const [closedGroups, setClosedGroups] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(KEY_CLOSED_GROUPS)
-      return raw ? (JSON.parse(raw) as string[]) : []
+      return raw ? (JSON.parse(raw) as string[]) : DEFAULT_CLOSED_SECTIONS
     } catch {
-      return []
+      return DEFAULT_CLOSED_SECTIONS
     }
   })
 
-  const sections = visibleNav(session?.user.role, activeProject)
+  const isAdmin = session?.user.role === 'admin'
+  const idBase = useId()
+  const sections = visibleNav(session?.user.role, activeProject, !projectsLoading && projects.length === 0)
+  const pending = usePendingApprovals(isAdmin)
 
   function toggleGroup(id: string) {
     setClosedGroups(prev => {
@@ -92,7 +104,8 @@ export default function Sidebar({ variant = 'static', onNavigate }: { readonly v
         {sections.map(section => {
           const hasActive = section.items.some(i => (i.end ? pathname === i.to : pathname === i.to || pathname.startsWith(`${i.to}/`)))
           const open = collapsed || !section.label || hasActive || !closedGroups.includes(section.id)
-          const listId = `nav-section-${section.id}`
+          // Unique per sidebar instance (the static one and the mobile one can coexist).
+          const listId = `${idBase}-nav-${section.id}`
           return (
             <div key={section.id} className={section.label ? (collapsed ? 'mt-2 border-t border-gray-200 pt-2' : 'mt-4') : ''}>
               {section.label && !collapsed && (
@@ -111,7 +124,7 @@ export default function Sidebar({ variant = 'static', onNavigate }: { readonly v
                 <ul id={listId} className="space-y-0.5">
                   {section.items.map(item => (
                     <li key={item.to}>
-                      <NavItemLink item={item} collapsed={collapsed} onNavigate={onNavigate} />
+                      <NavItemLink item={item} collapsed={collapsed} onNavigate={onNavigate} badge={item.to === '/approvals' ? pending : null} />
                     </li>
                   ))}
                 </ul>

@@ -14,6 +14,7 @@ const auth = {
 }
 
 const project: { id: string; name: string; permissions: string[] } = { id: 'proj-1', name: 'Bookspine', permissions: [] }
+let projectsList: (typeof project)[] = [project]
 
 vi.mock('../context/AuthContext', () => ({
   useAuth: () => auth,
@@ -21,7 +22,7 @@ vi.mock('../context/AuthContext', () => ({
 
 vi.mock('../context/ProjectContext', () => ({
   useProject: () => ({
-    projects: [project],
+    projects: projectsList,
     activeProject: project,
     setActiveProject: vi.fn(),
     loading: false,
@@ -29,6 +30,9 @@ vi.mock('../context/ProjectContext', () => ({
     reload: vi.fn(),
   }),
 }))
+
+let pending: number | null = null
+vi.mock('../hooks/usePendingApprovals', () => ({ usePendingApprovals: (enabled: boolean) => (enabled ? pending : null) }))
 
 function renderSidebar(initialEntry = '/') {
   return render(
@@ -47,6 +51,10 @@ const PERMISSION_BASED = ['Environments', 'Members', 'SDK keys', 'General', 'Aud
 
 beforeEach(() => {
   localStorage.clear()
+  // Every section open (the first-visit defaults have their own test).
+  localStorage.setItem('lg_sidebar_closed_groups', '[]')
+  pending = null
+  projectsList = [project]
   auth.session.user.role = 'admin'
   project.permissions = []
 })
@@ -123,5 +131,29 @@ describe('Sidebar', () => {
     renderSidebar('/users')
 
     expect(link('Users')).toBeInTheDocument()
+  })
+
+  it('on a first visit keeps the workspace sections in view (secondary project sections closed)', () => {
+    localStorage.removeItem('lg_sidebar_closed_groups')
+    renderSidebar('/flags')
+    expect(link('Users')).toBeInTheDocument()
+    expect(link('Approvals')).toBeInTheDocument()
+    expect(link('Exposure')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Insights' })).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('shows how many changes wait for a second administrator', () => {
+    pending = 2
+    renderSidebar()
+    expect(link('Approvals, 2 waiting')).toBeInTheDocument()
+  })
+
+  it('leaves out project pages for someone in no project', () => {
+    auth.session.user.role = 'viewer'
+    projectsList = []
+    renderSidebar()
+    expect(link('Overview')).toBeInTheDocument()
+    expect(link('Flags')).not.toBeInTheDocument()
+    expect(link('Segments')).not.toBeInTheDocument()
   })
 })

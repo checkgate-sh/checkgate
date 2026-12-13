@@ -40,7 +40,7 @@ describe('Setup token step', () => {
     renderSetup()
 
     const start = screen.getByRole('button', { name: /get started/i })
-    expect(start).toBeDisabled()
+    expect(start).toHaveAttribute('aria-disabled', 'true')
     await user.type(screen.getByLabelText(/setup token/i), 'tok-0123456789abcdef')
     await user.click(start)
 
@@ -116,7 +116,7 @@ describe('Setup wizard', () => {
     expect(within(key.closest('section')!).getByRole('button', { name: 'Copy SDK key' })).toBeInTheDocument()
 
     const finish = screen.getByRole('button', { name: /finish setup/i })
-    expect(finish).toBeDisabled()
+    expect(finish).toHaveAttribute('aria-disabled', 'true')
     await user.click(screen.getByRole('checkbox', { name: /copied and saved my sdk key/i }))
     await user.click(finish)
     expect(completeSetup).toHaveBeenCalledWith('Acme', 'My App', 'Jane', 'jane@acme.test', 'correct horse', 'tok')

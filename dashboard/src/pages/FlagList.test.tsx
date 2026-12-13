@@ -159,7 +159,7 @@ describe('FlagList permissions', () => {
     renderList()
     await screen.findByText('dark_mode')
     expect(screen.queryByRole('button', { name: /new flag/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('switch', { name: 'Flag dark_mode on' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: 'Flag dark_mode' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /delete flag/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /archive flag/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /to another environment/i })).not.toBeInTheDocument()
@@ -207,7 +207,7 @@ describe('FlagList row actions', () => {
     ]) {
       expect(screen.getByRole('button', { name })).toBeVisible()
     }
-    expect(screen.getByRole('switch', { name: 'Flag dark_mode on' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('switch', { name: 'Flag dark_mode' })).toHaveAttribute('aria-checked', 'true')
   })
 
   it('asks in a dialog before deleting, and does nothing when cancelled', async () => {
@@ -237,12 +237,32 @@ describe('FlagList row actions', () => {
     renderList()
     await screen.findByText('dark_mode')
 
-    await user.click(screen.getByRole('switch', { name: 'Flag dark_mode on' }))
+    await user.click(screen.getByRole('switch', { name: 'Flag dark_mode' }))
     expect(await screen.findByText(/waiting in change requests/i)).toBeInTheDocument()
     expect(alertSpy).not.toHaveBeenCalled()
     // Still on: nothing was applied.
-    expect(screen.getByRole('switch', { name: 'Flag dark_mode on' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('switch', { name: 'Flag dark_mode' })).toHaveAttribute('aria-checked', 'true')
     alertSpy.mockRestore()
+  })
+
+  it('asks before switching a flag in a protected environment', async () => {
+    const user = userEvent.setup()
+    granted.add('flag.write_protected')
+    ENV_CTX.activeEnv = PROD as typeof ENV
+    try {
+      vi.mocked(api.patchFlag).mockResolvedValue({ applied: false, changeRequest: {} as never })
+      renderList()
+      await screen.findByText('dark_mode')
+      await user.click(screen.getByRole('switch', { name: 'Flag dark_mode' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Turn dark_mode off in Production?' })
+      await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(api.patchFlag).not.toHaveBeenCalled()
+      await user.click(screen.getByRole('switch', { name: 'Flag dark_mode' }))
+      await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Turn off' }))
+      await waitFor(() => expect(api.patchFlag).toHaveBeenCalledWith('env-2', 'dark_mode', { is_enabled: false }))
+    } finally {
+      ENV_CTX.activeEnv = ENV
+    }
   })
 
   it('copies a flag to another environment in a dialog', async () => {

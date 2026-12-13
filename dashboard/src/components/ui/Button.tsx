@@ -4,12 +4,31 @@ import { Loader2 } from 'lucide-react'
 type Variant = 'primary' | 'secondary' | 'danger' | 'ghost' | 'link'
 type Size = 'sm' | 'md'
 
+// Unavailable buttons use aria-disabled, not the disabled attribute: a
+// focused button that becomes unavailable while busy keeps focus (with
+// `disabled` the browser drops it to <body> and screen readers hear nothing;
+// WCAG 2.4.3). Activation is ignored while aria-disabled.
 const VARIANTS: Record<Variant, string> = {
-  primary: 'bg-brand-600 text-white shadow-sm hover:bg-brand-700 disabled:bg-brand-600/60',
-  secondary: 'border border-gray-300 bg-white text-gray-800 shadow-sm hover:bg-gray-50 disabled:text-gray-500',
-  danger: 'bg-red-600 text-white shadow-sm hover:bg-red-700 disabled:bg-red-600/60',
-  ghost: 'text-gray-700 hover:bg-gray-100 disabled:text-gray-400',
-  link: 'text-brand-700 underline-offset-2 hover:underline disabled:text-gray-500',
+  primary: 'bg-brand-600 text-white shadow-sm hover:bg-brand-700 aria-disabled:bg-brand-600/60 aria-disabled:hover:bg-brand-600/60',
+  secondary: 'border border-gray-300 bg-white text-gray-800 shadow-sm hover:bg-gray-50 aria-disabled:text-gray-500 aria-disabled:hover:bg-white',
+  danger: 'bg-red-600 text-white shadow-sm hover:bg-red-700 aria-disabled:bg-red-600/60 aria-disabled:hover:bg-red-600/60',
+  ghost: 'text-gray-700 hover:bg-gray-100 aria-disabled:text-gray-500 aria-disabled:hover:bg-transparent',
+  link: 'text-brand-700 underline-offset-2 hover:underline aria-disabled:text-gray-500 aria-disabled:no-underline',
+}
+
+/** Props that make a button unavailable but still focusable. */
+export function unavailableProps(unavailable: boolean, onClick?: React.MouseEventHandler<HTMLButtonElement>) {
+  return {
+    'aria-disabled': unavailable || undefined,
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+      if (unavailable) {
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
+      onClick?.(e)
+    },
+  }
 }
 
 const SIZES: Record<Size, string> = {
@@ -22,7 +41,7 @@ export function buttonClass(variant: Variant = 'secondary', size: Size = 'md', e
   return (
     `inline-flex items-center justify-center rounded-lg font-medium whitespace-nowrap transition-colors ` +
     `focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2 ` +
-    `disabled:cursor-not-allowed ${VARIANTS[variant]} ${variant === 'link' ? 'text-sm gap-1' : pad} ${extra}`
+    `aria-disabled:cursor-not-allowed ${VARIANTS[variant]} ${variant === 'link' ? 'text-sm gap-1' : pad} ${extra}`
   )
 }
 
@@ -35,17 +54,17 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { variant = 'secondary', size = 'md', loading = false, icon, className = '', children, disabled, type = 'button', ...rest },
+  { variant = 'secondary', size = 'md', loading = false, icon, className = '', children, disabled, type = 'button', onClick, ...rest },
   ref,
 ) {
   return (
     <button
       ref={ref}
       type={type}
-      disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={buttonClass(variant, size, className)}
       {...rest}
+      {...unavailableProps(Boolean(disabled || loading), onClick)}
     >
       {loading ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : icon}
       {children}
@@ -65,7 +84,7 @@ export const IconButton = forwardRef<
     readonly tone?: 'default' | 'danger'
     readonly size?: Size
   }
->(function IconButton({ label, icon, tone = 'default', size = 'md', className = '', type = 'button', ...rest }, ref) {
+>(function IconButton({ label, icon, tone = 'default', size = 'md', className = '', type = 'button', disabled, onClick, ...rest }, ref) {
   const box = size === 'sm' ? 'h-7 w-7' : 'h-8 w-8'
   const colors =
     tone === 'danger'
@@ -77,8 +96,9 @@ export const IconButton = forwardRef<
       type={type}
       aria-label={label}
       title={label}
-      className={`inline-flex ${box} shrink-0 items-center justify-center rounded-md transition-colors ${colors} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      className={`inline-flex ${box} shrink-0 items-center justify-center rounded-md transition-colors ${colors} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 ${className}`}
       {...rest}
+      {...unavailableProps(Boolean(disabled), onClick)}
     >
       <span aria-hidden="true" className="inline-flex [&>svg]:h-4 [&>svg]:w-4">{icon}</span>
     </button>

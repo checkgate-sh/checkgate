@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ElementType } from 'react'
+import { AdminAttention } from '../components/AdminAttention'
 import { Link } from 'react-router-dom'
 import { ToggleLeft, ToggleRight, ListFilter, CalendarClock, Plus, ArrowRight, LayoutDashboard } from 'lucide-react'
 import { api, scheduledApi } from '../api'
@@ -108,7 +109,9 @@ export default function Dashboard() {
         actions={newFlag}
       />
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <AdminAttention />
+
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         <StatCard label="Flags" value={show(counts.total)} icon={ToggleLeft} to="/flags" />
         <StatCard label="Turned on" value={show(counts.enabled)} icon={ToggleRight} />
         <StatCard label="With targeting rules" value={show(counts.withRules)} icon={ListFilter} />

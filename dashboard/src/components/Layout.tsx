@@ -8,7 +8,7 @@ import { useProject } from '../context/ProjectContext'
 import { useEnvironment } from '../context/EnvironmentContext'
 import { isVisible, pageFor } from '../navigation'
 import { can, P } from '../permissions'
-import { EmptyState, ErrorBanner, Loading, buttonClass, useFocusTrap, useScrollLock } from './ui'
+import { EmptyState, ErrorBanner, Loading, buttonClass, focusPageHeading, useFocusTrap, useScrollLock } from './ui'
 
 /**
  * The signed-in frame: skip link, sidebar (static on large screens, an
@@ -25,8 +25,25 @@ export default function Layout({ children }: { readonly children: ReactNode }) {
     document.title = page.label === 'Checkgate' ? 'Checkgate' : `${page.label} · Checkgate`
   }, [page.label])
 
-  // A new page closes the mobile menu.
-  useEffect(() => setMenuOpen(false), [pathname])
+  // A new page closes the mobile menu, and (after the first page) moves focus
+  // to the new page's heading so screen readers announce where they are.
+  const firstPage = useRef(true)
+  useEffect(() => {
+    setMenuOpen(false)
+    if (firstPage.current) {
+      firstPage.current = false
+      return
+    }
+    let tries = 0
+    const timer = window.setInterval(() => {
+      tries += 1
+      if (document.querySelector('[data-page-heading]') || tries > 20) {
+        window.clearInterval(timer)
+        focusPageHeading()
+      }
+    }, 50)
+    return () => window.clearInterval(timer)
+  }, [pathname])
 
   return (
     <div className="flex h-screen overflow-hidden bg-gray-50">

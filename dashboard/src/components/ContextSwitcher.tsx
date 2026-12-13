@@ -132,7 +132,7 @@ export function ContextSwitcher({
             aria-activedescendant={`${listId}-opt-${active}`}
             tabIndex={-1}
             onKeyDown={onListKey}
-            className="max-h-72 overflow-y-auto py-1 focus:outline-none"
+            className="max-h-72 overflow-y-auto py-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-600"
           >
             {options.map((o, i) => {
               const selected = o.id === value
@@ -146,7 +146,7 @@ export function ContextSwitcher({
                   onMouseEnter={() => setActive(i)}
                   onClick={() => choose(i)}
                   className={`flex cursor-pointer items-center gap-2 px-3 py-2 text-sm ${
-                    i === active ? 'bg-brand-50 text-brand-900' : 'text-gray-800'
+                    i === active ? 'bg-brand-100 text-brand-900 shadow-[inset_3px_0_0_theme(colors.brand.600)]' : 'text-gray-800'
                   }`}
                 >
                   {o.marker}

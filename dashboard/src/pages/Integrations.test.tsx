@@ -235,7 +235,7 @@ describe('Integrations page', () => {
 
     expect(await screen.findByText('Test message failed: Forbidden')).toBeInTheDocument()
     // Usable again after a failure.
-    expect(screen.getByRole('button', { name: 'Send a test message to #engineering' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Send a test message to #engineering' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('reports a request that timed out', async () => {
@@ -265,12 +265,12 @@ describe('Integrations page', () => {
     await user.click(button)
 
     expect(await screen.findByText('Sending test message…')).toBeInTheDocument()
-    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('aria-disabled', 'true')
     expect(integrationsApi.test).toHaveBeenCalledTimes(1)
 
     answer({ delivered: true, status_code: 204, error: null })
     expect(await screen.findByText('Test message delivered (HTTP 204)')).toBeInTheDocument()
-    expect(button).toBeEnabled()
+    expect(button).not.toHaveAttribute('aria-disabled')
   })
 
   it('removes a row after a confirmed disconnect', async () => {

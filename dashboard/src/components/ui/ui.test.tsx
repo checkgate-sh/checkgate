@@ -71,7 +71,7 @@ describe('feedback', () => {
     render(<FeedbackProvider><ConfirmHarness onResult={onResult} /></FeedbackProvider>)
     await userEvent.click(screen.getByRole('button', { name: 'Reject' }))
     const ok = screen.getByRole('button', { name: 'OK' })
-    expect(ok).toBeDisabled()
+    expect(ok).toHaveAttribute('aria-disabled', 'true')
     await userEvent.type(screen.getByLabelText('Reason'), ' too risky ')
     await userEvent.click(ok)
     await waitFor(() => expect(onResult).toHaveBeenLastCalledWith('too risky'))

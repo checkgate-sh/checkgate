@@ -74,9 +74,12 @@ export function useFocusTrap(
       root.removeEventListener('keydown', onKeyDown)
       // Return focus only if it is still inside the closing dialog (or lost),
       // so a dialog that opens another dialog does not steal it back.
-      if (previous && previous.isConnected && (!document.activeElement || document.activeElement === document.body || root.contains(document.activeElement))) {
-        previous.focus({ preventScroll: true })
-      }
+      const lost = !document.activeElement || document.activeElement === document.body || root.contains(document.activeElement)
+      if (!lost) return
+      if (previous && previous.isConnected) previous.focus({ preventScroll: true })
+      // The control that opened it is gone (its row was deleted): the page
+      // heading is the next best place (WCAG 2.4.3).
+      else focusPageHeading()
     }
   }, [active, ref])
 }
@@ -94,4 +97,10 @@ export function useScrollLock(active: boolean) {
       if (scrollLocks === 0) document.body.style.overflow = prev
     }
   }, [active])
+}
+
+/** Moves focus to the page's heading (after a removal or a navigation). */
+export function focusPageHeading() {
+  const h = document.querySelector<HTMLElement>('[data-page-heading]')
+  h?.focus({ preventScroll: true })
 }

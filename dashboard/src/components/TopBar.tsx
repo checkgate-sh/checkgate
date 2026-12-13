@@ -1,6 +1,5 @@
-import { useLocation, useNavigate } from 'react-router-dom'
-import { FolderKanban, Menu, Plus } from 'lucide-react'
-import { useAuth } from '../context/AuthContext'
+import { useLocation } from 'react-router-dom'
+import { FolderKanban, Menu } from 'lucide-react'
 import { useProject } from '../context/ProjectContext'
 import { useEnvironment } from '../context/EnvironmentContext'
 import { pageFor } from '../navigation'
@@ -13,8 +12,6 @@ import { ContextSwitcher, EnvDot } from './ContextSwitcher'
  */
 export default function TopBar({ onOpenMenu, menuOpen }: { readonly onOpenMenu: () => void; readonly menuOpen: boolean }) {
   const { pathname } = useLocation()
-  const navigate = useNavigate()
-  const { session } = useAuth()
   const { projects, activeProject, setActiveProject } = useProject()
   const { environments, activeEnv, setActiveEnv } = useEnvironment()
   const page = pageFor(pathname)
@@ -29,7 +26,7 @@ export default function TopBar({ onOpenMenu, menuOpen }: { readonly onOpenMenu: 
           onClick={onOpenMenu}
           aria-label="Open navigation"
           aria-expanded={menuOpen}
-          aria-controls="mobile-navigation"
+          aria-controls={menuOpen ? 'mobile-navigation' : undefined}
           className="-ml-1 inline-flex h-9 w-9 items-center justify-center rounded-md text-gray-700 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 lg:hidden"
         >
           <Menu className="h-5 w-5" aria-hidden="true" />
@@ -60,17 +57,6 @@ export default function TopBar({ onOpenMenu, menuOpen }: { readonly onOpenMenu: 
                     const p = projects.find(x => x.id === id)
                     if (p) setActiveProject(p)
                   }}
-                  footer={
-                    session?.user.role === 'admin' ? (
-                      <button
-                        type="button"
-                        onClick={() => navigate('/projects')}
-                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-brand-700 hover:bg-brand-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
-                      >
-                        <Plus className="h-4 w-4" aria-hidden="true" /> Manage projects
-                      </button>
-                    ) : undefined
-                  }
                 />
               </div>
             )}

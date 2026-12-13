@@ -50,6 +50,8 @@ interface AuthContextValue {
 // ---------------------------------------------------------------------------
 
 interface AuthResponse {
+  /** The account id (servers from v0.3.0 M7). */
+  user_id?: number
   email: string
   name: string
   role: string
@@ -64,6 +66,7 @@ function parseSession(body: AuthResponse): Session {
     name: body.name,
     role: body.role as User['role'],
     createdAt: '',
+    accountId: body.user_id,
   }
   return { user, workspaceName: body.workspace_name }
 }

@@ -146,10 +146,20 @@ export function isVisible(item: NavItem, role: string | undefined, project: Proj
   return true
 }
 
-/** The sections with only the items this person may see (empty sections dropped). */
-export function visibleNav(role: string | undefined, project: Project | null | undefined): NavSection[] {
-  return NAV.map(s => ({ ...s, items: s.items.filter(i => isVisible(i, role, project)) })).filter(s => s.items.length > 0)
+/**
+ * The sections with only the items this person may see (empty sections
+ * dropped). With `noProject` (the person is in no project), project and
+ * environment pages are left out: they would all say the same thing.
+ */
+export function visibleNav(role: string | undefined, project: Project | null | undefined, noProject = false): NavSection[] {
+  return NAV.map(s => ({
+    ...s,
+    items: s.items.filter(i => isVisible(i, role, project) && (!noProject || i.scope === 'workspace' || i.end)),
+  })).filter(s => s.items.length > 0)
 }
+
+/** Sections collapsed on a first visit, so the workspace sections fit on screen. */
+export const DEFAULT_CLOSED_SECTIONS = ['insights', 'project', 'integrations']
 
 function matches(item: NavItem, pathname: string): boolean {
   if (item.end) return pathname === item.to

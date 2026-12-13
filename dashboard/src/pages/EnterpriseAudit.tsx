@@ -10,6 +10,7 @@ import {
 } from '../api'
 import Drawer from '../components/Drawer'
 import { useConfirmed } from '../components/Reauth'
+import { invalidatePendingApprovals } from '../hooks/usePendingApprovals'
 import {
   Badge,
   Button,
@@ -84,6 +85,11 @@ const SPECIAL: Record<string, string> = {
   'audit.retention.update': 'Changed how long audit events are kept',
   'audit.retention.purge': 'Old audit events deleted',
   'integration.test': 'Sent a test chat message',
+  'project.group_grant.set': 'Group given access to a project',
+  'project.group_grant.remove': "Group's project access removed",
+  'admin.admin_grant.request': 'Second-administrator approval requested',
+  'admin.admin_grant.approve': 'Second-administrator request approved',
+  'admin.admin_grant.reject': 'Second-administrator request rejected or withdrawn',
 }
 
 const VERBS: Record<string, string> = {
@@ -103,12 +109,32 @@ const NOUNS: Record<string, string> = {
   change_request: 'Change request', webhook: 'Webhook', integration: 'Chat alert',
 }
 
+const TARGET: Record<string, string> = {
+  user: 'Account', group: 'Group', service_account: 'Service account', flag: 'Flag', segment: 'Segment',
+  experiment: 'Experiment', environment: 'Environment', env: 'Environment', project: 'Project', sdk_key: 'SDK key',
+  token: 'Token', role: 'Role', idp: 'Sign-in provider', identity_provider: 'Sign-in provider', webhook: 'Webhook',
+  integration: 'Chat alert', workspace: 'Workspace', change_request: 'Change request', schedule: 'Scheduled change',
+  scheduled_change: 'Scheduled change', page: 'Audit log',
+}
+
+/** What an event affected, in words: "Flag checkout_v2", "Account #12", "Workspace". */
+export function targetText(target: { type: string | null; id: string | null }): string {
+  if (!target.type) return target.id ?? '—'
+  const noun = TARGET[target.type] ?? target.type.replace(/_/g, ' ').replace(/^(\w)/, c => c.toUpperCase())
+  if (!target.id) return noun
+  return /^\d+$/.test(target.id) ? `${noun} #${target.id}` : `${noun} ${target.id}`
+}
+
 /** What happened, in words an administrator reads (never the raw code). */
 export function actionLabel(action: string): string {
   if (SPECIAL[action]) return SPECIAL[action]
   const parts = action.split('.').filter(p => p !== 'admin' && p !== 'auth')
   const verb = parts.pop() ?? ''
-  const nouns = parts.map(p => NOUNS[p] ?? p.replace(/_/g, ' '))
+  // Sentence case: only the first word capitalised (acronyms such as SDK kept).
+  const nouns = parts.map((p, i) => {
+    const n = NOUNS[p] ?? p.replace(/_/g, ' ')
+    return i === 0 || /^[A-Z]{2,}/.test(n) ? n : n.charAt(0).toLowerCase() + n.slice(1)
+  })
   const subject = nouns.join(' ').replace(/^(\w)/, c => c.toUpperCase())
   return `${subject || 'Action'} ${VERBS[verb] ?? verb.replace(/_/g, ' ')}`.trim()
 }
@@ -268,7 +294,7 @@ export function EventDetails({ event }: { event: AuditEvent }) {
               <span className="text-gray-600">Only workspace administrators see where other people acted from.</span>
             ),
           },
-          { term: 'What', detail: [event.target.type?.replace(/_/g, ' '), event.target.id].filter(Boolean).join(' ') || '—' },
+          { term: 'What', detail: targetText(event.target) },
           ...(event.project
             ? [{ term: 'Project', detail: `${event.project.name ?? 'Deleted project'}${event.environment ? ` · ${event.environment.name ?? 'deleted environment'}` : ''}` }]
             : []),
@@ -339,6 +365,7 @@ function Retention({ settings, onSaved }: { settings: AuditSettings; onSaved: (s
         const next = await auditLogApi.setRetention(chosen)
         onSaved(next)
         if (next.retention_request) {
+          invalidatePendingApprovals()
           toast.info('Requested. Another workspace administrator must approve it under Approvals.')
         } else {
           toast.success(`Saved. Events are now kept ${chosen === null ? 'forever' : `for ${periodText(chosen)}`}.`)
@@ -494,7 +521,7 @@ const EMPTY: Draft = { q: '', category: '', outcome: '', actorType: '', from: ''
 
 export default function EnterpriseAudit() {
   const { session } = useAuth()
-  const { activeProject } = useProject()
+  const { activeProject, projects } = useProject()
   const isAdmin = session?.user.role === 'admin'
   const canProject = can(session?.user.role, activeProject, P.auditRead)
   const [scope, setScope] = useState<'workspace' | 'project'>(isAdmin ? 'workspace' : 'project')
@@ -510,7 +537,12 @@ export default function EnterpriseAudit() {
   // Only the latest search may write the table.
   const seq = useRef(0)
 
-  const projectId = scope === 'project' ? activeProject?.id : undefined
+  // Administrators pick any project here (workspace pages have no project
+  // selector in the top bar); members see their active project.
+  const [pickedProjectId, setPickedProjectId] = useState<string | undefined>(activeProject?.id)
+  const viewedProjectId = isAdmin ? (pickedProjectId ?? activeProject?.id) : activeProject?.id
+  const viewedProject = projects.find(p => p.id === viewedProjectId) ?? activeProject
+  const projectId = scope === 'project' ? viewedProjectId : undefined
   const filters: AuditFilters = useMemo(() => ({
     projectId,
     q: applied.q,
@@ -526,7 +558,7 @@ export default function EnterpriseAudit() {
   }, [])
 
   const load = useCallback(async (cursor?: string) => {
-    if (scope === 'project' && !activeProject) return
+    if (scope === 'project' && !viewedProjectId) return
     if (!isAdmin && !canProject) return
     const mine = ++seq.current
     setLoading(true)
@@ -544,7 +576,7 @@ export default function EnterpriseAudit() {
     } finally {
       if (mine === seq.current) setLoading(false)
     }
-  }, [filters, scope, activeProject, isAdmin, canProject])
+  }, [filters, scope, viewedProjectId, isAdmin, canProject])
 
   useEffect(() => {
     setCursors([undefined])
@@ -587,6 +619,14 @@ export default function EnterpriseAudit() {
 
   const body = (
     <div className="space-y-5">
+      {isAdmin && scope === 'project' && projects.length > 0 && (
+        <div className="sm:w-72">
+          <label htmlFor="audit-project" className={labelClass}>Project</label>
+          <select id="audit-project" className={`${selectClass} mt-1.5`} value={viewedProjectId ?? ''} onChange={e => setPickedProjectId(e.target.value)}>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </div>
+      )}
       <form
         aria-label="Filters"
         className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-6"
@@ -674,7 +714,7 @@ export default function EnterpriseAudit() {
                   <p className="text-xs text-gray-600">{ACTOR_KIND[e.actor.type] ?? e.actor.type}</p>
                 </Td>
                 <Td className="hidden break-all md:table-cell">
-                  {[e.target.type?.replace(/_/g, ' '), e.target.id].filter(Boolean).join(' ')}
+                  {targetText(e.target)}
                   {e.project && <p className="text-xs text-gray-600">{e.project.name ?? 'Deleted project'}{e.environment ? ` · ${e.environment.name ?? 'deleted environment'}` : ''}</p>}
                 </Td>
                 <Td>{OUTCOME[e.outcome] ? <Badge tone={OUTCOME[e.outcome].tone}>{OUTCOME[e.outcome].label}</Badge> : e.outcome}</Td>
@@ -712,7 +752,7 @@ export default function EnterpriseAudit() {
             onChange={setScope}
             tabs={[
               { id: 'workspace', label: 'Whole workspace' },
-              { id: 'project', label: `Project: ${activeProject?.name ?? 'none'}` },
+              { id: 'project', label: `Project: ${viewedProject?.name ?? 'none'}` },
             ]}
           />
           <TabPanel idPrefix="audit-scope" value={scope}>{body}</TabPanel>

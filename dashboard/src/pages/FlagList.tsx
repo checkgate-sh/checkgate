@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Archive, ArchiveRestore, ArrowUpRight, Copy, Eye, Flag as FlagIcon, Pencil, Plus, Search, Trash2 } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowRightLeft, Copy, Eye, Flag as FlagIcon, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import type { Flag, FlagType } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
@@ -28,6 +28,7 @@ import {
   pageOf,
   selectClass,
   useConfirm,
+  focusPageHeading,
   useToast,
 } from '../components/ui'
 
@@ -170,8 +171,11 @@ export default function FlagList() {
   // '/' or Ctrl+K focuses the search box.
   useEffect(() => {
     function handler(e: KeyboardEvent) {
-      const tag = (e.target as HTMLElement).tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      const target = e.target as HTMLElement
+      const tag = target.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return
+      // Never reach behind an open dialog or drawer (WCAG 2.4.3).
+      if (document.querySelector('[aria-modal="true"]')) return
       if (e.key === '/' || (e.key === 'k' && (e.metaKey || e.ctrlKey))) {
         e.preventDefault()
         searchRef.current?.focus()
@@ -186,6 +190,17 @@ export default function FlagList() {
 
   async function toggleEnabled(flag: Flag) {
     if (!activeEnv) return
+    // A protected environment (usually production): one stray click must not
+    // switch a feature for everyone.
+    if (activeEnv.protected) {
+      const ok = await confirm({
+        title: `Turn ${flag.key} ${flag.is_enabled ? 'off' : 'on'} in ${activeEnv.name}?`,
+        message: `${activeEnv.name} is a protected environment. The change applies to everyone using it.`,
+        confirmLabel: flag.is_enabled ? 'Turn off' : 'Turn on',
+        tone: flag.is_enabled ? 'danger' : 'default',
+      })
+      if (!ok) return
+    }
     setBusyKey(flag.key)
     try {
       const result = await api.patchFlag(activeEnv.id, flag.key, { is_enabled: !flag.is_enabled })
@@ -213,6 +228,8 @@ export default function FlagList() {
     try {
       await api.deleteFlag(activeEnv.id, key)
       setFlags(prev => prev.filter(f => f.key !== key))
+      // The row (and the button that had focus) is gone.
+      window.setTimeout(focusPageHeading, 0)
       toast.success(`Flag ${key} deleted.`)
     } catch (e) {
       toast.error(errorText(e))
@@ -232,6 +249,7 @@ export default function FlagList() {
           ? prev.filter(f => f.key !== flag.key)
           : prev.map(f => (f.key === flag.key ? updated : f)),
       )
+      if (!showArchived && !flag.archived_at) window.setTimeout(focusPageHeading, 0)
       toast.success(flag.archived_at ? `Flag ${flag.key} restored.` : `Flag ${flag.key} archived. It keeps working; turn on "Show archived" to see it.`)
     } catch (e) {
       toast.error(errorText(e))
@@ -430,9 +448,9 @@ export default function FlagList() {
               head={
                 <>
                   <Th>Key</Th>
-                  <Th>Description</Th>
-                  <Th>Rollout</Th>
-                  <Th>Rules</Th>
+                  <Th className="hidden md:table-cell">Description</Th>
+                  <Th className="hidden md:table-cell">Rollout</Th>
+                  <Th className="hidden lg:table-cell">Rules</Th>
                   <Th>Status</Th>
                   <Th className="text-right">Actions</Th>
                 </>
@@ -458,16 +476,17 @@ export default function FlagList() {
                           ))}
                         </ul>
                       )}
+                      {flag.description && <p className="mt-1 max-w-[14rem] truncate text-xs text-gray-600 md:hidden">{flag.description}</p>}
                     </Td>
-                    <Td>
+                    <Td className="hidden md:table-cell">
                       <span className="block max-w-xs truncate text-gray-700" title={flag.description ?? undefined}>
                         {flag.description ?? <span className="text-gray-600">No description</span>}
                       </span>
                     </Td>
-                    <Td className="whitespace-nowrap tabular-nums">
+                    <Td className="hidden whitespace-nowrap tabular-nums md:table-cell">
                       {flag.rollout_percentage != null ? `${flag.rollout_percentage}%` : 'Everyone'}
                     </Td>
-                    <Td className="whitespace-nowrap">
+                    <Td className="hidden whitespace-nowrap lg:table-cell">
                       {flag.rules.length > 0 ? (
                         <Badge tone="warning">{flag.rules.length} rule{flag.rules.length !== 1 ? 's' : ''}</Badge>
                       ) : (
@@ -478,7 +497,7 @@ export default function FlagList() {
                       {canWrite ? (
                         <div className="flex items-center gap-2">
                           <Toggle
-                            label={`Flag ${flag.key} on`}
+                            label={`Flag ${flag.key}`}
                             checked={flag.is_enabled}
                             disabled={busy}
                             size="sm"
@@ -492,12 +511,13 @@ export default function FlagList() {
                     </Td>
                     <Td>
                       <div className="flex items-center justify-end gap-0.5">
-                        <IconButton label={`Copy key ${flag.key}`} icon={<Copy />} size="sm" onClick={() => copyKey(flag.key)} />
+                        <IconButton label={`Copy key ${flag.key}`} icon={<Copy />} size="sm" className="hidden sm:inline-flex" onClick={() => copyKey(flag.key)} />
                         {canCopyElsewhere && (
                           <IconButton
                             label={`Copy ${flag.key} to another environment`}
-                            icon={<ArrowUpRight />}
+                            icon={<ArrowRightLeft />}
                             size="sm"
+                            className="hidden sm:inline-flex"
                             onClick={() => setCopyingFlag(flag)}
                           />
                         )}
@@ -513,6 +533,7 @@ export default function FlagList() {
                               label={flag.archived_at ? `Restore flag ${flag.key}` : `Archive flag ${flag.key}`}
                               icon={flag.archived_at ? <ArchiveRestore /> : <Archive />}
                               size="sm"
+                              className="hidden sm:inline-flex"
                               disabled={busy}
                               onClick={() => void toggleArchived(flag)}
                             />

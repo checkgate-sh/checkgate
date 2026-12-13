@@ -37,8 +37,15 @@ export const CREDENTIAL_KINDS = [
   },
 ] as const
 
-export function CredentialKinds({ highlight }: { readonly highlight?: (typeof CREDENTIAL_KINDS)[number]['id'] }) {
-  return (
+export function CredentialKinds({
+  highlight,
+  collapsible = true,
+}: {
+  readonly highlight?: (typeof CREDENTIAL_KINDS)[number]['id']
+  /** Shown as a closed disclosure ("About the three kinds of credentials"), so it does not push the task down. */
+  readonly collapsible?: boolean
+}) {
+  const list = (
     <ul className="grid gap-3 md:grid-cols-3" aria-label="Kinds of credentials">
       {CREDENTIAL_KINDS.map(k => {
         const Icon = k.icon
@@ -62,5 +69,15 @@ export function CredentialKinds({ highlight }: { readonly highlight?: (typeof CR
         )
       })}
     </ul>
+  )
+  if (!collapsible) return list
+  return (
+    <details className="group rounded-lg border border-gray-200 bg-white">
+      <summary className="cursor-pointer select-none rounded-lg px-4 py-2.5 text-sm font-medium text-gray-800 hover:bg-gray-50">
+        About the three kinds of credentials
+        {highlight && <span className="ml-1 font-normal text-gray-600">(this page: {CREDENTIAL_KINDS.find(k => k.id === highlight)?.name.toLowerCase()})</span>}
+      </summary>
+      <div className="px-4 pb-4 pt-1">{list}</div>
+    </details>
   )
 }

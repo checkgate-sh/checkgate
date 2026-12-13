@@ -120,6 +120,7 @@ export function PersonalAccessTokensSection({ id = 'tokens' }: { readonly id?: s
         <CredentialKinds highlight="pat" />
         {revealedToken && (
           <SecretReveal
+            hashedOnServer
             title={`Token "${revealedToken.name}" created`}
             value={revealedToken.token}
             kind="token"

@@ -18,7 +18,6 @@ import {
   Table,
   Td,
   Th,
-  buttonClass,
   codeClass,
   formatDate,
   inputClass,
@@ -199,7 +198,7 @@ export default function Projects() {
                         to={`/projects/${p.id}`}
                         aria-label={`Settings of project ${p.name}`}
                         title={`Settings of project ${p.name}`}
-                        className={buttonClass('ghost', 'sm', 'h-8 w-8 px-0')}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-600 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
                       >
                         <Settings2 className="h-4 w-4" aria-hidden="true" />
                       </Link>

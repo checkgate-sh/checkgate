@@ -321,7 +321,7 @@ describe('enforcement (M2)', () => {
     vi.mocked(ssoApi.policy).mockResolvedValue(POLICY)
     renderWithProviders(<SsoEnforcementSection />)
     const button = await screen.findByRole('button', { name: 'Require single sign-on' })
-    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText(/No enabled provider is verified/)).toBeInTheDocument()
     expect(screen.getByText(/None yet/)).toBeInTheDocument()
     expect(screen.getByText(/CHECKGATE_SSO_RECOVERY=admin-password/)).toBeInTheDocument()
@@ -338,7 +338,7 @@ describe('enforcement (M2)', () => {
     expect(await screen.findByText('Required')).toBeInTheDocument()
     expect(screen.getByText(/recovery override/)).toBeInTheDocument()
     expect(screen.getByText('Cannot sign in')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Make optional' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Make optional' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('requires single sign-on only after a danger confirmation', async () => {

@@ -200,11 +200,10 @@ const TOAST_STYLE: Record<ToastTone, { icon: typeof Info; cls: string }> = {
 
 function ToastRegion({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number) => void }) {
   return (
-    <div
-      aria-live="polite"
-      aria-relevant="additions"
-      className="pointer-events-none fixed inset-x-0 bottom-0 z-[70] flex flex-col items-center gap-2 p-4 sm:items-end"
-    >
+    // Each toast is its own status/alert region (one live region each, no
+    // nesting). At the top on small screens, so it never covers a dialog's
+    // bottom sheet; bottom right from `sm` up.
+    <div className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex flex-col items-center gap-2 p-4 sm:bottom-0 sm:top-auto sm:items-end">
       {toasts.map(t => (
         <ToastItem key={t.id} toast={t} onDismiss={onDismiss} />
       ))}
@@ -214,14 +213,21 @@ function ToastRegion({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: n
 
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number) => void }) {
   const { icon: Icon, cls } = TOAST_STYLE[toast.tone]
-  // Errors stay until dismissed; other notices leave after a while.
+  // Errors stay until dismissed; other notices leave after a time that grows
+  // with their length, paused while pointed at or focused (WCAG 2.2.1).
+  const [paused, setPaused] = useState(false)
+  const text = typeof toast.message === 'string' ? toast.message : ''
   useEffect(() => {
-    if (toast.tone === 'error') return
-    const t = setTimeout(() => onDismiss(toast.id), 6000)
+    if (toast.tone === 'error' || paused) return
+    const t = setTimeout(() => onDismiss(toast.id), Math.max(6000, text.length * 80))
     return () => clearTimeout(t)
-  }, [toast, onDismiss])
+  }, [toast, onDismiss, paused, text.length])
   return (
     <div
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
       role={toast.tone === 'error' ? 'alert' : 'status'}
       className={`pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-lg border p-3 text-sm shadow-lg ${cls}`}
     >

@@ -96,7 +96,7 @@ describe('Playground', () => {
     await user.type(editor, '{{"o": [1]}')
     expect(screen.getByLabelText('Attributes')).toHaveAttribute('aria-invalid', 'true')
     expect(screen.getByText(/must be a JSON object|valid JSON|must be a string/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Evaluate/ })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Evaluate/ })).toHaveAttribute('aria-disabled', 'true')
     expect(api.evaluateFlag).not.toHaveBeenCalled()
   })
 

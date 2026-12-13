@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithProviders } from '../test/render'
-import EnterpriseAudit, { actionLabel, actorText, auditErrorText, changedFields, CATEGORY_LABELS, periodText, retentionChoices } from './EnterpriseAudit'
+import EnterpriseAudit, { actionLabel, actorText, auditErrorText, changedFields, CATEGORY_LABELS, periodText, retentionChoices, targetText } from './EnterpriseAudit'
 import { ApiError, auditLogApi, auditQuery, type AuditEvent, type AuditSettings } from '../api'
 
 vi.mock('../api', async () => {
@@ -24,7 +24,8 @@ const auth = { session: { user: { name: 'Admin', role: 'admin' } } }
 vi.mock('../context/AuthContext', () => ({ useAuth: () => auth }))
 
 const project = { id: 'p1', name: 'Web', permissions: [] as string[] }
-vi.mock('../context/ProjectContext', () => ({ useProject: () => ({ activeProject: project }) }))
+const other = { id: 'p2', name: 'Billing', permissions: [] as string[] }
+vi.mock('../context/ProjectContext', () => ({ useProject: () => ({ activeProject: project, projects: [project, other] }) }))
 
 const SETTINGS: AuditSettings = {
   retention_days: null,
@@ -134,6 +135,23 @@ describe('Audit log page', () => {
     await userEvent.click(screen.getByRole('button', { name: /Apply/ }))
     await waitFor(() => expect(auditLogApi.search).toHaveBeenLastCalledWith(
       expect.objectContaining({ projectId: 'p1', q: 'checkout', outcome: 'denied' }), undefined))
+  })
+
+  it('lets administrators pick another project without the top bar', async () => {
+    renderPage()
+    await screen.findByText('Flag changed')
+    await userEvent.click(screen.getByRole('tab', { name: /Project: Web/ }))
+    await userEvent.selectOptions(await screen.findByLabelText('Project'), 'p2')
+    await waitFor(() => expect(auditLogApi.search).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p2' }), undefined))
+    expect(screen.getByRole('tab', { name: /Project: Billing/ })).toBeInTheDocument()
+  })
+
+  it('names what was affected in words', () => {
+    expect(targetText({ type: 'user', id: '12' })).toBe('Account #12')
+    expect(targetText({ type: 'flag', id: 'checkout' })).toBe('Flag checkout')
+    expect(targetText({ type: 'workspace', id: null })).toBe('Workspace')
+    expect(actionLabel('project.group_grant.remove')).toBe("Group's project access removed")
+    expect(actionLabel('admin.service_account.token.create')).toBe('Service account token created')
   })
 
   it('pages with the cursor', async () => {

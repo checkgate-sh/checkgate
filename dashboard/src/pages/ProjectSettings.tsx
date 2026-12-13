@@ -278,7 +278,7 @@ function SdkKeysPanel({ projectId, projectName }: { projectId: string; projectNa
                   <tr key={k.id}>
                     <Td className="font-medium text-gray-900">{k.name}</Td>
                     <Td>{k.environment_name}</Td>
-                    <Td><code className={codeClass}>{k.prefix}…</code></Td>
+                    <Td><code className={codeClass}>{k.prefix.endsWith('…') ? k.prefix : `${k.prefix}…`}</code></Td>
                     <Td className="whitespace-nowrap text-gray-600">{formatDate(k.created_at)}</Td>
                     <Td className="text-right">
                       <IconButton

@@ -721,7 +721,7 @@ export default function FlagForm({
                   </p>
                 </div>
                 <Toggle
-                  label={isEdit ? `Flag ${flagKey} on` : 'Flag on'}
+                  label={isEdit ? `Flag ${flagKey}` : "Flag enabled"}
                   checked={flag.is_enabled}
                   onChange={next => setField('is_enabled', next)}
                   disabled={!canWrite}

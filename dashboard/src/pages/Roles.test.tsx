@@ -57,7 +57,7 @@ describe('Roles page', () => {
 
   it('cannot delete a role that is still assigned', async () => {
     renderWithProviders(<Roles />)
-    expect(await screen.findByRole('button', { name: 'Delete Developer' })).toBeDisabled()
+    expect(await screen.findByRole('button', { name: 'Delete Developer' })).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('creates a role from grouped, described permissions; viewing the project is always on', async () => {

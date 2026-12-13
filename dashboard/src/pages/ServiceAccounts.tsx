@@ -126,6 +126,7 @@ function OneTimeToken({ token, onDone }: { readonly token: NewServiceToken; read
   const shown = examples.find(e => e.id === tab) ?? examples[0]
   return (
     <SecretReveal
+      hashedOnServer
       title={token.rotated_from ? `New token "${token.name}" (replaces the old one)` : `New token "${token.name}"`}
       value={token.token}
       kind="token"

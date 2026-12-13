@@ -515,16 +515,16 @@ export default function Users() {
             <>
               <Th>User</Th>
               <Th>Workspace role</Th>
-              <Th>Status</Th>
-              {isAdmin && <Th>Sessions</Th>}
-              <Th>Joined</Th>
+              <Th className="hidden md:table-cell">Status</Th>
+              {isAdmin && <Th className="hidden lg:table-cell">Sessions</Th>}
+              <Th className="hidden lg:table-cell">Joined</Th>
               {isAdmin && <Th srOnly>Actions</Th>}
             </>
           }
         >
           {users.map(user => (
             <tr key={user.id}>
-              <Td className="min-w-[16rem]">
+              <Td className="min-w-[12rem] md:min-w-[16rem]">
                 <div className="flex items-center gap-3">
                   <span aria-hidden="true" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-800">
                     {user.name.charAt(0).toUpperCase()}
@@ -535,6 +535,7 @@ export default function Users() {
                       {isMe(user) && <span className="ml-2 text-xs font-normal text-gray-600">(you)</span>}
                     </p>
                     <p className="text-xs text-gray-600">{user.email}</p>
+                    <div className="mt-1 md:hidden"><StatusBadge user={user} /></div>
                     {(user.emergency_access || (user.sso_identities ?? 0) > 0) && (
                       <p className="mt-1 flex flex-wrap gap-1">
                         {user.emergency_access && (
@@ -564,9 +565,9 @@ export default function Users() {
                   <Badge tone={user.role === 'admin' ? 'brand' : 'neutral'}>{workspaceRoleLabel(user.role)}</Badge>
                 )}
               </Td>
-              <Td><StatusBadge user={user} /></Td>
-              {isAdmin && <Td>{user.active_sessions ?? 0}</Td>}
-              <Td className="whitespace-nowrap">{formatDate(user.created_at)}</Td>
+              <Td className="hidden md:table-cell"><StatusBadge user={user} /></Td>
+              {isAdmin && <Td className="hidden lg:table-cell">{user.active_sessions ?? 0}</Td>}
+              <Td className="hidden whitespace-nowrap lg:table-cell">{formatDate(user.created_at)}</Td>
               {isAdmin && (
                 <Td>
                   <div className="flex justify-end gap-0.5">

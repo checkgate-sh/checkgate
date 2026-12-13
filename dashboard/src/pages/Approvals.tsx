@@ -4,6 +4,7 @@ import { History, ListChecks, LifeBuoy, ScrollText, ShieldCheck } from 'lucide-r
 import { adminGrantsApi, ssoApi, userApi, type AdminGrantRequest, type RecoveryRequest } from '../api'
 import { useAuth } from '../context/AuthContext'
 import { useConfirmed } from '../components/Reauth'
+import { invalidatePendingApprovals } from '../hooks/usePendingApprovals'
 import {
   Badge,
   Button,
@@ -60,23 +61,25 @@ const STATUS: Record<AdminGrantRequest['status'], { label: string; tone: Tone }>
  */
 export default function Approvals() {
   const { session } = useAuth()
-  // The session names the person by email; their account id comes from the
-  // (administrator-only) user list, to recognise their own requests.
-  const [myId, setMyId] = useState<number | undefined>(undefined)
+  // The account id comes with the session (servers from M7); an older
+  // server gives only the email, then the administrator-only user list.
+  const sessionId = session?.user.accountId
+  const [lookedUpId, setLookedUpId] = useState<number | undefined>(undefined)
   const email = session?.user.email
   useEffect(() => {
-    if (!email) return
+    if (sessionId !== undefined || !email) return
     let cancelled = false
     userApi
       .page({ q: email, limit: 5, offset: 0 })
       .then(p => {
-        if (!cancelled) setMyId(p.items.find(u => u.email.toLowerCase() === email.toLowerCase())?.id)
+        if (!cancelled) setLookedUpId(p.items.find(u => u.email.toLowerCase() === email.toLowerCase())?.id)
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [email])
+  }, [sessionId, email])
+  const myId = sessionId ?? lookedUpId
   const [grants, setGrants] = useState<AdminGrantRequest[] | null>(null)
   const [recoveries, setRecoveries] = useState<RecoveryRequest[] | null>(null)
   const [error, setError] = useState('')
@@ -106,6 +109,7 @@ export default function Approvals() {
       await run(async () => {
         await action()
         toast.success(done)
+        invalidatePendingApprovals()
         await load()
       })
     } catch (err) {

@@ -100,7 +100,7 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
                 { term: 'Server address', detail: <code className={codeClass}>{apiOrigin}</code> },
                 {
                   term: 'Dashboard sessions',
-                  detail: 'Kept in an HttpOnly, SameSite=Strict cookie that page scripts cannot read. How long a session lasts is set by the server operator.',
+                  detail: 'Your sign-in is kept in a secure browser cookie that page scripts cannot read. How long a session lasts is set by the server operator.',
                 },
               ]}
             />
@@ -111,7 +111,7 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
             title="Credentials"
             description="Three kinds of credentials reach Checkgate. Use the one that matches who, or what, is acting."
           >
-            <CredentialKinds />
+            <CredentialKinds collapsible={false} />
             <ul className="mt-4 divide-y divide-gray-100 rounded-lg border border-gray-200">
               <LinkRow to="/account#tokens" title="My account: personal access tokens" description="Create and revoke your own tokens." />
               <LinkRow to="/service-accounts" title="Service accounts" description="Identities and tokens for CI and other automation." />
@@ -135,7 +135,7 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
               </div>
               <p className="text-sm text-gray-600">
                 Replace <code className={codeClass}>sk_live_…</code> with a key from{' '}
-                <Link to="/sdk-keys" className="font-medium text-brand-700 hover:underline">SDK keys</Link>{' '}
+                <Link to="/sdk-keys" className="font-medium text-brand-700 underline underline-offset-2 hover:no-underline">SDK keys</Link>{' '}
                 (or the key shown during setup).
               </p>
             </div>
@@ -154,7 +154,7 @@ const enabled = client.getBool('feature_x', false, { userId: req.user.id })`
           <SectionCard icon={Link2} title="Your account">
             <p className="text-sm text-gray-700">
               Your password, linked identities, sessions and personal access tokens are on{' '}
-              <Link to="/account" className="font-medium text-brand-700 hover:underline">My account</Link>.
+              <Link to="/account" className="font-medium text-brand-700 underline underline-offset-2 hover:no-underline">My account</Link>.
             </p>
           </SectionCard>
         </div>
