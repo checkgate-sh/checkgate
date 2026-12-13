@@ -281,6 +281,10 @@ jobs:
           # v0.2.1 binary).
           cargo test -p server --test service_accounts -- --nocapture
           cargo test -p server --test credential_lifecycle -- --nocapture
+          # v0.3.0 M6: audit coverage of every mutating route, atomic audit
+          # writes, audit visibility and privacy, search, export, retention,
+          # service-account incident response, administrator bootstrap.
+          cargo test -p server --test audit_log -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.
@@ -432,6 +436,20 @@ jobs:
           SERVER_BIN="$PWD/target/debug/server" \
             DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_operator \
             integrations/kubernetes-operator/test/e2e/run-real-server.sh
+
+      # v0.3.0 M6: service-account tokens in the Terraform provider (its own
+      # Configure/Create/Read/Update/Delete in open, approval and protected
+      # environments) and the CLI (typegen within the project role). The
+      # operator run above and the MCP end-to-end test cover the others.
+      - name: Terraform provider and CLI with a service-account token
+        env:
+          PGPASSWORD: postgres
+          REDIS_URL: redis://localhost:6379/7
+        run: |
+          psql -h localhost -U postgres -c 'CREATE DATABASE checkgate_service_tokens'
+          SERVER_BIN="$PWD/target/debug/server" \
+            DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_service_tokens \
+            scripts/service-token-e2e.sh
 
       # Every SDK's real client, transport and engine against a real server:
       # bootstrap, live updates, reconnect, half-open detection, poll

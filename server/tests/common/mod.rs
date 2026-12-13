@@ -14,6 +14,7 @@
 
 pub mod chaos;
 pub mod cluster;
+pub mod routes;
 pub mod sdk;
 
 use serde_json::{Value, json};
