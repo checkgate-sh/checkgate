@@ -100,9 +100,11 @@ const EXPORT_BATCH: i64 = 500;
 /// Exports streaming at once on one instance.
 const EXPORT_CONCURRENCY: usize = 2;
 /// Per-statement bound of search and detail queries, and of each export
-/// batch; the size check of an export gets [`COUNT_TIMEOUT`].
+/// batch; the size check of an export gets [`COUNT_TIMEOUT`] (it visits up
+/// to 1,000,001 index entries, 2–17 s measured at 1,000,000 events on a
+/// loaded host; it runs only while holding one of the two export slots).
 const QUERY_TIMEOUT: &str = "5s";
-const COUNT_TIMEOUT: &str = "10s";
+const COUNT_TIMEOUT: &str = "30s";
 /// Longest free-text filter value.
 const FILTER_TEXT_MAX: usize = 320;
 
@@ -414,6 +416,11 @@ impl Filters {
         }
         if let Some(o) = self.outcome {
             qb.push(" AND e.outcome = ").push_bind(o);
+            // Lets the planner use `audit_events_unsuccessful_time` (migration
+            // 040) even with a generic plan, where `$n` is unknown.
+            if o != Outcome::Success.as_str() {
+                qb.push(" AND e.outcome <> 'success'");
+            }
         }
         if let Some(id) = self.actor_id {
             qb.push(" AND e.actor_id = ").push_bind(id);

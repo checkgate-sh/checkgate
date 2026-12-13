@@ -49,7 +49,7 @@ The same rule applies to search, event details and exports. An event outside you
 
 Filter by category, result, kind of actor, date range and free text (part of the action, the affected id, or the actor's recorded name). Results are newest first, 50 per page, with **Older** and **Newer** to move through them. The order is fixed (time, then event id): paging repeats no event, and newer events never shift the pages you are reading.
 
-Free-text search is not indexed: on a large log, choose a date range first. Every query has a time limit; if it is reached, Checkgate asks you to narrow the search.
+Free-text search is not indexed: on a large log (hundreds of thousands of events), choose a short date range first, such as the last day; the other filters are indexed. Every query has a time limit; if it is reached, Checkgate asks you to narrow the search.
 
 ## Export
 

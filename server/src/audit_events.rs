@@ -518,31 +518,29 @@ fn looks_like_secret(s: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
 }
 
-fn sanitize(value: Value, depth: usize) -> Value {
+/// Replaces secrets in `value`, in place (no copy of the payload).
+fn sanitize(value: &mut Value, depth: usize) {
     if depth > DEPTH_MAX {
-        return Value::String("[truncated]".into());
+        *value = Value::String("[truncated]".into());
+        return;
     }
     match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| {
-                    let v = if is_secret_key(&k) && !v.is_null() {
-                        Value::String(REDACTED.into())
-                    } else {
-                        sanitize(v, depth.saturating_add(1))
-                    };
-                    (k, v)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| sanitize(v, depth.saturating_add(1)))
-                .collect(),
-        ),
-        Value::String(s) if looks_like_secret(&s) => Value::String(REDACTED.into()),
-        other => other,
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_secret_key(k) && !v.is_null() {
+                    *v = Value::String(REDACTED.into());
+                } else {
+                    sanitize(v, depth.saturating_add(1));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for v in items.iter_mut() {
+                sanitize(v, depth.saturating_add(1));
+            }
+        }
+        Value::String(s) if looks_like_secret(s) => *value = Value::String(REDACTED.into()),
+        _ => {}
     }
 }
 
@@ -550,12 +548,15 @@ fn json_len(v: &Value) -> usize {
     serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
 }
 
-/// `details` as stored: sanitized, and bounded to [`DETAILS_MAX`] bytes.
-pub(crate) fn bound_details(details: Value) -> Value {
-    let details = sanitize(details, 0);
-    let len = json_len(&details);
+/// `details` as stored, as JSON text: sanitized, and bounded to
+/// [`DETAILS_MAX`] bytes. Serialized once in the common case (the text is
+/// what is sent to the database).
+pub(crate) fn details_text(mut details: Value) -> String {
+    sanitize(&mut details, 0);
+    let text = details.to_string();
+    let len = text.len();
     if len <= DETAILS_MAX {
-        return details;
+        return text;
     }
     // Room for the markers below; every kept field counts its key, value
     // and separators, so the result never exceeds DETAILS_MAX (review L3).
@@ -576,7 +577,13 @@ pub(crate) fn bound_details(details: Value) -> Value {
     }
     kept.insert("truncated".into(), Value::Bool(true));
     kept.insert("original_bytes".into(), Value::from(len));
-    Value::Object(kept)
+    Value::Object(kept).to_string()
+}
+
+/// [`details_text`], parsed back (tests).
+#[cfg(test)]
+fn bound_details(details: Value) -> Value {
+    serde_json::from_str(&details_text(details)).unwrap_or(Value::Null)
 }
 
 /// The host of a destination URL (webhooks, integrations): what an audit
@@ -632,7 +639,7 @@ pub(crate) async fn record_at(
         "INSERT INTO audit_events (actor_type, actor_id, actor_display, auth_method, credential_id, \
              client_ip, user_agent, action, outcome, target_type, target_id, details, \
              project_id, environment_id) \
-         VALUES ($1, $2, $3, $4, $5, $6::inet, $7, $8, $9, $10, $11, $12, \
+         VALUES ($1, $2, $3, $4, $5, $6::inet, $7, $8, $9, $10, $11, $12::jsonb, \
              COALESCE($13::uuid, (SELECT project_id FROM environments WHERE id = $14::uuid)), \
              $14::uuid)",
     )
@@ -658,7 +665,7 @@ pub(crate) async fn record_at(
             .as_deref()
             .map(|t| crate::sessions::truncate(t, TEXT_MAX)),
     )
-    .bind(event.details.map(bound_details))
+    .bind(event.details.map(details_text))
     .bind(place.project_id)
     .bind(place.environment_id)
     .execute(conn)
@@ -821,24 +828,7 @@ pub(crate) async fn record_flag(
     } else {
         (actor.display.as_deref(), actor.user_id)
     };
-    let flag_audit_id: i64 = sqlx::query_scalar(
-        "INSERT INTO flag_audit_log \
-         (environment_id, flag_key, actor_email, actor_user_id, action, before_data, after_data, metadata) \
-         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
-    )
-    .bind(change.environment_id)
-    .bind(change.flag_key)
-    .bind(legacy_email)
-    .bind(legacy_id)
-    .bind(change.action.legacy())
-    .bind(change.before)
-    .bind(change.after)
-    .bind(change.metadata)
-    .fetch_one(&mut *conn)
-    .await?;
-
     let mut details = Map::new();
-    details.insert("flag_audit_id".into(), Value::from(flag_audit_id));
     if let Some(Value::Object(meta)) = change.metadata {
         for (k, v) in meta {
             details.insert(k.clone(), v.clone());
@@ -850,20 +840,49 @@ pub(crate) async fn record_flag(
     if let Some(after) = change.after {
         details.insert("after".into(), after.clone());
     }
-    record_at(
-        conn,
-        Event {
-            action: change.action.action(),
-            outcome: Outcome::Success,
-            actor,
-            client,
-            target_type: Some("flag"),
-            target_id: Some(change.flag_key.to_string()),
-            details: Some(Value::Object(details)),
-        },
-        Place::environment(change.environment_id),
+    // One statement for both rows (one round trip, as a flag change cost
+    // before the workspace event existed); `flag_audit_id` links them and is
+    // added after bounding, so it is always present.
+    sqlx::query(
+        "WITH f AS ( \
+             INSERT INTO flag_audit_log \
+                 (environment_id, flag_key, actor_email, actor_user_id, action, before_data, \
+                  after_data, metadata) \
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8) RETURNING id) \
+         INSERT INTO audit_events (actor_type, actor_id, actor_display, auth_method, \
+             credential_id, client_ip, user_agent, action, outcome, target_type, target_id, \
+             details, project_id, environment_id) \
+         SELECT $9, $10, $11, $12, $13, $14::inet, $15, $16, 'success', 'flag', $17, \
+             jsonb_set($18::jsonb, '{flag_audit_id}', to_jsonb(f.id)), \
+             (SELECT project_id FROM environments WHERE id = $1::uuid), $1::uuid \
+         FROM f",
     )
-    .await
+    .bind(change.environment_id)
+    .bind(change.flag_key)
+    .bind(legacy_email)
+    .bind(legacy_id)
+    .bind(change.action.legacy())
+    .bind(change.before)
+    .bind(change.after)
+    .bind(change.metadata)
+    .bind(actor.actor_type())
+    .bind(actor.user_id)
+    .bind(
+        actor
+            .display
+            .as_deref()
+            .map(|d| crate::sessions::truncate(d, TEXT_MAX)),
+    )
+    .bind(actor.auth_method)
+    .bind(actor.credential_id)
+    .bind(client.ip_text())
+    .bind(client.user_agent.as_deref())
+    .bind(change.action.action().as_str())
+    .bind(crate::sessions::truncate(change.flag_key, TEXT_MAX))
+    .bind(details_text(Value::Object(details)))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
