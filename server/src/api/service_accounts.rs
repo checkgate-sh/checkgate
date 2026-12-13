@@ -742,6 +742,9 @@ async fn enable(
         .map_err(internal("Failed to begin transaction"))?;
     lock_admin(&mut tx, &claims).await?;
     if lock_account(&mut tx, id).await? {
+        // Anything still pending was filed before the disable: withdrawn now,
+        // in case the disable skipped a row an approval held (M8 review M1).
+        withdraw_pending(&mut tx, (&ctx, &claims, &client), id, "disabled").await?;
         sqlx::query(
             "UPDATE service_accounts SET disabled_at = NULL, updated_at = NOW() WHERE id = $1",
         )
