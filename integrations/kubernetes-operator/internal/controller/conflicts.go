@@ -133,19 +133,16 @@ func (r *FeatureFlagReconciler) canManage(ctx context.Context, p *flagsv1alpha1.
 	}
 	if _, err := r.readToken(ctx, p); err != nil {
 		var ref *refusal
-		if errors.As(err, &ref) || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || !isAPIError(err) {
+		// Only a definite answer rules a peer out: refused, missing,
+		// forbidden or empty. Anything else (a cache that has not started, a
+		// cancelled context) is retried rather than taken as "cannot manage",
+		// which would briefly hand the flag to another object (M8 review L4).
+		if errors.As(err, &ref) || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || errors.Is(err, errNoTokenKey) {
 			return false, nil
 		}
 		return false, fmt.Errorf("checking whether FeatureFlag %s/%s can manage the flag: %w", p.Namespace, p.Name, err)
 	}
 	return true, nil
-}
-
-// isAPIError reports whether err came from the Kubernetes API or cache
-// rather than from the Secret's contents (an empty or missing key).
-func isAPIError(err error) bool {
-	var status apierrors.APIStatus
-	return errors.As(err, &status)
 }
 
 // isCredentialRejected reports whether Checkgate rejected p's token for its
