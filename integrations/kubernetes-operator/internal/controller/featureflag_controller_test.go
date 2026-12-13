@@ -95,10 +95,14 @@ func newFF(url string, withFinalizer bool) *flagsv1alpha1.FeatureFlag {
 	return ff
 }
 
+// tokenSecret is the operator's token Secret, labelled for the operator.
 func tokenSecret() *corev1.Secret {
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "cg-token", Namespace: "default"},
-		Data:       map[string][]byte{"token": []byte("tok_rw")},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cg-token", Namespace: "default",
+			Labels: map[string]string{TokenSecretLabel: "true"},
+		},
+		Data: map[string][]byte{"token": []byte("tok_rw")},
 	}
 }
 

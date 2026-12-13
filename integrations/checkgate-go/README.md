@@ -33,8 +33,15 @@ if _, err := c.UpdateFlag(ctx, envID, "new-homepage", flag); err == checkgate.Er
   `202` instead of `ErrApprovalRequired`
 - **Segments**: `GetSegment`, `CreateSegment`, `UpdateSegment` (partial),
   `ReplaceSegment` (sets every field, clearing what is empty), `DeleteSegment`
-- **Errors**: `*APIError` (carries the HTTP status), `NotFound(err)`, `ErrApprovalRequired`
+- **Errors**: `*APIError` (carries the HTTP status), `NotFound(err)`, `ErrApprovalRequired`,
+  `ErrResponseTooLarge`
 - **Options**: `WithHTTPClient`, `WithUserAgent`
+
+Redirects are never followed (also with `WithHTTPClient`, whose client is
+copied, not modified): a `3xx` is returned as an `*APIError`, so the token is
+never resent to the redirect target. A successful response body larger than
+`MaxResponseBytes` (8 MiB) is refused with `ErrResponseTooLarge` instead of
+being read into memory.
 
 Auth is a Bearer token: a `read_write` personal access token. SDK keys are
 limited to the SDK endpoints (stream, snapshot, impressions/events) and are

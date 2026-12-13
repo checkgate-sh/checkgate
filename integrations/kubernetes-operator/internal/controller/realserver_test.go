@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -98,10 +97,8 @@ func TestRealServerApproval(t *testing.T) {
 	}
 
 	s := testScheme(t)
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "cg-token", Namespace: "default"},
-		Data:       map[string][]byte{"token": []byte(opTok)},
-	}
+	secret := tokenSecret()
+	secret.Data["token"] = []byte(opTok)
 	ff := newFF(url, true)
 	ff.Spec.EnvironmentID = env
 	ff.Spec.Key = key
