@@ -3373,6 +3373,99 @@ async fn shorter_retention_needs_a_second_administrator() {
     drop((other, pinned));
 }
 
+/// Security review follow-ups (M7): expired retention requests are closed
+/// with an audit event; an untenured approver and a demoted requester are
+/// refused for this kind too; the session names the account id.
+#[tokio::test]
+async fn retention_request_edge_cases() {
+    let Some(fx) = Fx::new("cg_audit_retention_edges", &[]).await else {
+        return;
+    };
+    let me = request(&fx.admin, "GET", &fx.url("/api/auth/me"), None, 200).await;
+    assert!(me["user_id"].as_i64().is_some(), "{me}");
+
+    // An expired request is closed (audited) when the next one is filed.
+    let first = request(
+        &fx.admin,
+        "PUT",
+        &fx.url("/api/audit/settings"),
+        Some(json!({ "retention_days": 90 })),
+        202,
+    )
+    .await["retention_request"]["id"]
+        .as_i64()
+        .unwrap();
+    sqlx::query(
+        "UPDATE admin_grant_requests SET expires_at = NOW() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    let mark = fx.mark().await;
+    let second = request(
+        &fx.admin,
+        "PUT",
+        &fx.url("/api/audit/settings"),
+        Some(json!({ "retention_days": 90 })),
+        202,
+    )
+    .await["retention_request"]["id"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(first, second, "an expired request is never reused");
+    let closed: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE id > $1 AND action = 'admin.admin_grant.reject'",
+    )
+    .bind(mark)
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(
+        (
+            closed[0]["request_id"].as_i64(),
+            closed[0]["reason"].as_str()
+        ),
+        (Some(first), Some("expired"))
+    );
+
+    // An administrator since less than a day before the request cannot approve.
+    let fresh = fx.user("fresh@acme.test").await;
+    grant_admin_with(&fx.db_url, fresh, false).await;
+    let fresh_c = login(&fx.server, "fresh@acme.test", PASSWORD).await;
+    let r = fresh_c
+        .post(fx.url(&format!("/api/admin-grant-requests/{second}/approve")))
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // A requester who is no longer an administrator voids the request.
+    sqlx::query("UPDATE users SET role = 'viewer' WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let r = fx
+        .admin2
+        .post(fx.url(&format!("/api/admin-grant-requests/{second}/approve")))
+        .header("X-Checkgate-Request", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "requester_not_admin");
+    let (_, settings) = get(&fx.admin2, &fx.url("/api/audit/settings")).await;
+    assert_eq!(
+        settings["retention_days"],
+        Value::Null,
+        "nothing was shortened"
+    );
+}
+
 #[tokio::test]
 async fn the_operator_can_pin_the_retention_period() {
     let Some(fx) = Fx::new(

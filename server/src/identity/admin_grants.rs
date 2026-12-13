@@ -420,7 +420,7 @@ pub(crate) async fn audit_filed(
 const RETENTION_KIND: &str = "audit_retention";
 
 /// What [`file_retention`] recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetentionFiled {
     /// The pending request.
     pub id: i64,
@@ -429,6 +429,8 @@ pub(crate) struct RetentionFiled {
     pub created: bool,
     /// A pending request for another period that this one replaced.
     pub superseded: Option<i64>,
+    /// Requests that had expired, closed now (the caller audits them).
+    pub expired: Vec<i64>,
 }
 
 /// Asks for a shorter retention period of `days`, inside the caller's
@@ -459,12 +461,14 @@ pub(crate) async fn file_retention(
             "approver_required",
         ));
     }
-    sqlx::query(
+    // An expired request still holds the one-pending slot: close it, and let
+    // the caller audit that (security review L3).
+    let expired: Vec<i64> = sqlx::query_scalar(
         "UPDATE admin_grant_requests SET outcome = 'cancelled', decided_at = NOW() \
-         WHERE kind = $1 AND outcome IS NULL AND expires_at <= NOW()",
+         WHERE kind = $1 AND outcome IS NULL AND expires_at <= NOW() RETURNING id",
     )
     .bind(RETENTION_KIND)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(internal("Failed to close an expired request"))?;
     let pending: Option<(i64, i32)> = sqlx::query_as(
@@ -488,6 +492,7 @@ pub(crate) async fn file_retention(
                 id,
                 created: false,
                 superseded: None,
+                expired,
             });
         }
         Some((id, _)) => {
@@ -519,6 +524,7 @@ pub(crate) async fn file_retention(
         id,
         created: true,
         superseded,
+        expired,
     })
 }
 

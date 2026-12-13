@@ -143,6 +143,9 @@ async fn count_attempts(
 /// Shape returned by `/api/auth/login`, `/api/auth/me`, and `/api/setup/complete`.
 #[derive(Serialize)]
 pub struct UserInfo {
+    /// The account's id (v0.3.0 M7: the dashboard recognises the signed-in
+    /// person's own requests and memberships by it, not by email).
+    pub user_id: i64,
     pub email: String,
     pub name: String,
     pub role: String,
@@ -817,6 +820,7 @@ pub async fn login(
             .clear(jar)
             .add(state.sessions.cookie_for(method, session.token)),
         Json(UserInfo {
+            user_id,
             email,
             name,
             role,
@@ -911,6 +915,7 @@ pub async fn me(
     let is_setup_complete = get_is_setup_complete(&state).await;
 
     Ok(Json(UserInfo {
+        user_id: session.user_id,
         email: session.email,
         name: session.name,
         role: session.role,
@@ -1100,6 +1105,7 @@ pub async fn setup_complete(
     Ok((
         signed_in(&state, jar, session.token),
         Json(UserInfo {
+            user_id,
             email,
             name,
             role: "admin".into(),
