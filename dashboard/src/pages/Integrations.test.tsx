@@ -1,9 +1,12 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import Integrations, { describeTestError, describeTestResult, eventLabel } from './Integrations'
 import { integrationsApi } from '../api'
 import type { Integration } from '../types'
+import { renderWithProviders } from '../test/render'
+
+const render = renderWithProviders
 
 const SLACK: Integration = {
   id: 'int-1',
@@ -107,15 +110,15 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Microsoft Teams' }))
+    await user.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
     await user.type(screen.getByPlaceholderText('e.g. #engineering'), '#ops')
     await user.type(
       screen.getByPlaceholderText(/hooks\.slack\.com/),
       'https://outlook.office.com/webhook/abc',
     )
     // Pick a single event so the filter is exercised, not just the default.
-    const form = screen.getByText('Connect a channel').closest('form')!
-    await user.click(within(form).getByRole('button', { name: 'Flag deleted' }))
+    const form = screen.getByRole('form', { name: 'Connect a channel' })
+    await user.click(within(form).getByRole('checkbox', { name: 'Flag deleted' }))
     await user.click(screen.getByRole('button', { name: 'Connect' }))
 
     await waitFor(() => {
@@ -138,7 +141,29 @@ describe('Integrations page', () => {
     await user.type(screen.getByPlaceholderText(/hooks\.slack\.com/), 'https://x.test/h')
     await user.click(screen.getByRole('button', { name: 'Connect' }))
 
-    expect(await screen.findByText(/422 Unprocessable Entity/)).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/422 Unprocessable Entity/)
+  })
+
+  it('reports a failed toggle instead of failing silently', async () => {
+    const user = userEvent.setup()
+    vi.mocked(integrationsApi.patch).mockRejectedValue(new Error('Forbidden'))
+    render(<Integrations />)
+    await screen.findByText('#engineering')
+
+    await user.click(screen.getByRole('switch', { name: 'Send alerts to #engineering' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/#engineering was not paused\. Forbidden/)
+  })
+
+  it('keeps row actions visible and names them after the channel', async () => {
+    render(<Integrations />)
+    const row = await screen.findByRole('row', { name: /#engineering/ })
+    for (const name of ['Send a test message to #engineering', 'Disconnect #engineering']) {
+      const button = within(row).getByRole('button', { name })
+      expect(button.closest('[class*="opacity-0"]')).toBeNull()
+    }
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Chat alerts')
   })
 
   it('toggles enabled state through the API', async () => {
@@ -147,12 +172,15 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Disable integration' }))
+    const toggle = screen.getByRole('switch', { name: 'Send alerts to #engineering' })
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    await user.click(toggle)
 
     await waitFor(() => {
       expect(integrationsApi.patch).toHaveBeenCalledWith('env-1', 'int-1', { enabled: false })
     })
-    expect(await screen.findByRole('button', { name: 'Enable integration' })).toBeInTheDocument()
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'))
+    expect(screen.getByText('Paused')).toBeInTheDocument()
   })
 
   it('tests the selected integration and reports a delivery', async () => {
@@ -161,7 +189,7 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Send test message' }))
+    await user.click(screen.getByRole('button', { name: 'Send a test message to #engineering' }))
 
     expect(await screen.findByText('Test message delivered (HTTP 200)')).toBeInTheDocument()
     expect(integrationsApi.test).toHaveBeenCalledTimes(1)
@@ -174,7 +202,7 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Send test message' }))
+    await user.click(screen.getByRole('button', { name: 'Send a test message to #engineering' }))
 
     expect(
       await screen.findByText('Test message not delivered: the channel answered HTTP 404'),
@@ -192,7 +220,7 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Send test message' }))
+    await user.click(screen.getByRole('button', { name: 'Send a test message to #engineering' }))
 
     expect(await screen.findByText('Test message not delivered: timed out after 10 s')).toBeInTheDocument()
   })
@@ -203,11 +231,11 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Send test message' }))
+    await user.click(screen.getByRole('button', { name: 'Send a test message to #engineering' }))
 
     expect(await screen.findByText('Test message failed: Forbidden')).toBeInTheDocument()
     // Usable again after a failure.
-    expect(screen.getByRole('button', { name: 'Send test message' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Send a test message to #engineering' })).toBeEnabled()
   })
 
   it('reports a request that timed out', async () => {
@@ -218,7 +246,7 @@ describe('Integrations page', () => {
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Send test message' }))
+    await user.click(screen.getByRole('button', { name: 'Send a test message to #engineering' }))
 
     expect(
       await screen.findByText('Test message: no answer from the server within 20 seconds.'),
@@ -231,7 +259,7 @@ describe('Integrations page', () => {
     vi.mocked(integrationsApi.test).mockReturnValue(new Promise(resolve => { answer = resolve }))
     render(<Integrations />)
     await screen.findByText('#engineering')
-    const button = screen.getByRole('button', { name: 'Send test message' })
+    const button = screen.getByRole('button', { name: 'Send a test message to #engineering' })
 
     await user.dblClick(button)
     await user.click(button)
@@ -247,28 +275,30 @@ describe('Integrations page', () => {
 
   it('removes a row after a confirmed disconnect', async () => {
     const user = userEvent.setup()
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     vi.mocked(integrationsApi.delete).mockResolvedValue(undefined)
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Disconnect integration' }))
+    await user.click(screen.getByRole('button', { name: 'Disconnect #engineering' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Disconnect #engineering?' })
+    await user.click(within(dialog).getByRole('button', { name: 'Disconnect' }))
 
     await waitFor(() => {
-      expect(screen.queryByText('#engineering')).not.toBeInTheDocument()
+      expect(screen.queryByRole('row', { name: /#engineering/ })).not.toBeInTheDocument()
     })
+    expect(integrationsApi.delete).toHaveBeenCalledWith('env-1', 'int-1')
   })
 
   it('keeps the row when the disconnect is cancelled', async () => {
     const user = userEvent.setup()
-    vi.spyOn(window, 'confirm').mockReturnValue(false)
     render(<Integrations />)
     await screen.findByText('#engineering')
 
-    await user.click(screen.getByRole('button', { name: 'Disconnect integration' }))
+    await user.click(screen.getByRole('button', { name: 'Disconnect #engineering' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' }))
 
     expect(integrationsApi.delete).not.toHaveBeenCalled()
-    expect(screen.getByText('#engineering')).toBeInTheDocument()
+    expect(screen.getByRole('row', { name: /#engineering/ })).toBeInTheDocument()
   })
 
   it('offers a retry when loading fails', async () => {
@@ -279,7 +309,7 @@ describe('Integrations page', () => {
     expect(await screen.findByText('boom')).toBeInTheDocument()
 
     vi.mocked(integrationsApi.list).mockResolvedValue([SLACK])
-    await user.click(screen.getByRole('button', { name: /retry/i }))
+    await user.click(screen.getByRole('button', { name: /try again/i }))
 
     expect(await screen.findByText('#engineering')).toBeInTheDocument()
   })
@@ -292,7 +322,8 @@ describe('Integrations page', () => {
 
   it('explains that an empty event selection means all events', async () => {
     render(<Integrations />)
-    const form = (await screen.findByText('Connect a channel')).closest('form')!
+    await screen.findByText('#engineering')
+    const form = screen.getByRole('form', { name: 'Connect a channel' })
     expect(
       within(form).getByText('Nothing selected — every event will be sent.'),
     ).toBeInTheDocument()

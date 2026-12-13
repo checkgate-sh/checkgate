@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
@@ -74,4 +74,51 @@ describe('Setup token step', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/already complete/i)
   })
+})
+
+describe('Setup wizard', () => {
+  it('labels every field, has one heading per step and shows the SDK key once', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { key: 'sk_live_abc', environment_name: 'Development' }))
+    completeSetup.mockResolvedValue({ ok: true })
+    const user = userEvent.setup()
+    renderSetup()
+
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    await user.type(screen.getByLabelText(/setup token/i), 'tok')
+    await user.click(screen.getByRole('button', { name: /get started/i }))
+
+    expect(await screen.findByRole('heading', { level: 1, name: /name your workspace/i })).toBeInTheDocument()
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    await user.type(screen.getByLabelText(/company or workspace name/i), 'Acme')
+    expect(screen.getByLabelText(/first project name/i)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /continue/i }))
+
+    await user.type(screen.getByLabelText('Full name'), 'Jane')
+    await user.type(screen.getByLabelText('Work email'), 'jane@acme.test')
+    await user.type(screen.getByLabelText('Password'), 'correct horse')
+    await user.type(screen.getByLabelText('Confirm password'), 'correct hors')
+    expect(screen.getByText("Passwords don't match.")).toBeInTheDocument()
+    expect(screen.getByLabelText('Confirm password')).toHaveAttribute('aria-invalid', 'true')
+
+    // The show/hide buttons have names and say whether the value is shown.
+    const show = screen.getByRole('button', { name: 'Show password' })
+    expect(show).toHaveAttribute('aria-pressed', 'false')
+    await user.click(show)
+    expect(show).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByLabelText('Password')).toHaveAttribute('type', 'text')
+
+    await user.type(screen.getByLabelText('Confirm password'), 'e')
+    await user.click(screen.getByRole('button', { name: /continue/i }))
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Your SDK key' })).toBeInTheDocument()
+    const key = screen.getAllByText('sk_live_abc').find(el => el.tagName === 'CODE' && el.closest('section'))!
+    expect(key.closest('[aria-live],[role="status"]')).toBeNull()
+    expect(within(key.closest('section')!).getByRole('button', { name: 'Copy SDK key' })).toBeInTheDocument()
+
+    const finish = screen.getByRole('button', { name: /finish setup/i })
+    expect(finish).toBeDisabled()
+    await user.click(screen.getByRole('checkbox', { name: /copied and saved my sdk key/i }))
+    await user.click(finish)
+    expect(completeSetup).toHaveBeenCalledWith('Acme', 'My App', 'Jane', 'jane@acme.test', 'correct horse', 'tok')
+  }, 20_000) // a long typed flow
 })

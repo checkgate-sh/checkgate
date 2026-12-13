@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Download, Filter, RotateCcw, ShieldCheck } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { Archive, Download, Filter, RotateCcw, ScrollText, X } from 'lucide-react'
 import {
   auditLogApi,
   errorCode,
@@ -8,10 +9,34 @@ import {
   type AuditSettings,
 } from '../api'
 import Drawer from '../components/Drawer'
+import { useConfirmed } from '../components/Reauth'
+import {
+  Badge,
+  Button,
+  DescriptionList,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  Loading,
+  Notice,
+  PageHeader,
+  SectionCard,
+  Table,
+  Tabs,
+  TabPanel,
+  Td,
+  Th,
+  formatDateTime,
+  inputClass,
+  labelClass,
+  selectClass,
+  useConfirm,
+  useToast,
+  type Tone,
+} from '../components/ui'
 import { useAuth } from '../context/AuthContext'
 import { useProject } from '../context/ProjectContext'
 import { can, P } from '../permissions'
-import { inputClass, useConfirmed } from './SsoAdmin'
 
 // ---------------------------------------------------------------------------
 // Plain-language labels
@@ -88,10 +113,10 @@ export function actionLabel(action: string): string {
   return `${subject || 'Action'} ${VERBS[verb] ?? verb.replace(/_/g, ' ')}`.trim()
 }
 
-const OUTCOME: Record<string, { label: string; cls: string }> = {
-  success: { label: 'Done', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-100' },
-  failure: { label: 'Failed', cls: 'bg-amber-50 text-amber-700 ring-amber-100' },
-  denied: { label: 'Refused', cls: 'bg-rose-50 text-rose-700 ring-rose-100' },
+const OUTCOME: Record<string, { label: string; tone: Tone }> = {
+  success: { label: 'Done', tone: 'success' },
+  failure: { label: 'Failed', tone: 'warning' },
+  denied: { label: 'Refused', tone: 'danger' },
 }
 
 const ACTOR_KIND: Record<string, string> = {
@@ -145,6 +170,8 @@ export function auditErrorText(err: unknown): string {
       return 'That search took too long. Choose a shorter date range or add a filter.'
     case 'export_too_large':
       return 'That export is too large. Choose a shorter date range or add a filter.'
+    case 'approver_required':
+      return 'Another workspace administrator must approve a shorter period, and there is none. With a single administrator, the server operator sets it (CHECKGATE_AUDIT_RETENTION_DAYS).'
     case 'range_too_long':
     case 'range_required':
     case 'invalid_date':
@@ -175,10 +202,28 @@ function localInput(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function retentionText(s: AuditSettings): string {
-  const kept = s.retention_days === null ? 'kept forever' : `kept for ${s.retention_days} days`
-  if (s.source === 'operator') return `Events are ${kept}. The server operator sets this (it cannot be changed here).`
+/** "90 days", "1 year", "10 years", "forever". */
+export function periodText(days: number | null): string {
+  if (days === null) return 'forever'
+  if (days % 365 === 0) return days === 365 ? '1 year' : `${days / 365} years`
+  return `${days} days`
+}
+
+function retentionSummary(s: AuditSettings): string {
+  const kept = s.retention_days === null ? 'kept forever' : `kept for ${periodText(s.retention_days)}`
+  if (s.source === 'operator') return `Events are ${kept}. The server operator sets this (CHECKGATE_AUDIT_RETENTION_DAYS), so it cannot be changed here.`
   return `Events are ${kept}.`
+}
+
+/**
+ * The periods offered, within the server's bounds (`min_days`–`max_days`,
+ * 30–3650 since M6), plus the current one if it is not a preset.
+ */
+export function retentionChoices(s: Pick<AuditSettings, 'min_days' | 'max_days' | 'retention_days'>): number[] {
+  const presets = [30, 90, 180, 365, 730, 1095, 1825, 3650]
+  const set = new Set(presets.filter(d => d >= s.min_days && d <= s.max_days))
+  if (s.retention_days !== null) set.add(s.retention_days)
+  return [...set].sort((a, b) => a - b)
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +232,7 @@ function retentionText(s: AuditSettings): string {
 
 function Json({ value }: { value: unknown }) {
   return (
-    <pre className="text-[11px] leading-relaxed bg-gray-50 border border-gray-100 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all">
+    <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-gray-200 bg-white p-3 font-mono text-xs leading-relaxed text-gray-800">
       {JSON.stringify(value, null, 2)}
     </pre>
   )
@@ -198,55 +243,59 @@ export function EventDetails({ event }: { event: AuditEvent }) {
   const hasDiff = 'before' in d || 'after' in d
   const changed = changedFields(d.before, d.after)
   const rest = Object.fromEntries(Object.entries(d).filter(([k]) => k !== 'before' && k !== 'after'))
+  const outcome = OUTCOME[event.outcome]
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-5 text-sm">
-      <dl className="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2">
-        <dt className="text-gray-500">When</dt><dd>{formatTime(event.occurred_at)}</dd>
-        <dt className="text-gray-500">Result</dt><dd>{OUTCOME[event.outcome]?.label ?? event.outcome}</dd>
-        <dt className="text-gray-500">Who</dt>
-        <dd>
-          {actorText(event)}
-          <span className="text-gray-500"> · {ACTOR_KIND[event.actor.type] ?? event.actor.type}</span>
-          {event.actor.auth_method && <span className="text-gray-500"> · {METHOD[event.actor.auth_method] ?? event.actor.auth_method}</span>}
-        </dd>
-        {event.client ? (
-          <>
-            <dt className="text-gray-500">From</dt>
-            <dd className="break-all">{[event.client.ip, event.client.user_agent].filter(Boolean).join(' · ') || 'Not recorded'}</dd>
-          </>
-        ) : (
-          <>
-            <dt className="text-gray-500">From</dt>
-            <dd className="text-gray-500">Only workspace administrators see where other people acted from.</dd>
-          </>
-        )}
-        <dt className="text-gray-500">What</dt>
-        <dd>{[event.target.type?.replace(/_/g, ' '), event.target.id].filter(Boolean).join(' ') || '—'}</dd>
-        {event.project && (<><dt className="text-gray-500">Project</dt><dd>{event.project.name ?? 'Deleted project'}{event.environment ? ` · ${event.environment.name ?? 'deleted environment'}` : ''}</dd></>)}
-        <dt className="text-gray-500">Event</dt><dd className="text-gray-500">#{event.id}</dd>
-      </dl>
+    <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-sm sm:p-6">
+      <DescriptionList
+        items={[
+          { term: 'When', detail: formatTime(event.occurred_at) },
+          { term: 'Result', detail: outcome ? <Badge tone={outcome.tone}>{outcome.label}</Badge> : event.outcome },
+          {
+            term: 'Who',
+            detail: (
+              <>
+                {actorText(event)}
+                <span className="text-gray-600"> · {ACTOR_KIND[event.actor.type] ?? event.actor.type}</span>
+                {event.actor.auth_method && <span className="text-gray-600"> · {METHOD[event.actor.auth_method] ?? event.actor.auth_method}</span>}
+              </>
+            ),
+          },
+          {
+            term: 'From',
+            detail: event.client ? (
+              <span className="break-all">{[event.client.ip, event.client.user_agent].filter(Boolean).join(' · ') || 'Not recorded'}</span>
+            ) : (
+              <span className="text-gray-600">Only workspace administrators see where other people acted from.</span>
+            ),
+          },
+          { term: 'What', detail: [event.target.type?.replace(/_/g, ' '), event.target.id].filter(Boolean).join(' ') || '—' },
+          ...(event.project
+            ? [{ term: 'Project', detail: `${event.project.name ?? 'Deleted project'}${event.environment ? ` · ${event.environment.name ?? 'deleted environment'}` : ''}` }]
+            : []),
+          { term: 'Event', detail: <span className="text-gray-600">#{event.id}</span> },
+        ]}
+      />
       {d.truncated === true && (
-        <p className="text-xs text-amber-700 bg-amber-50 rounded-lg p-3">
-          This change was too large to keep in full here. The flag's history still has it.
-        </p>
+        <Notice tone="warning">This change was too large to keep in full here. The flag's history still has it.</Notice>
       )}
       {hasDiff && (
-        <section aria-label="Before and after">
-          <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-2">Before and after</h3>
+        <section aria-labelledby="audit-diff-title">
+          <h3 id="audit-diff-title" className="mb-2 text-sm font-semibold text-gray-900">Before and after</h3>
           {changed.length > 0 && (
-            <p className="mb-2 flex flex-wrap gap-1" aria-label="Changed fields">
-              {changed.map(k => <span key={k} className="px-1.5 py-0.5 bg-blue-50 text-blue-700 rounded text-[11px] font-mono">{k}</span>)}
+            <p className="mb-2 flex flex-wrap items-center gap-1 text-sm text-gray-700">
+              <span>Changed:</span>
+              {changed.map(k => <code key={k} className="rounded bg-brand-50 px-1.5 py-0.5 font-mono text-xs text-brand-900">{k}</code>)}
             </p>
           )}
           <div className="grid gap-3 md:grid-cols-2">
-            <div><p className="text-xs text-gray-500 mb-1">Before</p><Json value={d.before ?? null} /></div>
-            <div><p className="text-xs text-gray-500 mb-1">After</p><Json value={d.after ?? null} /></div>
+            <div><p className="mb-1 text-xs font-medium text-gray-700">Before</p><Json value={d.before ?? null} /></div>
+            <div><p className="mb-1 text-xs font-medium text-gray-700">After</p><Json value={d.after ?? null} /></div>
           </div>
         </section>
       )}
       {Object.keys(rest).length > 0 && (
-        <section aria-label="Details">
-          <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-2">Details</h3>
+        <section aria-labelledby="audit-details-title">
+          <h3 id="audit-details-title" className="mb-2 text-sm font-semibold text-gray-900">Details</h3>
           <Json value={rest} />
         </section>
       )}
@@ -258,56 +307,173 @@ export function EventDetails({ event }: { event: AuditEvent }) {
 // Retention
 // ---------------------------------------------------------------------------
 
-const RETENTION_CHOICES = [30, 90, 180, 365, 730, 1825]
-
 function Retention({ settings, onSaved }: { settings: AuditSettings; onSaved: (s: AuditSettings) => void }) {
-  const [value, setValue] = useState<string>(settings.retention_days === null ? 'forever' : String(settings.retention_days))
+  const current = settings.retention_days
+  const [value, setValue] = useState<string>(current === null ? 'forever' : String(current))
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const { run, prompt } = useConfirmed('/audit-log', 'How long audit events are kept')
-  const choices = useMemo(() => {
-    const set = new Set(RETENTION_CHOICES)
-    if (settings.retention_days !== null) set.add(settings.retention_days)
-    return [...set].sort((a, b) => a - b)
-  }, [settings.retention_days])
+  const [saving, setSaving] = useState(false)
+  const confirm = useConfirm()
+  const toast = useToast()
+  const { run, prompt } = useConfirmed('/audit-log', 'Changing how long audit events are kept', err => setError(auditErrorText(err)))
+  const choices = useMemo(() => retentionChoices(settings), [settings])
+  const pending = settings.pending_reduction ?? null
+  const chosen = value === 'forever' ? null : Number(value)
+  const shorter = chosen !== null && (current === null || chosen < current)
+  const unchanged = chosen === current
 
   async function save() {
     setError('')
-    setNotice('')
+    if (shorter) {
+      const ok = await confirm({
+        title: `Ask to keep events for ${periodText(chosen)}?`,
+        message:
+          'A shorter period needs another workspace administrator to approve it under Approvals. Once approved, older events are deleted for good at the next hourly pass. Keep an export or backups if you need them longer.',
+        confirmLabel: 'Ask for approval',
+        tone: 'danger',
+      })
+      if (!ok) return
+    }
+    setSaving(true)
     try {
       await run(async () => {
-        const next = await auditLogApi.setRetention(value === 'forever' ? null : Number(value))
+        const next = await auditLogApi.setRetention(chosen)
         onSaved(next)
-        setNotice('Saved.')
+        if (next.retention_request) {
+          toast.info('Requested. Another workspace administrator must approve it under Approvals.')
+        } else {
+          toast.success(`Saved. Events are now kept ${chosen === null ? 'forever' : `for ${periodText(chosen)}`}.`)
+        }
       })
     } catch (err) {
       setError(auditErrorText(err))
+    } finally {
+      setSaving(false)
     }
   }
 
   return (
-    <section aria-label="Retention" className="p-4 rounded-xl border border-gray-100 bg-white space-y-2">
+    <SectionCard
+      icon={Archive}
+      title="How long events are kept"
+      description={
+        <>
+          {retentionSummary(settings)}
+          {settings.last_purge_at ? ` Old events were last deleted ${formatTime(settings.last_purge_at)}.` : ''}
+        </>
+      }
+    >
       {prompt}
-      <h2 className="text-sm font-semibold text-gray-900">How long events are kept</h2>
-      <p className="text-sm text-gray-600">{retentionText(settings)}{settings.last_purge_at ? ` Old events were last deleted ${formatTime(settings.last_purge_at)}.` : ''}</p>
-      {settings.editable && (
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="text-sm text-gray-600" htmlFor="retention">Keep events</label>
-          <select id="retention" value={value} onChange={e => setValue(e.target.value)} className="border border-gray-200 rounded-lg px-2 py-1.5 text-sm">
-            {choices.map(d => <option key={d} value={d}>{d} days</option>)}
-            <option value="forever">Forever</option>
-          </select>
-          <button onClick={() => void save()} className="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold rounded-lg">Save</button>
-          <p className="w-full text-xs text-gray-500">
-            At least {settings.min_days} days. Older events are deleted for good about once an hour; keep backups or an export if you need them longer.
-          </p>
-        </div>
+      {pending && (
+        <Notice
+          tone="warning"
+          className="mb-4"
+          title={`Waiting for approval: keep events for ${periodText(pending.retention_days)}`}
+          action={<Link to="/approvals" className="text-sm font-semibold underline underline-offset-2">Open Approvals</Link>}
+        >
+          Asked by {pending.requested_by_name ?? 'a former administrator'}; expires {formatDateTime(pending.expires_at)}. Nothing changes until another administrator approves it. Choosing another period replaces this request.
+        </Notice>
       )}
-      <div aria-live="polite">
-        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-        {notice && <p role="status" className="text-sm text-emerald-700">{notice}</p>}
+      {settings.editable ? (
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="sm:w-56">
+            <label htmlFor="retention" className={labelClass}>Keep events for</label>
+            <select id="retention" value={value} onChange={e => setValue(e.target.value)} className={`${selectClass} mt-1.5`}>
+              {choices.map(d => <option key={d} value={d}>{periodText(d)}</option>)}
+              <option value="forever">Forever</option>
+            </select>
+          </div>
+          <Button variant="primary" onClick={() => void save()} disabled={unchanged} loading={saving}>
+            {shorter ? 'Ask for approval' : 'Save'}
+          </Button>
+        </div>
+      ) : (
+        settings.source !== 'operator' && <p className="text-sm text-gray-600">Only workspace administrators can change this.</p>
+      )}
+      {settings.editable && (
+        <p className="mt-3 text-sm text-gray-600">
+          From {periodText(settings.min_days)} to {periodText(settings.max_days)}, or forever. A longer period applies at once; a shorter one needs a second administrator.
+        </p>
+      )}
+      <div aria-live="polite">{error && <p role="alert" className="mt-3 text-sm font-medium text-red-700">{error}</p>}</div>
+    </SectionCard>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function ExportControls({ filters, from, maxDays }: { filters: AuditFilters; from: string; maxDays: number }) {
+  const [format, setFormat] = useState<'csv' | 'ndjson'>('csv')
+  const [bytes, setBytes] = useState<number | null>(null)
+  const [error, setError] = useState('')
+  const [note, setNote] = useState('')
+  const abortRef = useRef<AbortController | null>(null)
+  const running = bytes !== null
+
+  useEffect(() => () => abortRef.current?.abort(), [])
+
+  async function start() {
+    setError('')
+    setNote('')
+    const controller = new AbortController()
+    abortRef.current = controller
+    setBytes(0)
+    try {
+      const day = (iso?: string) => (iso ?? new Date().toISOString()).slice(0, 10)
+      const result = await auditLogApi.exportToFile({ ...filters, from }, format, {
+        signal: controller.signal,
+        onProgress: setBytes,
+        suggestedName: `checkgate-audit-${day(from)}-${day(filters.to)}.${format === 'csv' ? 'csv' : 'ndjson'}`,
+      })
+      if (result.mode === 'stream') setNote(`Export saved (${formatBytes(result.bytes)}).`)
+      if (result.mode === 'native') setNote('Your browser is downloading the export. If the download fails, narrow the date range or filters.')
+      if (result.mode === 'cancelled' && result.bytes > 0) setNote('Export cancelled; the partial file was discarded.')
+    } catch (err) {
+      setError(auditErrorText(err))
+    } finally {
+      setBytes(null)
+      abortRef.current = null
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-end gap-2">
+        <div>
+          <label htmlFor="export-format" className={labelClass}>Export format</label>
+          <select id="export-format" value={format} onChange={e => setFormat(e.target.value as 'csv' | 'ndjson')} className={`${selectClass} mt-1.5 w-52`} disabled={running}>
+            <option value="csv">CSV (spreadsheet)</option>
+            <option value="ndjson">JSON Lines (SIEM)</option>
+          </select>
+        </div>
+        {running ? (
+          <>
+            <Button loading>Exporting… {bytes ? formatBytes(bytes) : ''}</Button>
+            <Button variant="ghost" icon={<X className="h-4 w-4" aria-hidden="true" />} onClick={() => abortRef.current?.abort()}>
+              Cancel export
+            </Button>
+          </>
+        ) : (
+          <Button icon={<Download className="h-4 w-4" aria-hidden="true" />} onClick={() => void start()}>
+            Export
+          </Button>
+        )}
       </div>
-    </section>
+      <p className="text-sm text-gray-600">
+        Uses these filters and covers at most {maxDays} days (the last 7 days if no start is chosen). The file is written to disk as it arrives, so large exports do not fill the browser's memory.
+      </p>
+      <div aria-live="polite">
+        {note && <p role="status" className="text-sm text-gray-800">{note}</p>}
+        {error && <p role="alert" className="text-sm font-medium text-red-700">{error}</p>}
+      </div>
+    </div>
   )
 }
 
@@ -341,9 +507,8 @@ export default function EnterpriseAudit() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [open, setOpen] = useState<AuditEvent | null>(null)
-  const [exportFormat, setExportFormat] = useState<'csv' | 'ndjson'>('csv')
-  const [exporting, setExporting] = useState(false)
-  const [exportNote, setExportNote] = useState('')
+  // Only the latest search may write the table.
+  const seq = useRef(0)
 
   const projectId = scope === 'project' ? activeProject?.id : undefined
   const filters: AuditFilters = useMemo(() => ({
@@ -363,18 +528,21 @@ export default function EnterpriseAudit() {
   const load = useCallback(async (cursor?: string) => {
     if (scope === 'project' && !activeProject) return
     if (!isAdmin && !canProject) return
+    const mine = ++seq.current
     setLoading(true)
     setError('')
     try {
       const page = await auditLogApi.search(filters, cursor)
+      if (mine !== seq.current) return
       setEvents(page.events)
       setNext(page.next_cursor)
     } catch (err) {
+      if (mine !== seq.current) return
       setEvents([])
       setNext(null)
       setError(auditErrorText(err))
     } finally {
-      setLoading(false)
+      if (mine === seq.current) setLoading(false)
     }
   }, [filters, scope, activeProject, isAdmin, canProject])
 
@@ -393,184 +561,168 @@ export default function EnterpriseAudit() {
     }
   }
 
-  async function download() {
-    setExportNote('')
-    const from = toIso(applied.from) ?? new Date(Date.now() - 7 * 86_400_000).toISOString()
-    setExporting(true)
-    try {
-      const { name, blob } = await auditLogApi.export({ ...filters, from }, exportFormat)
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = name
-      a.click()
-      // Some browsers start the download after the click returns.
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
-      setExportNote(`Downloaded ${name}.`)
-    } catch (err) {
-      setExportNote(auditErrorText(err))
-    } finally {
-      setExporting(false)
-    }
-  }
-
   const page = cursors.length
   const categories = settings?.categories ?? []
+  const exportFrom = toIso(applied.from) ?? new Date(Date.now() - 7 * 86_400_000).toISOString()
+
+  const header = (
+    <PageHeader
+      icon={ScrollText}
+      title="Audit log"
+      description="Who changed what, and when: sign-ins, accounts, access, tokens, single sign-on, flags and their approvals. Each flag's own history stays under Flag history."
+    />
+  )
 
   if (!isAdmin && !canProject) {
     return (
-      <div className="max-w-5xl mx-auto px-6 py-8">
-        <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2"><ShieldCheck className="w-6 h-6 text-brand-600" /> Audit log</h1>
-        <p role="alert" className="mt-4 text-sm text-gray-600">
-          You don't have permission to read the audit log of {activeProject?.name ?? 'this project'}. Ask a project administrator for a role that includes it.
-        </p>
-      </div>
+      <>
+        {header}
+        <EmptyState
+          title="You cannot read this project's audit log"
+          description={`Your role in ${activeProject?.name ?? 'this project'} does not include “View the flag audit log”. Ask a project administrator.`}
+        />
+      </>
     )
   }
 
-  return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2"><ShieldCheck className="w-6 h-6 text-brand-600" /> Audit log</h1>
-          <p className="text-sm text-gray-500 mt-1 max-w-2xl">
-            Who changed what, and when: sign-ins, accounts, access, tokens, single sign-on, flags and their approvals.
-            Each flag's own history stays under Flag history.
-          </p>
-        </div>
-        {isAdmin && (
-          <div role="radiogroup" aria-label="Which events" className="flex gap-1 bg-gray-100 rounded-xl p-1">
-            {(['workspace', 'project'] as const).map(s => (
-              <button
-                key={s}
-                role="radio"
-                aria-checked={scope === s}
-                onClick={() => setScope(s)}
-                disabled={s === 'project' && !activeProject}
-                className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${scope === s ? 'bg-white shadow text-gray-900' : 'text-gray-600'}`}
-              >
-                {s === 'workspace' ? 'Whole workspace' : `Project: ${activeProject?.name ?? '—'}`}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-      {!isAdmin && (
-        <p className="text-sm text-gray-600">Events of {activeProject?.name}. Workspace administrators also see sign-ins and account changes.</p>
-      )}
-
-      {settings && isAdmin && <Retention settings={settings} onSaved={setSettings} />}
-
+  const body = (
+    <div className="space-y-5">
       <form
         aria-label="Filters"
-        className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6 items-end"
+        className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-6"
         onSubmit={e => { e.preventDefault(); setApplied(draft) }}
       >
-        <label className="lg:col-span-2 text-xs text-gray-500">Search
-          <input className={inputClass} value={draft.q} maxLength={100} placeholder="Action, flag key, person…" onChange={e => setDraft({ ...draft, q: e.target.value })} />
-        </label>
-        <label className="text-xs text-gray-500">Category
-          <select className={inputClass} value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}>
+        <div className="lg:col-span-2">
+          <label htmlFor="audit-q" className={labelClass}>Search</label>
+          <input id="audit-q" className={`${inputClass} mt-1.5`} value={draft.q} maxLength={100} placeholder="Action, flag key, person…" onChange={e => setDraft({ ...draft, q: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="audit-category" className={labelClass}>Category</label>
+          <select id="audit-category" className={`${selectClass} mt-1.5`} value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}>
             <option value="">All</option>
             {categories.map(c => <option key={c.id} value={c.id}>{CATEGORY_LABELS[c.id] ?? c.id}</option>)}
           </select>
-        </label>
-        <label className="text-xs text-gray-500">Result
-          <select className={inputClass} value={draft.outcome} onChange={e => setDraft({ ...draft, outcome: e.target.value })}>
+        </div>
+        <div>
+          <label htmlFor="audit-outcome" className={labelClass}>Result</label>
+          <select id="audit-outcome" className={`${selectClass} mt-1.5`} value={draft.outcome} onChange={e => setDraft({ ...draft, outcome: e.target.value })}>
             <option value="">All</option>
             <option value="success">Done</option>
             <option value="failure">Failed</option>
             <option value="denied">Refused</option>
           </select>
-        </label>
-        <label className="text-xs text-gray-500">Who
-          <select className={inputClass} value={draft.actorType} onChange={e => setDraft({ ...draft, actorType: e.target.value })}>
+        </div>
+        <div>
+          <label htmlFor="audit-actor" className={labelClass}>Who</label>
+          <select id="audit-actor" className={`${selectClass} mt-1.5`} value={draft.actorType} onChange={e => setDraft({ ...draft, actorType: e.target.value })}>
             <option value="">Anyone</option>
             {Object.entries(ACTOR_KIND).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
-        </label>
-        <div className="flex gap-2">
-          <button type="submit" className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold rounded-xl"><Filter className="w-4 h-4" /> Apply</button>
-          <button type="button" aria-label="Clear filters" title="Clear filters" onClick={() => { setDraft(EMPTY); setApplied(EMPTY) }} className="px-3 py-2.5 rounded-xl border border-gray-200 text-gray-600 hover:bg-gray-50"><RotateCcw className="w-4 h-4" /></button>
         </div>
-        <label className="text-xs text-gray-500">From
-          <input type="datetime-local" className={inputClass} value={draft.from} onChange={e => setDraft({ ...draft, from: e.target.value })} />
-        </label>
-        <label className="text-xs text-gray-500">To
-          <input type="datetime-local" className={inputClass} value={draft.to} onChange={e => setDraft({ ...draft, to: e.target.value })} />
-        </label>
-        <div className="lg:col-span-4 flex flex-wrap items-center gap-2 justify-end">
-          <button type="button" className="text-xs text-gray-600 underline" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 86_400_000)), to: '' })}>Last 24 hours</button>
-          <button type="button" className="text-xs text-gray-600 underline" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 7 * 86_400_000)), to: '' })}>Last 7 days</button>
-          <select aria-label="Export format" value={exportFormat} onChange={e => setExportFormat(e.target.value as 'csv' | 'ndjson')} className="border border-gray-200 rounded-lg px-2 py-2 text-sm">
-            <option value="csv">CSV (spreadsheet)</option>
-            <option value="ndjson">JSON Lines (SIEM)</option>
-          </select>
-          <button type="button" onClick={() => void download()} disabled={exporting} className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gray-200 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">
-            <Download className="w-4 h-4" /> {exporting ? 'Exporting…' : 'Export'}
-          </button>
+        <div className="flex gap-2">
+          <Button type="submit" variant="primary" className="flex-1" icon={<Filter className="h-4 w-4" aria-hidden="true" />}>Apply</Button>
+          <IconButton label="Clear filters" icon={<RotateCcw />} onClick={() => { setDraft(EMPTY); setApplied(EMPTY) }} className="h-9 w-9 border border-gray-300" />
+        </div>
+        <div>
+          <label htmlFor="audit-from" className={labelClass}>From</label>
+          <input id="audit-from" type="datetime-local" className={`${inputClass} mt-1.5`} value={draft.from} onChange={e => setDraft({ ...draft, from: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="audit-to" className={labelClass}>To</label>
+          <input id="audit-to" type="datetime-local" className={`${inputClass} mt-1.5`} value={draft.to} onChange={e => setDraft({ ...draft, to: e.target.value })} />
+        </div>
+        <div className="flex flex-wrap items-center gap-3 lg:col-span-4">
+          <Button variant="link" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 86_400_000)), to: '' })}>Last 24 hours</Button>
+          <Button variant="link" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 7 * 86_400_000)), to: '' })}>Last 7 days</Button>
         </div>
       </form>
       {draft.q.trim() && !draft.from && (
-        <p className="text-xs text-amber-700">Text search reads every event in the range: on a large log, choose a start date (for example the last 24 hours) to keep it fast.</p>
+        <Notice tone="warning">Text search reads every event in the range: on a large log, choose a start date (for example the last 24 hours) to keep it fast.</Notice>
       )}
-      <p className="text-xs text-gray-500">
-        Exports use these filters and cover at most {settings?.export_max_days ?? 31} days (the last 7 days if no start is chosen).
-      </p>
-      <div aria-live="polite">
-        {exportNote && <p role="status" className="text-sm text-gray-700">{exportNote}</p>}
-        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-      </div>
 
-      <div className="overflow-x-auto rounded-xl border border-gray-100 bg-white">
-        <table className="w-full text-sm">
-          <thead className="text-left text-xs uppercase tracking-wide text-gray-400 bg-gray-50">
-            <tr>
-              <th className="px-4 py-2 font-semibold">When</th>
-              <th className="px-4 py-2 font-semibold">What happened</th>
-              <th className="px-4 py-2 font-semibold">Who</th>
-              <th className="px-4 py-2 font-semibold hidden md:table-cell">Affected</th>
-              <th className="px-4 py-2 font-semibold">Result</th>
-            </tr>
-          </thead>
-          <tbody>
+      <ErrorBanner message={error} onRetry={() => void load(cursors[cursors.length - 1])} />
+
+      <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+        {loading && events.length === 0 ? (
+          <Loading label="Loading events…" />
+        ) : events.length === 0 && !error ? (
+          <EmptyState title="No events match these filters" description="Clear the filters or widen the date range." />
+        ) : (
+          <Table
+            caption="Audit events, newest first"
+            head={
+              <>
+                <Th>When</Th>
+                <Th>What happened</Th>
+                <Th>Who</Th>
+                <Th className="hidden md:table-cell">Affected</Th>
+                <Th>Result</Th>
+              </>
+            }
+          >
             {events.map(e => (
-              <tr key={e.id} className="border-t border-gray-50 hover:bg-gray-50 cursor-pointer" onClick={() => void openEvent(e)}>
-                <td className="px-4 py-2 whitespace-nowrap text-gray-600">{formatTime(e.occurred_at)}</td>
-                <td className="px-4 py-2">
-                  <button className="text-left font-medium text-gray-900 hover:underline" onClick={ev => { ev.stopPropagation(); void openEvent(e) }}>{actionLabel(e.action)}</button>
-                  <p className="text-[11px] text-gray-400">{CATEGORY_LABELS[e.category] ?? e.category}</p>
-                </td>
-                <td className="px-4 py-2 text-gray-700 break-all">{actorText(e)}<p className="text-[11px] text-gray-400">{ACTOR_KIND[e.actor.type] ?? e.actor.type}</p></td>
-                <td className="px-4 py-2 text-gray-600 hidden md:table-cell break-all">
+              <tr key={e.id} className="hover:bg-gray-50" aria-busy={loading || undefined}>
+                <Td className="whitespace-nowrap text-gray-700">{formatTime(e.occurred_at)}</Td>
+                <Td>
+                  <button type="button" className="text-left font-medium text-gray-900 underline-offset-2 hover:underline" onClick={() => void openEvent(e)}>
+                    {actionLabel(e.action)}
+                  </button>
+                  <p className="text-xs text-gray-600">{CATEGORY_LABELS[e.category] ?? e.category}</p>
+                </Td>
+                <Td className="break-words">
+                  {actorText(e)}
+                  <p className="text-xs text-gray-600">{ACTOR_KIND[e.actor.type] ?? e.actor.type}</p>
+                </Td>
+                <Td className="hidden break-all md:table-cell">
                   {[e.target.type?.replace(/_/g, ' '), e.target.id].filter(Boolean).join(' ')}
-                  {e.project && <p className="text-[11px] text-gray-400">{e.project.name ?? 'Deleted project'}{e.environment ? ` · ${e.environment.name ?? 'deleted environment'}` : ''}</p>}
-                </td>
-                <td className="px-4 py-2"><span className={`inline-flex px-2 py-0.5 rounded text-[11px] font-semibold ring-1 ${OUTCOME[e.outcome]?.cls ?? ''}`}>{OUTCOME[e.outcome]?.label ?? e.outcome}</span></td>
+                  {e.project && <p className="text-xs text-gray-600">{e.project.name ?? 'Deleted project'}{e.environment ? ` · ${e.environment.name ?? 'deleted environment'}` : ''}</p>}
+                </Td>
+                <Td>{OUTCOME[e.outcome] ? <Badge tone={OUTCOME[e.outcome].tone}>{OUTCOME[e.outcome].label}</Badge> : e.outcome}</Td>
               </tr>
             ))}
-            {!loading && events.length === 0 && !error && (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-gray-500">No events match these filters.</td></tr>
-            )}
-            {loading && (
-              <tr><td colSpan={5} className="px-4 py-8 text-center text-gray-500">Loading…</td></tr>
-            )}
-          </tbody>
-        </table>
+          </Table>
+        )}
+        <nav aria-label="Audit log pages" className="flex items-center justify-between border-t border-gray-200 px-4 py-3">
+          <Button size="sm" disabled={page <= 1 || loading} onClick={() => { const prev = cursors.slice(0, -1); setCursors(prev); void load(prev[prev.length - 1]) }}>
+            Newer
+          </Button>
+          <span className="text-sm text-gray-700" aria-live="polite">Page {page}</span>
+          <Button size="sm" disabled={!next || loading} onClick={() => { if (next) { setCursors([...cursors, next]); void load(next) } }}>
+            Older
+          </Button>
+        </nav>
       </div>
-      <nav aria-label="Pages" className="flex items-center justify-between">
-        <button
-          disabled={page <= 1 || loading}
-          onClick={() => { const prev = cursors.slice(0, -1); setCursors(prev); void load(prev[prev.length - 1]) }}
-          className="px-3 py-1.5 rounded-lg border border-gray-200 text-sm disabled:opacity-40"
-        >Newer</button>
-        <span className="text-xs text-gray-500">Page {page}</span>
-        <button
-          disabled={!next || loading}
-          onClick={() => { if (next) { setCursors([...cursors, next]); void load(next) } }}
-          className="px-3 py-1.5 rounded-lg border border-gray-200 text-sm disabled:opacity-40"
-        >Older</button>
-      </nav>
+
+      <SectionCard icon={Download} title="Export" description="Download the events that match the current filters, for a spreadsheet or a SIEM.">
+        <ExportControls filters={filters} from={exportFrom} maxDays={settings?.export_max_days ?? 31} />
+      </SectionCard>
+    </div>
+  )
+
+  return (
+    <div className="space-y-6">
+      {header}
+      {settings && isAdmin && <Retention settings={settings} onSaved={setSettings} />}
+      {isAdmin ? (
+        <div>
+          <Tabs
+            label="Which events"
+            idPrefix="audit-scope"
+            value={scope}
+            onChange={setScope}
+            tabs={[
+              { id: 'workspace', label: 'Whole workspace' },
+              { id: 'project', label: `Project: ${activeProject?.name ?? 'none'}` },
+            ]}
+          />
+          <TabPanel idPrefix="audit-scope" value={scope}>{body}</TabPanel>
+        </div>
+      ) : (
+        <>
+          <p className="text-sm text-gray-700">Events of {activeProject?.name}. Workspace administrators also see sign-ins and account changes.</p>
+          {body}
+        </>
+      )}
 
       <Drawer open={open !== null} title={open ? actionLabel(open.action) : ''} subtitle={open ? formatTime(open.occurred_at) : undefined} onClose={() => setOpen(null)}>
         {open && <EventDetails event={open} />}

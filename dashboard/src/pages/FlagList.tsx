@@ -1,163 +1,127 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Plus, Search, RotateCcw, Pencil, Trash2, ArrowUpRight, Copy, Check, Archive, ArchiveRestore } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowUpRight, Copy, Eye, Flag as FlagIcon, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import type { Flag, FlagType } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
+import { P, useCan } from '../permissions'
 import Drawer from '../components/Drawer'
 import FlagForm from '../components/FlagForm'
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  Loading,
+  Notice,
+  PageHeader,
+  Pagination,
+  Table,
+  Td,
+  Th,
+  Toggle,
+  inputClass,
+  labelClass,
+  pageOf,
+  selectClass,
+  useConfirm,
+  useToast,
+} from '../components/ui'
 
-const TYPE_BADGE: Partial<Record<FlagType, { label: string; cls: string }>> = {
-  string: { label: 'STR', cls: 'bg-blue-50 text-blue-700 ring-blue-100' },
-  integer: { label: 'INT', cls: 'bg-violet-50 text-violet-700 ring-violet-100' },
-  json: { label: 'JSON', cls: 'bg-amber-50 text-amber-700 ring-amber-100' },
+const PAGE_SIZE = 50
+
+const TYPE_LABEL: Partial<Record<FlagType, string>> = {
+  string: 'Text',
+  integer: 'Number',
+  json: 'JSON',
 }
 
-function TypeBadge({ flagType }: { flagType?: FlagType }) {
-  if (!flagType || flagType === 'boolean') return null
-  const badge = TYPE_BADGE[flagType]
-  if (!badge) return null
-  return (
-    <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide ring-1 ml-2 ${badge.cls}`}>
-      {badge.label}
-    </span>
-  )
-}
-
-function Toggle({ enabled, onToggle }: { enabled: boolean; onToggle: () => void }) {
-  return (
-    <button
-      onClick={onToggle}
-      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/20 ${
-        enabled ? 'bg-brand-600' : 'bg-gray-200'
-      }`}
-      aria-label={enabled ? 'Disable flag' : 'Enable flag'}
-    >
-      <span
-        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-          enabled ? 'translate-x-4' : 'translate-x-0.5'
-        }`}
-      />
-    </button>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Copy-key button
-// ---------------------------------------------------------------------------
-
-function CopyKeyButton({ flagKey }: { flagKey: string }) {
-  const [copied, setCopied] = useState(false)
-
-  function handleCopy(e: React.MouseEvent) {
-    e.preventDefault()
-    e.stopPropagation()
-    navigator.clipboard.writeText(flagKey).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
-  }
-
-  return (
-    <button
-      onClick={handleCopy}
-      className="p-1.5 rounded-md text-gray-300 hover:text-gray-600 hover:bg-gray-100 transition-colors"
-      aria-label="Copy key"
-      title="Copy flag key"
-    >
-      {copied ? <Check className="w-3 h-3 text-brand-500" /> : <Copy className="w-3 h-3" />}
-    </button>
-  )
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : 'That did not work.'
 }
 
 // ---------------------------------------------------------------------------
-// Promote modal
+// Copy to another environment
 // ---------------------------------------------------------------------------
 
-function PromoteModal({ flag, onClose }: { flag: Flag; onClose: () => void }) {
+function CopyToEnvironmentDialog({ flag, onClose }: { flag: Flag | null; onClose: () => void }) {
   const { environments, activeEnv } = useEnvironment()
+  const can = useCan()
+  const toast = useToast()
   const [targetId, setTargetId] = useState('')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [done, setDone] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
+  // Reset when a different flag is chosen.
+  useEffect(() => {
+    setTargetId('')
+    setError(null)
+  }, [flag])
+
+  const canWriteProtected = can(P.flagWriteProtected)
   const targets = environments.filter(e => e.id !== activeEnv?.id)
+  const target = targets.find(e => e.id === targetId)
 
-  async function handlePromote() {
-    if (!activeEnv || !targetId) return
+  async function handleCopy() {
+    if (!activeEnv || !flag || !target) return
     setLoading(true)
-    setError('')
+    setError(null)
     try {
-      await api.promoteFlag(activeEnv.id, flag.key, targetId)
-      setDone(true)
+      await api.promoteFlag(activeEnv.id, flag.key, target.id)
+      toast.success(`Copied ${flag.key} to ${target.name}.`)
+      onClose()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Promote failed')
+      setError(errorText(e))
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
-      <div className="bg-white rounded-2xl shadow-2xl border border-gray-100 p-6 w-full max-w-sm mx-4">
-        {done ? (
-          <div className="text-center py-4">
-            <p className="text-brand-600 font-bold text-lg mb-1">Promoted!</p>
-            <p className="text-gray-500 text-sm mb-4">
-              <code className="font-mono text-brand-600">{flag.key}</code> was copied to{' '}
-              {environments.find(e => e.id === targetId)?.name}.
-            </p>
-            <button
-              onClick={onClose}
-              className="px-6 py-2 bg-brand-600 text-white font-bold rounded-xl text-sm hover:bg-brand-700 transition-colors"
-            >
-              Done
-            </button>
-          </div>
-        ) : (
-          <>
-            <h3 className="font-bold text-gray-900 mb-1">Promote flag</h3>
-            <p className="text-gray-500 text-sm mb-4">
-              Copy <code className="font-mono text-brand-600">{flag.key}</code> configuration to another environment.
-            </p>
-
-            {error && (
-              <p className="text-rose-500 text-xs mb-3">{error}</p>
-            )}
-
-            <div className="mb-4">
-              <label className="block text-xs font-medium text-gray-600 mb-1.5">Target environment</label>
-              <select
-                value={targetId}
-                onChange={e => setTargetId(e.target.value)}
-                className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-              >
-                <option value="">Select environment…</option>
-                {targets.map(e => (
-                  <option key={e.id} value={e.id}>{e.name}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                onClick={() => void handlePromote()}
-                disabled={!targetId || loading}
-                className="flex-1 py-2 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-bold rounded-xl transition-all"
-              >
-                {loading ? 'Promoting…' : 'Promote'}
-              </button>
-              <button
-                onClick={onClose}
-                className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-600 text-sm rounded-xl transition-colors"
-              >
-                Cancel
-              </button>
-            </div>
-          </>
-        )}
+    <Dialog
+      open={flag !== null}
+      onClose={onClose}
+      size="sm"
+      dismissible={!loading}
+      title={flag ? `Copy ${flag.key} to another environment` : ''}
+      description="Copies this flag's settings (on/off, rollout, rules and values). If the flag already exists there, its settings are replaced."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={loading}>Cancel</Button>
+          <Button variant="primary" onClick={() => void handleCopy()} disabled={!target} loading={loading}>
+            {target ? `Copy to ${target.name}` : 'Copy'}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <ErrorBanner message={error} />
+        <div>
+          <label htmlFor="copy-target-env" className={labelClass}>Environment</label>
+          <select
+            id="copy-target-env"
+            value={targetId}
+            onChange={e => setTargetId(e.target.value)}
+            className={`${selectClass} mt-1.5`}
+          >
+            <option value="">Choose an environment…</option>
+            {targets.map(e => {
+              const blocked = Boolean(e.protected) && !canWriteProtected
+              return (
+                <option key={e.id} value={e.id} disabled={blocked}>
+                  {e.name}
+                  {e.protected ? ' (protected)' : ''}
+                  {blocked ? ': you cannot change flags here' : ''}
+                </option>
+              )
+            })}
+          </select>
+        </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -168,7 +132,11 @@ function PromoteModal({ flag, onClose }: { flag: Flag; onClose: () => void }) {
 type StatusFilter = 'all' | 'enabled' | 'disabled'
 
 export default function FlagList() {
-  const { activeEnv } = useEnvironment()
+  const { activeEnv, environments } = useEnvironment()
+  const can = useCan()
+  const confirm = useConfirm()
+  const toast = useToast()
+  const canWrite = can(P.flagWrite) && (!activeEnv?.protected || can(P.flagWriteProtected))
   const [searchParams, setSearchParams] = useSearchParams()
   const [flags, setFlags] = useState<Flag[]>([])
   const [loading, setLoading] = useState(true)
@@ -176,23 +144,26 @@ export default function FlagList() {
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [showArchived, setShowArchived] = useState(false)
-  const [promotingFlag, setPromotingFlag] = useState<Flag | null>(null)
+  const [offset, setOffset] = useState(0)
+  const [copyingFlag, setCopyingFlag] = useState<Flag | null>(null)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
 
+  const envId = activeEnv?.id
   const load = useCallback(async () => {
-    if (!activeEnv) return
+    if (!envId) return
+    setLoading(true)
+    setError(null)
     try {
-      setError(null)
-      setFlags(await api.listFlags(activeEnv.id, { includeArchived: showArchived }))
+      setFlags(await api.listFlags(envId, { includeArchived: showArchived }))
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load flags')
+      setError(e instanceof Error ? e.message : 'The flags could not be loaded.')
     } finally {
       setLoading(false)
     }
-  }, [activeEnv, showArchived])
+  }, [envId, showArchived])
 
   useEffect(() => {
-    setLoading(true)
     void load()
   }, [load])
 
@@ -210,33 +181,47 @@ export default function FlagList() {
     return () => document.removeEventListener('keydown', handler)
   }, [])
 
+  // A new search or filter starts at the first page.
+  useEffect(() => setOffset(0), [query, statusFilter, showArchived])
+
   async function toggleEnabled(flag: Flag) {
     if (!activeEnv) return
+    setBusyKey(flag.key)
     try {
       const result = await api.patchFlag(activeEnv.id, flag.key, { is_enabled: !flag.is_enabled })
       if (result.applied) {
         setFlags(prev => prev.map(f => (f.key === flag.key ? result.flag : f)))
       } else {
-        alert(`${activeEnv.name} requires approval — the change to "${flag.key}" was queued for review instead of applied.`)
+        toast.info(`${activeEnv.name} needs approval for changes. Turning ${flag.is_enabled ? 'off' : 'on'} ${flag.key} is waiting in Change requests.`)
       }
     } catch (e) {
-      alert(e instanceof Error ? e.message : 'Update failed')
+      toast.error(errorText(e))
+    } finally {
+      setBusyKey(null)
     }
   }
 
   async function handleDelete(key: string) {
     if (!activeEnv) return
-    if (!confirm(`Delete flag "${key}" from ${activeEnv.name}? This cannot be undone.`)) return
+    const ok = await confirm({
+      title: `Delete flag ${key}?`,
+      message: `It is removed from ${activeEnv.name} and apps stop receiving it. This cannot be undone.`,
+      confirmLabel: 'Delete flag',
+      tone: 'danger',
+    })
+    if (!ok) return
     try {
       await api.deleteFlag(activeEnv.id, key)
       setFlags(prev => prev.filter(f => f.key !== key))
+      toast.success(`Flag ${key} deleted.`)
     } catch (e) {
-      alert(e instanceof Error ? e.message : 'Delete failed')
+      toast.error(errorText(e))
     }
   }
 
   async function toggleArchived(flag: Flag) {
     if (!activeEnv) return
+    setBusyKey(flag.key)
     try {
       const updated = flag.archived_at
         ? await api.unarchiveFlag(activeEnv.id, flag.key)
@@ -247,15 +232,30 @@ export default function FlagList() {
           ? prev.filter(f => f.key !== flag.key)
           : prev.map(f => (f.key === flag.key ? updated : f)),
       )
+      toast.success(flag.archived_at ? `Flag ${flag.key} restored.` : `Flag ${flag.key} archived. It keeps working; turn on "Show archived" to see it.`)
     } catch (e) {
-      alert(e instanceof Error ? e.message : 'Update failed')
+      toast.error(errorText(e))
+    } finally {
+      setBusyKey(null)
     }
+  }
+
+  function copyKey(key: string) {
+    const write = navigator.clipboard?.writeText(key)
+    if (!write) {
+      toast.error('Copying is not available here: select the key and copy it.')
+      return
+    }
+    write.then(
+      () => toast.success(`Copied ${key}.`),
+      () => toast.error('Copying failed: select the key and copy it.'),
+    )
   }
 
   // The panel's open/target state lives in the URL, so it survives a refresh,
   // is linkable, and closes on browser Back.
   const editingKey = searchParams.get('edit')
-  const creating = searchParams.get('new') === '1'
+  const creating = searchParams.get('new') === '1' && canWrite
   const panelOpen = creating || editingKey !== null
 
   const openNew = useCallback(() => setSearchParams({ new: '1' }), [setSearchParams])
@@ -274,10 +274,11 @@ export default function FlagList() {
     )
   }, [])
 
-  const handleSaved = useCallback((saved: Flag) => {
+  const handleSaved = useCallback((saved: Flag, mode: 'created' | 'updated') => {
     upsertFlag(saved)
     closePanel()
-  }, [upsertFlag, closePanel])
+    toast.success(mode === 'created' ? `Flag ${saved.key} created.` : `Flag ${saved.key} saved.`)
+  }, [upsertFlag, closePanel, toast])
 
   const handleFlagChanged = useCallback((changed: Flag) => {
     // Archiving from inside the panel removes the row from the default view,
@@ -289,29 +290,54 @@ export default function FlagList() {
     )
   }, [showArchived])
 
-  const filtered = flags.filter(f => {
-    if (statusFilter === 'enabled' && !f.is_enabled) return false
-    if (statusFilter === 'disabled' && f.is_enabled) return false
+  const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return true
-    return f.key.toLowerCase().includes(q) || f.description?.toLowerCase().includes(q)
-  })
+    return flags.filter(f => {
+      if (statusFilter === 'enabled' && !f.is_enabled) return false
+      if (statusFilter === 'disabled' && f.is_enabled) return false
+      if (!q) return true
+      return f.key.toLowerCase().includes(q) || (f.description?.toLowerCase().includes(q) ?? false)
+    })
+  }, [flags, query, statusFilter])
+  const page = pageOf(filtered, offset, PAGE_SIZE)
+  const filtering = query.trim() !== '' || statusFilter !== 'all'
+  const canCopyElsewhere = canWrite && environments.length > 1
+
+  const newButton = canWrite ? (
+    <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={openNew}>
+      New flag
+    </Button>
+  ) : undefined
 
   return (
-    <div className="w-full space-y-4">
-      {promotingFlag && (
-        <PromoteModal flag={promotingFlag} onClose={() => setPromotingFlag(null)} />
+    <div className="space-y-4">
+      <PageHeader
+        title="Flags"
+        description="Turn features on and off, roll them out gradually and target users, without deploying."
+        icon={FlagIcon}
+        meta={activeEnv ? <span>Environment: {activeEnv.name}{activeEnv.protected ? ' (protected)' : ''}</span> : undefined}
+        actions={newButton}
+      />
+
+      {!canWrite && (
+        <Notice tone="info">
+          You can view flags here. Creating, changing and deleting them
+          {activeEnv?.protected ? ' in this protected environment' : ''} needs more permissions; ask a project
+          administrator if you need them.
+        </Notice>
       )}
+
+      <CopyToEnvironmentDialog flag={copyingFlag} onClose={() => setCopyingFlag(null)} />
 
       <Drawer
         open={panelOpen}
         onClose={closePanel}
-        title={creating ? 'New flag' : 'Edit flag'}
+        title={creating ? 'New flag' : canWrite ? 'Edit flag' : 'Flag details'}
         subtitle={
           creating ? (
             activeEnv ? `Creating in ${activeEnv.name}` : undefined
           ) : (
-            <span className="font-mono text-brand-600">{editingKey}</span>
+            <span className="font-mono text-brand-700">{editingKey}</span>
           )
         }
       >
@@ -320,205 +346,202 @@ export default function FlagList() {
         <FlagForm
           key={creating ? '__new__' : editingKey}
           flagKey={creating ? undefined : (editingKey ?? undefined)}
+          flags={loading || error ? undefined : flags}
           onSaved={handleSaved}
           onFlagChanged={handleFlagChanged}
           onCancel={closePanel}
         />
       </Drawer>
 
-      {/* Toolbar */}
-      <div className="flex items-center gap-3">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
-          <input
-            ref={searchRef}
-            type="search"
-            placeholder="Search flags… (press /)"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            className="w-full bg-white border border-gray-100 rounded-xl pl-10 pr-4 py-2.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500/40 shadow-premium transition-all"
-          />
-        </div>
-
-        {/* Status filter */}
-        <div className="flex gap-0.5 p-0.5 bg-gray-100 rounded-xl text-xs font-semibold">
-          {(['all', 'enabled', 'disabled'] as StatusFilter[]).map(s => (
-            <button
-              key={s}
-              onClick={() => setStatusFilter(s)}
-              className={`px-3 py-1.5 rounded-lg capitalize transition-all ${
-                statusFilter === s ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              {s}
-            </button>
-          ))}
-        </div>
-
-        <button
-          onClick={() => setShowArchived(v => !v)}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-            showArchived ? 'bg-gray-800 text-white' : 'bg-gray-100 text-gray-500 hover:text-gray-700'
-          }`}
-        >
-          <Archive className="w-3.5 h-3.5" /> {showArchived ? 'Hide archived' : 'Show archived'}
-        </button>
-
-        {/* Active env badge */}
-        {activeEnv && (
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-gray-100 rounded-xl text-xs font-semibold text-gray-600 shadow-sm">
-            <div className="w-2 h-2 rounded-full" style={{ backgroundColor: activeEnv.color }} />
-            {activeEnv.name}
+      {/* Filters */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+        <div className="w-full sm:max-w-sm sm:flex-1">
+          <label htmlFor="flag-search" className={labelClass}>Search</label>
+          <div className="relative mt-1.5">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500" aria-hidden="true" />
+            <input
+              id="flag-search"
+              ref={searchRef}
+              type="search"
+              placeholder="Key or description (press /)"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              className={`${inputClass} pl-9`}
+            />
           </div>
-        )}
+        </div>
 
-        <div className="flex-1" />
-        {error && (
-          <button
-            onClick={() => { setLoading(true); void load() }}
-            className="flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-800 transition-colors"
+        <div>
+          <label htmlFor="flag-status" className={labelClass}>Show</label>
+          <select
+            id="flag-status"
+            value={statusFilter}
+            onChange={e => setStatusFilter(e.target.value as StatusFilter)}
+            className={`${selectClass} mt-1.5 w-auto`}
           >
-            <RotateCcw className="w-3.5 h-3.5" /> Retry
-          </button>
-        )}
-        <button
-          onClick={openNew}
-          className="flex items-center gap-2 px-5 py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5"
-        >
-          <Plus className="w-4 h-4" /> New flag
-        </button>
+            <option value="all">All flags</option>
+            <option value="enabled">Only flags that are on</option>
+            <option value="disabled">Only flags that are off</option>
+          </select>
+        </div>
+
+        <div className="pb-2">
+          <Toggle label="Show archived" showLabel checked={showArchived} onChange={setShowArchived} size="sm" />
+        </div>
       </div>
 
-      {/* Table card */}
-      <div className="premium-card shadow-premium-lg border-none bg-white">
+      <Card>
         {loading ? (
-          <div className="flex items-center justify-center h-40 text-gray-400 text-sm">Loading…</div>
+          <Loading label="Loading flags…" />
         ) : error ? (
-          <div className="flex items-center justify-center h-40 text-red-500 text-sm">{error}</div>
+          <div className="p-4">
+            <ErrorBanner message={error} onRetry={() => void load()} />
+          </div>
         ) : filtered.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-40 gap-3">
-            {query ? (
-              <p className="text-gray-400 text-sm">No flags match "<span className="text-gray-700">{query}</span>"</p>
-            ) : (
-              <>
-                <p className="text-gray-400 text-sm">No flags in {activeEnv?.name ?? 'this environment'} yet.</p>
-                <button
-                  onClick={openNew}
-                  className="flex items-center gap-1.5 text-sm text-brand-600 hover:text-brand-700 font-medium transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Create your first flag
-                </button>
-              </>
-            )}
-          </div>
+          filtering ? (
+            <EmptyState
+              icon={Search}
+              title="No flags match"
+              description={query.trim() ? `Nothing matches "${query.trim()}" with this filter.` : 'No flags match this filter.'}
+              action={
+                <Button onClick={() => { setQuery(''); setStatusFilter('all') }}>Clear search and filter</Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={FlagIcon}
+              title={`No flags in ${activeEnv?.name ?? 'this environment'} yet`}
+              description={
+                canWrite
+                  ? 'A flag lets you turn a feature on or off without deploying. Create one, then read it from your app with an SDK key.'
+                  : 'Flags created in this environment will appear here.'
+              }
+              action={newButton && (
+                <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={openNew}>
+                  Create your first flag
+                </Button>
+              )}
+            />
+          )
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-gray-50 bg-gray-50/50">
-                  <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Key</th>
-                  <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden md:table-cell">Description</th>
-                  <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Rollout</th>
-                  <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">Rules</th>
-                  <th className="text-left px-8 py-4 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Status</th>
-                  <th className="px-8 py-4" />
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-50/50">
-                {filtered.map(flag => (
-                  <tr
-                    key={flag.key}
-                    className={`group hover:bg-brand-50/20 transition-all ${flag.archived_at ? 'opacity-50' : ''}`}
-                  >
-                    <td className="px-8 py-5">
-                      <span className="font-mono text-brand-600 font-semibold text-sm">{flag.key}</span>
-                      <TypeBadge flagType={flag.flag_type} />
-                      {flag.archived_at && (
-                        <span className="inline-flex items-center gap-1 ml-2 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-gray-100 text-gray-500 ring-1 ring-gray-200">
-                          <Archive className="w-2.5 h-2.5" /> Archived
-                        </span>
-                      )}
-                      {flag.tags && flag.tags.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {flag.tags.map(t => (
-                            <span key={t} className="px-1.5 py-0.5 bg-gray-50 text-gray-500 rounded text-[9px] font-medium">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-8 py-5 hidden md:table-cell">
-                      <span className="text-gray-500 truncate max-w-xs block text-xs">
-                        {flag.description ?? <span className="text-gray-300 italic">—</span>}
-                      </span>
-                    </td>
-                    <td className="px-8 py-5 text-gray-900 font-medium font-mono text-xs">
-                      {flag.rollout_percentage != null ? `${flag.rollout_percentage}%` : '100%'}
-                    </td>
-                    <td className="px-8 py-5 hidden sm:table-cell">
-                      {flag.rules.length > 0 ? (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-amber-50 text-amber-700 ring-1 ring-amber-100">
-                          {flag.rules.length} rule{flag.rules.length !== 1 ? 's' : ''}
-                        </span>
-                      ) : (
-                        <span className="text-gray-300">—</span>
-                      )}
-                    </td>
-                    <td className="px-8 py-5">
-                      <Toggle enabled={flag.is_enabled} onToggle={() => void toggleEnabled(flag)} />
-                    </td>
-                    <td className="px-8 py-5">
-                      <div className="flex items-center gap-1 justify-end opacity-0 group-hover:opacity-100 transition-all">
-                        <CopyKeyButton flagKey={flag.key} />
-                        <button
-                          onClick={() => setPromotingFlag(flag)}
-                          className="p-1.5 rounded-md text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors"
-                          aria-label="Promote flag"
-                          title="Promote to another environment"
-                        >
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => openEdit(flag.key)}
-                          className="p-1.5 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors"
-                          aria-label="Edit flag"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => void toggleArchived(flag)}
-                          className="p-1.5 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors"
-                          aria-label={flag.archived_at ? 'Unarchive flag' : 'Archive flag'}
-                          title={flag.archived_at ? 'Unarchive' : 'Archive'}
-                        >
-                          {flag.archived_at ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
-                        </button>
-                        <button
-                          onClick={() => void handleDelete(flag.key)}
-                          className="p-1.5 rounded-md text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
-                          aria-label="Delete flag"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+          <>
+            <Table
+              caption={`Flags in ${activeEnv?.name ?? 'this environment'}`}
+              head={
+                <>
+                  <Th>Key</Th>
+                  <Th>Description</Th>
+                  <Th>Rollout</Th>
+                  <Th>Rules</Th>
+                  <Th>Status</Th>
+                  <Th className="text-right">Actions</Th>
+                </>
+              }
+            >
+              {page.map(flag => {
+                const typeLabel = flag.flag_type ? TYPE_LABEL[flag.flag_type] : undefined
+                const busy = busyKey === flag.key
+                return (
+                  <tr key={flag.key} className={flag.archived_at ? 'bg-gray-50' : 'hover:bg-gray-50'}>
+                    <Td>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-sm font-semibold text-brand-700">{flag.key}</span>
+                        {typeLabel && <Badge tone="info" title="Value type">{typeLabel}</Badge>}
+                        {flag.archived_at && (
+                          <Badge icon={<Archive />}>Archived</Badge>
+                        )}
                       </div>
-                    </td>
+                      {flag.tags && flag.tags.length > 0 && (
+                        <ul className="mt-1 flex flex-wrap gap-1" aria-label={`Tags on ${flag.key}`}>
+                          {flag.tags.map(t => (
+                            <li key={t}><Badge>{t}</Badge></li>
+                          ))}
+                        </ul>
+                      )}
+                    </Td>
+                    <Td>
+                      <span className="block max-w-xs truncate text-gray-700" title={flag.description ?? undefined}>
+                        {flag.description ?? <span className="text-gray-600">No description</span>}
+                      </span>
+                    </Td>
+                    <Td className="whitespace-nowrap tabular-nums">
+                      {flag.rollout_percentage != null ? `${flag.rollout_percentage}%` : 'Everyone'}
+                    </Td>
+                    <Td className="whitespace-nowrap">
+                      {flag.rules.length > 0 ? (
+                        <Badge tone="warning">{flag.rules.length} rule{flag.rules.length !== 1 ? 's' : ''}</Badge>
+                      ) : (
+                        <span className="text-gray-600">None</span>
+                      )}
+                    </Td>
+                    <Td className="whitespace-nowrap">
+                      {canWrite ? (
+                        <div className="flex items-center gap-2">
+                          <Toggle
+                            label={`Flag ${flag.key} on`}
+                            checked={flag.is_enabled}
+                            disabled={busy}
+                            size="sm"
+                            onChange={() => void toggleEnabled(flag)}
+                          />
+                          <span className="text-sm text-gray-700" aria-hidden="true">{flag.is_enabled ? 'On' : 'Off'}</span>
+                        </div>
+                      ) : (
+                        <Badge tone={flag.is_enabled ? 'success' : 'neutral'}>{flag.is_enabled ? 'On' : 'Off'}</Badge>
+                      )}
+                    </Td>
+                    <Td>
+                      <div className="flex items-center justify-end gap-0.5">
+                        <IconButton label={`Copy key ${flag.key}`} icon={<Copy />} size="sm" onClick={() => copyKey(flag.key)} />
+                        {canCopyElsewhere && (
+                          <IconButton
+                            label={`Copy ${flag.key} to another environment`}
+                            icon={<ArrowUpRight />}
+                            size="sm"
+                            onClick={() => setCopyingFlag(flag)}
+                          />
+                        )}
+                        <IconButton
+                          label={canWrite ? `Edit flag ${flag.key}` : `View flag ${flag.key}`}
+                          icon={canWrite ? <Pencil /> : <Eye />}
+                          size="sm"
+                          onClick={() => openEdit(flag.key)}
+                        />
+                        {canWrite && (
+                          <>
+                            <IconButton
+                              label={flag.archived_at ? `Restore flag ${flag.key}` : `Archive flag ${flag.key}`}
+                              icon={flag.archived_at ? <ArchiveRestore /> : <Archive />}
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void toggleArchived(flag)}
+                            />
+                            <IconButton
+                              label={`Delete flag ${flag.key}`}
+                              icon={<Trash2 />}
+                              tone="danger"
+                              size="sm"
+                              onClick={() => void handleDelete(flag.key)}
+                            />
+                          </>
+                        )}
+                      </div>
+                    </Td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                )
+              })}
+            </Table>
+            <Pagination
+              offset={offset}
+              pageSize={PAGE_SIZE}
+              count={page.length}
+              total={filtered.length}
+              onChange={setOffset}
+              noun={filtering ? 'matching flags' : 'flags'}
+            />
+          </>
         )}
-
-        {!loading && !error && filtered.length > 0 && (
-          <div className="px-6 py-3 border-t border-gray-100 text-xs text-gray-400 bg-gray-50">
-            {filtered.length} of {flags.length} flag{flags.length !== 1 ? 's' : ''}
-            {query && ` matching "${query}"`}
-            {statusFilter !== 'all' && ` · ${statusFilter} only`}
-            {activeEnv && ` in ${activeEnv.name}`}
-          </div>
-        )}
-      </div>
+      </Card>
     </div>
   )
 }

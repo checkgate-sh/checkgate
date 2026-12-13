@@ -1,43 +1,28 @@
-import { useState, useEffect, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { KeyRound, Laptop, LogOut, ShieldCheck, UserCircle } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { KeyRound, Laptop, LogOut, UserCircle } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { accountApi, type SessionInfo } from '../api'
-import { PersonalAccessTokensSection, SectionCard } from './Settings'
+import { PersonalAccessTokensSection } from '../components/PersonalAccessTokens'
+import { SIGN_IN_METHOD, describeDevice, workspaceRoleLabel } from '../components/accessLabels'
+import {
+  Badge,
+  Button,
+  DescriptionList,
+  ErrorBanner,
+  Field,
+  Loading,
+  Notice,
+  PageHeader,
+  SectionCard,
+  inputClass,
+  useConfirm,
+  useToast,
+} from '../components/ui'
 import { LinkedIdentitiesSection } from './SingleSignOn'
 
-const inputClass =
-  'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
-
-/** "Chrome on macOS" from a User-Agent; "Unknown device" when it says nothing useful. */
-export function describeDevice(userAgent: string | null): string {
-  if (!userAgent) return 'Unknown device'
-  const ua = userAgent
-  const browser = /Edg\//.test(ua)
-    ? 'Edge'
-    : /Firefox\//.test(ua)
-    ? 'Firefox'
-    : /Chrome\//.test(ua)
-    ? 'Chrome'
-    : /Safari\//.test(ua)
-    ? 'Safari'
-    : /curl\//.test(ua)
-    ? 'curl'
-    : null
-  const os = /Windows/.test(ua)
-    ? 'Windows'
-    : /iPhone|iPad/.test(ua)
-    ? 'iOS'
-    : /Mac OS X|Macintosh/.test(ua)
-    ? 'macOS'
-    : /Android/.test(ua)
-    ? 'Android'
-    : /Linux/.test(ua)
-    ? 'Linux'
-    : null
-  if (browser && os) return `${browser} on ${os}`
-  return browser ?? os ?? 'Unknown device'
-}
+// Kept for existing imports; the wording lives in components/accessLabels.
+export { describeDevice }
 
 /** "just now", "5 minutes ago", "3 hours ago", "2 days ago". */
 export function timeAgo(iso: string, now: number = Date.now()): string {
@@ -51,18 +36,10 @@ export function timeAgo(iso: string, now: number = Date.now()): string {
   return `${days} days ago`
 }
 
-const METHOD_LABEL: Record<SessionInfo['auth_method'], string> = {
-  password: 'Password',
-  setup: 'First-run setup',
-  legacy: 'Signed in before the upgrade',
-  oidc: 'Single sign-on',
-  break_glass: 'Emergency sign-in',
-}
-
 export function ChangePasswordSection() {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
-  const [confirm, setConfirm] = useState('')
+  const [confirmation, setConfirmation] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState('')
@@ -75,7 +52,7 @@ export function ChangePasswordSection() {
       setError('The new password must be at least 8 characters.')
       return
     }
-    if (next !== confirm) {
+    if (next !== confirmation) {
       setError('The two new passwords do not match.')
       return
     }
@@ -84,14 +61,14 @@ export function ChangePasswordSection() {
       const { other_sessions_ended } = await accountApi.changePassword(current, next)
       setCurrent('')
       setNext('')
-      setConfirm('')
+      setConfirmation('')
       setDone(
         other_sessions_ended === 0
           ? 'Password changed.'
           : `Password changed. ${other_sessions_ended} other session${other_sessions_ended === 1 ? ' was' : 's were'} signed out.`,
       )
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not change the password.')
+      setError(err instanceof Error && err.message ? err.message : 'Could not change the password.')
     } finally {
       setSaving(false)
     }
@@ -103,69 +80,21 @@ export function ChangePasswordSection() {
       title="Password"
       description="Changing your password signs you out everywhere else. Personal access tokens keep working: revoke them below if they may be exposed."
     >
-      <form onSubmit={e => void submit(e)} className="space-y-4 max-w-md">
-        <div>
-          <label htmlFor="current-password" className="block text-sm font-medium text-gray-700 mb-1.5">
-            Current password
-          </label>
-          <input
-            id="current-password"
-            type="password"
-            autoComplete="current-password"
-            value={current}
-            onChange={e => setCurrent(e.target.value)}
-            className={inputClass}
-            required
-          />
-        </div>
-        <div>
-          <label htmlFor="new-password" className="block text-sm font-medium text-gray-700 mb-1.5">
-            New password
-          </label>
-          <input
-            id="new-password"
-            type="password"
-            autoComplete="new-password"
-            value={next}
-            onChange={e => setNext(e.target.value)}
-            placeholder="At least 8 characters"
-            className={inputClass}
-            required
-          />
-        </div>
-        <div>
-          <label htmlFor="confirm-password" className="block text-sm font-medium text-gray-700 mb-1.5">
-            Confirm new password
-          </label>
-          <input
-            id="confirm-password"
-            type="password"
-            autoComplete="new-password"
-            value={confirm}
-            onChange={e => setConfirm(e.target.value)}
-            className={inputClass}
-            required
-          />
-        </div>
-        <div aria-live="polite">
-          {error && (
-            <p role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
-              {error}
-            </p>
-          )}
-          {done && (
-            <p role="status" className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm">
-              {done}
-            </p>
-          )}
-        </div>
-        <button
-          type="submit"
-          disabled={saving || !current || !next || !confirm}
-          className="px-5 py-2.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-bold rounded-xl transition-all shadow-lg shadow-brand-200"
-        >
-          {saving ? 'Changing…' : 'Change password'}
-        </button>
+      <form onSubmit={e => void submit(e)} className="max-w-md space-y-4">
+        <Field label="Current password">
+          {p => <input {...p} type="password" autoComplete="current-password" value={current} onChange={e => setCurrent(e.target.value)} className={inputClass} required />}
+        </Field>
+        <Field label="New password" hint="At least 8 characters.">
+          {p => <input {...p} type="password" autoComplete="new-password" value={next} onChange={e => setNext(e.target.value)} className={inputClass} required />}
+        </Field>
+        <Field label="Confirm new password">
+          {p => <input {...p} type="password" autoComplete="new-password" value={confirmation} onChange={e => setConfirmation(e.target.value)} className={inputClass} required />}
+        </Field>
+        <ErrorBanner message={error} />
+        <div role="status">{done && <Notice tone="success">{done}</Notice>}</div>
+        <Button type="submit" variant="primary" loading={saving} disabled={!current || !next || !confirmation}>
+          Change password
+        </Button>
       </form>
     </SectionCard>
   )
@@ -174,6 +103,8 @@ export function ChangePasswordSection() {
 export function SessionsSection() {
   const { logout } = useAuth()
   const navigate = useNavigate()
+  const confirm = useConfirm()
+  const toast = useToast()
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -183,14 +114,16 @@ export function SessionsSection() {
     setError('')
     try {
       setSessions(await accountApi.sessions())
-    } catch {
-      setError('Could not load your sessions.')
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : 'Could not load your sessions.')
     } finally {
       setLoading(false)
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+  }, [load])
 
   async function end(session: SessionInfo) {
     if (session.current) {
@@ -202,20 +135,27 @@ export function SessionsSection() {
     try {
       await accountApi.revokeSession(session.id)
       setSessions(prev => prev.filter(s => s.id !== session.id))
+      toast.success(`Signed out ${describeDevice(session.user_agent)}.`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not sign out that session.')
+      toast.error(err instanceof Error && err.message ? err.message : 'Could not sign out that session.')
     } finally {
       setBusy(null)
     }
   }
 
   async function endAll() {
-    if (!confirm(`Sign out of all ${sessions.length} session${sessions.length === 1 ? '' : 's'}, including this browser? You will need to sign in again.`)) return
+    const ok = await confirm({
+      title: 'Sign out everywhere?',
+      message: `All ${sessions.length} session${sessions.length === 1 ? '' : 's'} end, including this browser. You will need to sign in again.`,
+      confirmLabel: 'Sign out everywhere',
+      tone: 'danger',
+    })
+    if (!ok) return
     setBusy('all')
     try {
       await accountApi.revokeAll()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not sign out everywhere.')
+      toast.error(err instanceof Error && err.message ? err.message : 'Could not sign out everywhere.')
       setBusy(null)
       return
     }
@@ -228,71 +168,82 @@ export function SessionsSection() {
       icon={Laptop}
       title="Where you're signed in"
       description="Every browser signed in to your account. Sign out any you don't recognise; it ends at once on every server."
+      actions={
+        <Button
+          variant="secondary"
+          size="sm"
+          icon={<LogOut className="h-4 w-4" />}
+          onClick={() => void endAll()}
+          disabled={busy !== null || sessions.length === 0}
+        >
+          Sign out everywhere
+        </Button>
+      }
     >
-      {error && <p role="alert" className="text-rose-600 text-sm mb-4">{error}</p>}
+      <ErrorBanner message={error} onRetry={() => void load()} className="mb-4" />
       {loading ? (
-        <p className="text-gray-400 text-sm">Loading…</p>
+        <Loading label="Loading your sessions…" />
       ) : (
-        <ul className="divide-y divide-gray-50" aria-label="Signed-in sessions">
+        <ul className="divide-y divide-gray-100" aria-label="Signed-in sessions">
           {sessions.map(s => (
             <li key={s.id} className="flex items-center justify-between gap-4 py-3">
               <div className="min-w-0">
-                <p className="text-gray-900 text-sm font-medium flex items-center gap-2">
+                <p className="flex items-center gap-2 text-sm font-medium text-gray-900">
                   {describeDevice(s.user_agent)}
-                  {s.current && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-brand-50 text-brand-700 ring-1 ring-brand-200">
-                      This browser
-                    </span>
-                  )}
+                  {s.current && <Badge tone="brand">This browser</Badge>}
                 </p>
-                <p className="text-gray-500 text-xs mt-0.5">
-                  {s.client_ip ?? 'Unknown address'} · {METHOD_LABEL[s.auth_method] ?? s.auth_method} · signed in{' '}
+                <p className="mt-0.5 text-xs text-gray-600">
+                  {s.client_ip ?? 'Unknown address'} · {SIGN_IN_METHOD[s.auth_method] ?? 'Other sign-in'} · signed in{' '}
                   {timeAgo(s.created_at)} · last active {timeAgo(s.last_seen_at)}
                 </p>
               </div>
-              <button
+              <Button
+                size="sm"
                 onClick={() => void end(s)}
                 disabled={busy !== null}
-                className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition-colors"
                 aria-label={s.current ? 'Sign out of this browser' : `Sign out ${describeDevice(s.user_agent)} at ${s.client_ip ?? 'unknown address'}`}
               >
                 Sign out
-              </button>
+              </Button>
             </li>
           ))}
         </ul>
       )}
-      <div className="mt-4 pt-4 border-t border-gray-50">
-        <button
-          onClick={() => void endAll()}
-          disabled={busy !== null || sessions.length === 0}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 transition-colors"
-        >
-          <LogOut className="w-4 h-4" /> Sign out everywhere
-        </button>
-      </div>
     </SectionCard>
   )
 }
 
+/** My account: profile, password, linked sign-in, sessions and personal access tokens. */
 export default function Account() {
   const { session } = useAuth()
+  const { hash } = useLocation()
+
+  // `/account#tokens` (from Settings and the credential guide) lands on the section.
+  useEffect(() => {
+    if (!hash) return
+    document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView?.({ block: 'start' })
+  }, [hash])
+
   return (
-    <div className="w-full max-w-3xl space-y-6">
-      <SectionCard
+    <div className="max-w-4xl space-y-6">
+      <PageHeader
         icon={UserCircle}
-        title={session?.user.name ?? 'My account'}
-        description={session ? `${session.user.email} · workspace ${session.user.role}` : ''}
-      >
-        <p className="text-gray-500 text-sm flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-brand-600" />
-          Your name, email and role are managed by a workspace administrator.
-        </p>
+        title="My account"
+        description="Your password, sign-in methods, sessions and personal access tokens."
+      />
+      <SectionCard title="Profile" description="Your name, email and workspace role are managed by a workspace administrator.">
+        <DescriptionList
+          items={[
+            { term: 'Name', detail: session?.user.name ?? '—' },
+            { term: 'Email', detail: session?.user.email ?? '—' },
+            { term: 'Workspace role', detail: workspaceRoleLabel(session?.user.role) },
+          ]}
+        />
       </SectionCard>
       <ChangePasswordSection />
       <LinkedIdentitiesSection />
       <SessionsSection />
-      <PersonalAccessTokensSection />
+      <PersonalAccessTokensSection id="tokens" />
     </div>
   )
 }

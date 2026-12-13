@@ -1,52 +1,67 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
-import {
-  Activity, Users, TrendingUp, Search, ChevronLeft, ChevronRight,
-  Radio, Pause, Play, Trash2, ChevronDown, ChevronRight as ChevronRightSm,
-} from 'lucide-react'
+import { Fragment, useCallback, useEffect, useRef, useState, type ElementType } from 'react'
+import { Activity, ChevronDown, ChevronRight, Radio, Trash2, TrendingUp, Users } from 'lucide-react'
 import { api } from '../api'
 import type { Impression, ImpressionStats } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  Loading,
+  PageHeader,
+  Pagination,
+  SectionCard,
+  TabPanel,
+  Table,
+  Tabs,
+  Td,
+  Th,
+  Toggle,
+  inputClass,
+  labelClass,
+  selectClass,
+} from '../components/ui'
 
 const PAGE_SIZE = 50
 const STREAM_PAGE_SIZE = 100
 const MAX_STREAM_ITEMS = 500
+const FILTER_DEBOUNCE_MS = 300
+const POLL_INTERVAL_MS = 3000
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-function StatCard({
-  label, value, icon: Icon, sub,
-}: {
-  label: string; value: string | number; icon: React.ElementType; sub?: string
-}) {
+/** `value`, updated only after it has stopped changing for `ms`. */
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), ms)
+    return () => clearTimeout(t)
+  }, [value, ms])
+  return debounced
+}
+
+function StatCard({ label, value, icon: Icon, sub }: { label: string; value: string | number; icon: ElementType; sub?: string }) {
   return (
-    <div className="premium-card bg-white p-5 flex items-start gap-4">
-      <div className="p-2.5 bg-brand-50 rounded-xl">
-        <Icon className="w-5 h-5 text-brand-600" />
-      </div>
+    <Card className="flex items-start gap-4 p-5">
+      <span className="rounded-lg bg-brand-50 p-2.5 text-brand-700" aria-hidden="true">
+        <Icon className="h-5 w-5" />
+      </span>
       <div className="min-w-0">
-        <p className="text-[11px] font-bold uppercase tracking-widest text-gray-400 mb-0.5">{label}</p>
-        <p className="text-2xl font-display font-bold text-gray-900 leading-none">{value}</p>
-        {sub && <p className="text-xs text-gray-400 mt-1">{sub}</p>}
+        <p className="mb-0.5 text-sm font-medium text-gray-600">{label}</p>
+        <p className="truncate font-display text-2xl font-semibold leading-none text-gray-900">{value}</p>
+        {sub && <p className="mt-1 text-xs text-gray-600">{sub}</p>}
       </div>
-    </div>
+    </Card>
   )
 }
 
 function ValueBadge({ value }: { value: string }) {
-  const isTrue = value === 'true'
-  const isFalse = value === 'false'
-  const color = isTrue
-    ? 'bg-brand-50 text-brand-700 ring-1 ring-brand-100'
-    : isFalse
-    ? 'bg-gray-100 text-gray-500 ring-1 ring-gray-200'
-    : 'bg-blue-50 text-blue-700 ring-1 ring-blue-100'
-  return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${color}`}>
-      {value}
-    </span>
-  )
+  return <Badge tone={value === 'true' ? 'brand' : value === 'false' ? 'neutral' : 'info'}>{value}</Badge>
 }
 
 function formatTime(iso: string) {
@@ -63,141 +78,119 @@ function relativeTime(iso: string) {
   return formatTime(iso)
 }
 
+const NO_DATA_HINT =
+  'SDKs report an impression each time they evaluate a flag with impression reporting turned on. Once your application evaluates a flag in this environment, it appears here.'
+
 // ---------------------------------------------------------------------------
 // Analytics tab
 // ---------------------------------------------------------------------------
 
 function StatsTable({ stats }: { stats: ImpressionStats[] }) {
   if (stats.length === 0) {
-    return (
-      <div className="flex items-center justify-center h-32 text-gray-400 text-sm">
-        No evaluations recorded yet.
-      </div>
-    )
+    return <EmptyState icon={Activity} title="No evaluations recorded yet" description={NO_DATA_HINT} />
   }
   const maxTotal = Math.max(...stats.map(s => s.total), 1)
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="border-b border-gray-50 bg-gray-50/50">
-            <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Flag</th>
-            <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Evaluations</th>
-            <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">True / False</th>
-            <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden md:table-cell">Unique users</th>
-            <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden lg:table-cell">Last seen</th>
+    <Table
+      caption="Evaluations by flag"
+      head={
+        <>
+          <Th>Flag</Th>
+          <Th>Evaluations</Th>
+          <Th>True / false</Th>
+          <Th>Unique users</Th>
+          <Th>Last seen</Th>
+        </>
+      }
+    >
+      {stats.map(s => {
+        const trueRatio = s.total > 0 ? (s.true_count / s.total) * 100 : 0
+        const barWidth = (s.total / maxTotal) * 100
+        return (
+          <tr key={s.flag_key}>
+            <Td>
+              <span className="font-mono text-sm font-semibold text-brand-700">{s.flag_key}</span>
+            </Td>
+            <Td>
+              <div className="flex items-center gap-3">
+                <span className="w-14 font-semibold tabular-nums text-gray-900">{s.total.toLocaleString()}</span>
+                <div className="h-1.5 max-w-[120px] flex-1 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">
+                  <div className="h-full rounded-full bg-brand-500" style={{ width: `${barWidth}%` }} />
+                </div>
+              </div>
+            </Td>
+            <Td>
+              <div className="flex items-center gap-1.5">
+                <div className="flex h-2 max-w-[80px] flex-1 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">
+                  <div className="h-full bg-brand-500" style={{ width: `${trueRatio}%` }} />
+                  <div className="h-full bg-gray-300" style={{ width: `${100 - trueRatio}%` }} />
+                </div>
+                <span className="text-xs tabular-nums text-gray-700">
+                  {s.true_count.toLocaleString()} true / {s.false_count.toLocaleString()} false
+                </span>
+              </div>
+            </Td>
+            <Td className="tabular-nums">{s.unique_users.toLocaleString()}</Td>
+            <Td className="whitespace-nowrap text-xs text-gray-600">{s.last_seen ? formatTime(s.last_seen) : '—'}</Td>
           </tr>
-        </thead>
-        <tbody className="divide-y divide-gray-50/50">
-          {stats.map(s => {
-            const trueRatio = s.total > 0 ? (s.true_count / s.total) * 100 : 0
-            const barWidth = (s.total / maxTotal) * 100
-            return (
-              <tr key={s.flag_key} className="hover:bg-brand-50/20 transition-all">
-                <td className="px-6 py-4">
-                  <span className="font-mono text-brand-600 font-semibold text-sm">{s.flag_key}</span>
-                </td>
-                <td className="px-6 py-4">
-                  <div className="flex items-center gap-3">
-                    <span className="font-bold text-gray-900 tabular-nums w-12">{s.total.toLocaleString()}</span>
-                    <div className="flex-1 max-w-[120px] h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                      <div className="h-full bg-brand-500 rounded-full" style={{ width: `${barWidth}%` }} />
-                    </div>
-                  </div>
-                </td>
-                <td className="px-6 py-4 hidden sm:table-cell">
-                  <div className="flex items-center gap-1.5">
-                    <div className="flex-1 max-w-[80px] h-2 bg-gray-100 rounded-full overflow-hidden flex">
-                      <div className="h-full bg-brand-400 rounded-l-full" style={{ width: `${trueRatio}%` }} />
-                      <div className="h-full bg-gray-300 rounded-r-full" style={{ width: `${100 - trueRatio}%` }} />
-                    </div>
-                    <span className="text-xs text-gray-500 tabular-nums">
-                      {s.true_count.toLocaleString()} / {s.false_count.toLocaleString()}
-                    </span>
-                  </div>
-                </td>
-                <td className="px-6 py-4 hidden md:table-cell text-gray-600 tabular-nums">
-                  {s.unique_users.toLocaleString()}
-                </td>
-                <td className="px-6 py-4 hidden lg:table-cell text-gray-400 text-xs">
-                  {s.last_seen ? formatTime(s.last_seen) : '—'}
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
-    </div>
+        )
+      })}
+    </Table>
   )
 }
 
-function RecentTable({
-  items, total, offset, onPage,
-}: {
-  items: Impression[]; total: number; offset: number; onPage: (n: number) => void
-}) {
-  const page = Math.floor(offset / PAGE_SIZE) + 1
-  const totalPages = Math.ceil(total / PAGE_SIZE)
+function RecentTable({ items, total, offset, onPage, filtered }: { items: Impression[]; total: number; offset: number; onPage: (n: number) => void; filtered: boolean }) {
   if (items.length === 0 && total === 0) {
-    return <div className="flex items-center justify-center h-32 text-gray-400 text-sm">No evaluations recorded yet.</div>
+    return filtered ? (
+      <EmptyState title="No evaluations match this filter" description="Check the flag key, or clear the filter to see every evaluation." />
+    ) : (
+      <EmptyState icon={Activity} title="No evaluations recorded yet" description={NO_DATA_HINT} />
+    )
   }
   return (
     <>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="border-b border-gray-50 bg-gray-50/50">
-              <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Time</th>
-              <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Flag</th>
-              <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Value</th>
-              <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">User</th>
-              <th className="text-left px-6 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden lg:table-cell">Context</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-50/50">
-            {items.map(imp => (
-              <tr key={imp.id} className="hover:bg-brand-50/20 transition-all">
-                <td className="px-6 py-3.5 text-gray-400 text-xs tabular-nums whitespace-nowrap">{formatTime(imp.evaluated_at)}</td>
-                <td className="px-6 py-3.5">
-                  <span className="font-mono text-brand-600 font-semibold text-xs">{imp.flag_key}</span>
-                </td>
-                <td className="px-6 py-3.5"><ValueBadge value={imp.value} /></td>
-                <td className="px-6 py-3.5 hidden sm:table-cell text-gray-500 text-xs font-mono">
-                  {imp.user_id ?? <span className="text-gray-300">anonymous</span>}
-                </td>
-                <td className="px-6 py-3.5 hidden lg:table-cell">
-                  {imp.context
-                    ? <code className="text-[10px] text-gray-400 bg-gray-50 px-1.5 py-0.5 rounded max-w-[200px] truncate block">{JSON.stringify(imp.context)}</code>
-                    : <span className="text-gray-300">—</span>}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {totalPages > 1 && (
-        <div className="px-6 py-3 border-t border-gray-100 bg-gray-50 flex items-center justify-between text-xs text-gray-400">
-          <span>{offset + 1}–{Math.min(offset + PAGE_SIZE, total)} of {total.toLocaleString()}</span>
-          <div className="flex items-center gap-1">
-            <button onClick={() => onPage(offset - PAGE_SIZE)} disabled={page <= 1} className="p-1.5 rounded-lg hover:bg-gray-200 disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
-            <span className="px-2 font-semibold text-gray-600">{page} / {totalPages}</span>
-            <button onClick={() => onPage(offset + PAGE_SIZE)} disabled={page >= totalPages} className="p-1.5 rounded-lg hover:bg-gray-200 disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+      <Table
+        caption="Recent evaluations"
+        head={
+          <>
+            <Th>Time</Th>
+            <Th>Flag</Th>
+            <Th>Value</Th>
+            <Th>User</Th>
+            <Th>Context</Th>
+          </>
+        }
+      >
+        {items.map(imp => (
+          <tr key={imp.id}>
+            <Td className="whitespace-nowrap text-xs tabular-nums text-gray-600">{formatTime(imp.evaluated_at)}</Td>
+            <Td>
+              <span className="font-mono text-xs font-semibold text-brand-700">{imp.flag_key}</span>
+            </Td>
+            <Td>
+              <ValueBadge value={imp.value} />
+            </Td>
+            <Td className="font-mono text-xs">{imp.user_id ?? <span className="font-sans text-gray-600">Anonymous</span>}</Td>
+            <Td>
+              {imp.context ? (
+                <code className="block max-w-[220px] truncate rounded bg-gray-50 px-1.5 py-0.5 text-xs text-gray-700" title={JSON.stringify(imp.context)}>
+                  {JSON.stringify(imp.context)}
+                </code>
+              ) : (
+                <span className="text-gray-600">—</span>
+              )}
+            </Td>
+          </tr>
+        ))}
+      </Table>
+      <Pagination offset={offset} pageSize={PAGE_SIZE} count={items.length} total={total} onChange={onPage} noun="evaluations" />
     </>
   )
 }
 
 // ---------------------------------------------------------------------------
-// Evaluation Stream tab
+// Live stream tab
 // ---------------------------------------------------------------------------
-
-const POLL_INTERVAL_MS = 3000
 
 function EvaluationStream() {
   const { activeEnv } = useEnvironment()
@@ -208,78 +201,103 @@ function EvaluationStream() {
   const [newIds, setNewIds] = useState<Set<number>>(new Set())
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
 
-  // Filters
+  // Filters. Text filters are debounced so typing does not restart loading and polling on every keystroke.
   const [flagFilter, setFlagFilter] = useState('')
   const [userFilter, setUserFilter] = useState('')
   const [valueFilter, setValueFilter] = useState('')
+  const flagQuery = useDebounced(flagFilter.trim(), FILTER_DEBOUNCE_MS)
+  const userQuery = useDebounced(userFilter.trim(), FILTER_DEBOUNCE_MS)
 
-  // Ref so polling closure always sees the latest sinceId without re-creating the interval.
+  // Refs so the poll always sees the latest state without re-creating the timer.
   const sinceIdRef = useRef<number | null>(null)
+  const filtersRef = useRef({ flagKey: '', userId: '', value: '' })
+  /** Bumped by every initial load: a poll started under older filters is discarded. */
+  const generation = useRef(0)
+  const busy = useRef(false)
 
-  const loadInitial = useCallback(async () => {
+  useEffect(() => {
     if (!activeEnv) return
+    const gen = ++generation.current
+    filtersRef.current = { flagKey: flagQuery, userId: userQuery, value: valueFilter }
+    sinceIdRef.current = null
+    setItems([])
+    setExpanded(new Set())
+    setNewIds(new Set())
     setLoading(true)
     setError(null)
-    sinceIdRef.current = null
-    try {
-      const res = await api.listImpressions(activeEnv.id, {
-        flagKey: flagFilter.trim() || undefined,
-        userId: userFilter.trim() || undefined,
+    busy.current = true
+    api
+      .listImpressions(activeEnv.id, {
+        flagKey: flagQuery || undefined,
+        userId: userQuery || undefined,
         value: valueFilter || undefined,
         limit: STREAM_PAGE_SIZE,
       })
-      setItems(res.items)
-      if (res.items.length > 0) {
-        sinceIdRef.current = Math.max(...res.items.map(i => i.id))
-      }
-      setNewIds(new Set())
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load evaluations')
-    } finally {
-      setLoading(false)
-    }
-  }, [activeEnv, flagFilter, userFilter, valueFilter])
+      .then(res => {
+        if (gen !== generation.current) return
+        setItems(res.items)
+        if (res.items.length > 0) sinceIdRef.current = Math.max(...res.items.map(i => i.id))
+      })
+      .catch(e => {
+        if (gen === generation.current) setError(e instanceof Error ? e.message : 'Could not load evaluations.')
+      })
+      .finally(() => {
+        if (gen === generation.current) {
+          busy.current = false
+          setLoading(false)
+        }
+      })
+  }, [activeEnv, flagQuery, userQuery, valueFilter])
 
-  // Reset and reload whenever env or filters change.
+  // Live polling: every 3 s while live and the tab is visible; never two requests at once.
   useEffect(() => {
-    setItems([])
-    setExpanded(new Set())
-    void loadInitial()
-  }, [loadInitial])
-
-  // Live polling — fires every 3s, uses sinceIdRef to only fetch new rows.
-  useEffect(() => {
-    if (!live) return
+    if (!live || !activeEnv) return
+    let highlightTimer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
-      if (!activeEnv) return
+      if (busy.current || document.visibilityState === 'hidden') return
+      busy.current = true
+      const gen = generation.current
+      const f = filtersRef.current
       try {
         const res = await api.listImpressions(activeEnv.id, {
-          flagKey: flagFilter.trim() || undefined,
-          userId: userFilter.trim() || undefined,
-          value: valueFilter || undefined,
+          flagKey: f.flagKey || undefined,
+          userId: f.userId || undefined,
+          value: f.value || undefined,
           sinceId: sinceIdRef.current ?? undefined,
           limit: STREAM_PAGE_SIZE,
         })
-        if (res.items.length === 0) return
+        if (gen !== generation.current || res.items.length === 0) return
         const incoming = res.items
         const ids = new Set(incoming.map(i => i.id))
         const maxId = Math.max(...incoming.map(i => i.id))
         if (maxId > (sinceIdRef.current ?? 0)) sinceIdRef.current = maxId
         setItems(prev => [...incoming, ...prev.filter(i => !ids.has(i.id))].slice(0, MAX_STREAM_ITEMS))
         setNewIds(ids)
-        setTimeout(() => setNewIds(new Set()), 1500)
+        clearTimeout(highlightTimer)
+        highlightTimer = setTimeout(() => setNewIds(new Set()), 1500)
       } catch {
-        // ignore transient poll errors
+        // Transient poll errors are ignored; the next poll tries again.
+      } finally {
+        if (gen === generation.current) busy.current = false
       }
     }
     const timer = setInterval(() => void poll(), POLL_INTERVAL_MS)
-    return () => clearInterval(timer)
-  }, [live, activeEnv, flagFilter, userFilter, valueFilter])
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      clearTimeout(highlightTimer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [live, activeEnv])
 
   function toggleExpanded(id: number) {
     setExpanded(prev => {
       const next = new Set(prev)
-      next.has(id) ? next.delete(id) : next.add(id)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
       return next
     })
   }
@@ -291,185 +309,157 @@ function EvaluationStream() {
     setExpanded(new Set())
   }
 
-  const inputClass = 'bg-gray-50 border border-gray-100 rounded-xl px-3 py-2 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-400/30 transition-all'
+  const filtered = !!(flagQuery || userQuery || valueFilter)
 
   return (
-    <div className="premium-card bg-white shadow-premium-lg border-none">
+    <Card>
       {/* Toolbar */}
-      <div className="px-5 py-3.5 border-b border-gray-50 flex flex-wrap items-center gap-3">
-        {/* Live indicator + toggle */}
-        <button
-          onClick={() => setLive(l => !l)}
-          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-            live
-              ? 'bg-brand-50 text-brand-700 hover:bg-brand-100'
-              : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
-          }`}
-        >
-          {live ? (
-            <>
-              <span className="relative flex w-2 h-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-brand-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-brand-500" />
-              </span>
-              <Pause className="w-3 h-3" /> Live
-            </>
-          ) : (
-            <>
-              <Radio className="w-3 h-3" />
-              <Play className="w-3 h-3" /> Paused
-            </>
-          )}
-        </button>
+      <div className="flex flex-wrap items-end gap-3 border-b border-gray-200 px-5 py-4">
+        <div className="flex flex-col gap-1.5 pb-1.5">
+          <Toggle checked={live} onChange={setLive} label="Live updates" showLabel />
+          <span className="text-xs text-gray-600" aria-live="polite">
+            {live ? 'Checking for new evaluations every 3 seconds' : 'Paused'}
+          </span>
+        </div>
 
-        {/* Filters */}
-        <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-gray-400 pointer-events-none" />
+        <div>
+          <label htmlFor="stream-flag" className={labelClass}>
+            Flag key
+          </label>
           <input
+            id="stream-flag"
             type="search"
-            placeholder="Flag key…"
             value={flagFilter}
             onChange={e => setFlagFilter(e.target.value)}
-            className={`${inputClass} pl-7 w-36`}
+            className={`${inputClass} mt-1.5 w-40`}
           />
         </div>
 
-        <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-gray-400 pointer-events-none" />
+        <div>
+          <label htmlFor="stream-user" className={labelClass}>
+            User ID
+          </label>
           <input
+            id="stream-user"
             type="search"
-            placeholder="User ID…"
             value={userFilter}
             onChange={e => setUserFilter(e.target.value)}
-            className={`${inputClass} pl-7 w-36`}
+            className={`${inputClass} mt-1.5 w-40`}
           />
         </div>
 
-        <div className="relative">
-          <select
-            value={valueFilter}
-            onChange={e => setValueFilter(e.target.value)}
-            className={`${inputClass} pr-7 appearance-none w-28`}
-          >
+        <div>
+          <label htmlFor="stream-value" className={labelClass}>
+            Value
+          </label>
+          <select id="stream-value" value={valueFilter} onChange={e => setValueFilter(e.target.value)} className={`${selectClass} mt-1.5 w-32`}>
             <option value="">Any value</option>
             <option value="true">true</option>
             <option value="false">false</option>
           </select>
-          <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400 pointer-events-none" />
         </div>
 
         <div className="flex-1" />
 
-        {/* Item count */}
         {items.length > 0 && (
-          <span className="text-xs text-gray-400 tabular-nums">
-            {items.length.toLocaleString()}{items.length >= MAX_STREAM_ITEMS ? ` (capped)` : ''} events
+          <span className="pb-2 text-xs tabular-nums text-gray-600">
+            {items.length.toLocaleString()} evaluations
+            {items.length >= MAX_STREAM_ITEMS ? ` (showing the newest ${MAX_STREAM_ITEMS})` : ''}
           </span>
         )}
 
-        <button
-          onClick={handleClear}
-          disabled={items.length === 0}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-gray-400 hover:text-rose-500 hover:bg-rose-50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-          title="Clear stream"
-        >
-          <Trash2 className="w-3.5 h-3.5" /> Clear
-        </button>
+        <Button size="sm" variant="ghost" onClick={handleClear} disabled={items.length === 0} icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}>
+          Clear list
+        </Button>
       </div>
 
-      {/* Stream body */}
-      {error && (
-        <div className="px-5 py-3 text-sm text-rose-500 bg-rose-50 border-b border-rose-100">{error}</div>
-      )}
+      {error && <ErrorBanner message={error} className="m-4" />}
 
       {loading ? (
-        <div className="flex items-center justify-center h-32 text-gray-400 text-sm">Loading…</div>
+        <Loading label="Loading evaluations…" />
       ) : items.length === 0 ? (
-        <div className="flex flex-col items-center justify-center h-40 text-gray-400 text-sm gap-2">
-          <Radio className="w-6 h-6 text-gray-200" />
-          <p>No evaluations yet — waiting for SDK traffic</p>
-          {!live && <p className="text-xs">Resume live mode to see new events</p>}
-        </div>
+        filtered ? (
+          <EmptyState icon={Radio} title="No evaluations match these filters" description="New matching evaluations appear here as they arrive. Clear a filter to widen the view." />
+        ) : (
+          <EmptyState
+            icon={Radio}
+            title="Waiting for SDK traffic"
+            description={live ? NO_DATA_HINT : 'Live updates are paused. Turn them on to see new evaluations as they arrive.'}
+          />
+        )
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-gray-50 bg-gray-50/50">
-                <th className="w-6 px-3 py-3" />
-                <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest whitespace-nowrap">Time</th>
-                <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Flag</th>
-                <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Value</th>
-                <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">User</th>
-                <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden md:table-cell">Context</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map(imp => {
-                const isNew = newIds.has(imp.id)
-                const isOpen = expanded.has(imp.id)
-                const hasCtx = imp.context != null && Object.keys(imp.context).length > 0
-                return (
-                  <>
-                    <tr
-                      key={imp.id}
-                      className={`border-b border-gray-50 transition-colors duration-1000 ${
-                        isNew ? 'bg-amber-50' : 'hover:bg-gray-50/50'
-                      }`}
-                    >
-                      {/* Expand toggle */}
-                      <td className="pl-3 pr-1 py-3">
-                        {hasCtx && (
-                          <button
-                            onClick={() => toggleExpanded(imp.id)}
-                            className="p-0.5 rounded text-gray-300 hover:text-gray-600 transition-colors"
-                          >
-                            {isOpen
-                              ? <ChevronDown className="w-3.5 h-3.5" />
-                              : <ChevronRightSm className="w-3.5 h-3.5" />}
-                          </button>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-gray-400 text-xs tabular-nums whitespace-nowrap" title={formatTime(imp.evaluated_at)}>
-                        {relativeTime(imp.evaluated_at)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span className="font-mono text-brand-600 font-semibold text-xs">{imp.flag_key}</span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <ValueBadge value={imp.value} />
-                      </td>
-                      <td className="px-4 py-3 hidden sm:table-cell text-xs font-mono text-gray-500 max-w-[140px] truncate">
-                        {imp.user_id ?? <span className="text-gray-300">anonymous</span>}
-                      </td>
-                      <td className="px-4 py-3 hidden md:table-cell">
-                        {hasCtx && !isOpen && (
-                          <button
-                            onClick={() => toggleExpanded(imp.id)}
-                            className="text-[10px] text-gray-400 bg-gray-50 hover:bg-gray-100 px-1.5 py-0.5 rounded max-w-[180px] truncate block transition-colors text-left"
-                          >
-                            {JSON.stringify(imp.context)}
-                          </button>
-                        )}
-                        {!hasCtx && <span className="text-gray-300 text-xs">—</span>}
-                      </td>
-                    </tr>
-                    {isOpen && hasCtx && (
-                      <tr key={`${imp.id}-ctx`} className="bg-gray-50/50 border-b border-gray-50">
-                        <td colSpan={6} className="px-10 py-3">
-                          <pre className="text-[11px] text-gray-600 bg-white border border-gray-100 rounded-lg p-3 overflow-x-auto leading-relaxed">
-                            {JSON.stringify(imp.context, null, 2)}
-                          </pre>
-                        </td>
-                      </tr>
+        <Table
+          caption="Live evaluations, newest first"
+          head={
+            <>
+              <Th srOnly>Details</Th>
+              <Th>Time</Th>
+              <Th>Flag</Th>
+              <Th>Value</Th>
+              <Th>User</Th>
+              <Th>Context</Th>
+            </>
+          }
+        >
+          {items.map(imp => {
+            const isNew = newIds.has(imp.id)
+            const isOpen = expanded.has(imp.id)
+            const hasCtx = imp.context != null && Object.keys(imp.context).length > 0
+            const when = formatTime(imp.evaluated_at)
+            return (
+              <Fragment key={imp.id}>
+                <tr className={`transition-colors duration-1000 ${isNew ? 'bg-amber-50' : ''}`}>
+                  <Td className="w-10 pr-0">
+                    {hasCtx && (
+                      <IconButton
+                        size="sm"
+                        label={`${isOpen ? 'Hide' : 'Show'} context for ${imp.flag_key} at ${when}`}
+                        aria-expanded={isOpen}
+                        icon={isOpen ? <ChevronDown /> : <ChevronRight />}
+                        onClick={() => toggleExpanded(imp.id)}
+                      />
                     )}
-                  </>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                  </Td>
+                  <Td className="whitespace-nowrap text-xs tabular-nums text-gray-600">
+                    <time dateTime={imp.evaluated_at} title={when}>
+                      {relativeTime(imp.evaluated_at)}
+                    </time>
+                  </Td>
+                  <Td>
+                    <span className="font-mono text-xs font-semibold text-brand-700">{imp.flag_key}</span>
+                    {isNew && <span className="sr-only"> (new)</span>}
+                  </Td>
+                  <Td>
+                    <ValueBadge value={imp.value} />
+                  </Td>
+                  <Td className="max-w-[160px] truncate font-mono text-xs">{imp.user_id ?? <span className="font-sans text-gray-600">Anonymous</span>}</Td>
+                  <Td>
+                    {hasCtx ? (
+                      !isOpen && (
+                        <code className="block max-w-[200px] truncate rounded bg-gray-50 px-1.5 py-0.5 text-xs text-gray-700">
+                          {JSON.stringify(imp.context)}
+                        </code>
+                      )
+                    ) : (
+                      <span className="text-gray-600">—</span>
+                    )}
+                  </Td>
+                </tr>
+                {isOpen && hasCtx && (
+                  <tr className="bg-gray-50">
+                    <Td colSpan={6} className="pl-14">
+                      <pre className="overflow-x-auto rounded-lg border border-gray-200 bg-white p-3 text-xs leading-relaxed text-gray-800">
+                        {JSON.stringify(imp.context, null, 2)}
+                      </pre>
+                    </Td>
+                  </tr>
+                )}
+              </Fragment>
+            )
+          })}
+        </Table>
       )}
-    </div>
+    </Card>
   )
 }
 
@@ -479,138 +469,131 @@ function EvaluationStream() {
 
 type Tab = 'analytics' | 'stream'
 
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'analytics', label: 'Analytics' },
+  { id: 'stream', label: 'Live stream' },
+]
+
 export default function Impressions() {
   const { activeEnv } = useEnvironment()
   const [tab, setTab] = useState<Tab>('analytics')
   const [stats, setStats] = useState<ImpressionStats[]>([])
+  const [statsLoading, setStatsLoading] = useState(true)
   const [items, setItems] = useState<Impression[]>([])
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
   const [flagFilter, setFlagFilter] = useState('')
-  const [loading, setLoading] = useState(true)
+  const flagQuery = useDebounced(flagFilter.trim(), FILTER_DEBOUNCE_MS)
+  const [listLoading, setListLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
 
-  const loadStats = useCallback(async () => {
+  // Per-flag totals: once per visit (and on retry), not on every filter or page change.
+  useEffect(() => {
     if (!activeEnv) return
-    setStats(await api.impressionStats(activeEnv.id))
-  }, [activeEnv])
+    let cancelled = false
+    setStatsLoading(true)
+    api
+      .impressionStats(activeEnv.id)
+      .then(s => { if (!cancelled) setStats(s) })
+      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load impressions.') })
+      .finally(() => { if (!cancelled) setStatsLoading(false) })
+    return () => { cancelled = true }
+  }, [activeEnv, reloadKey])
 
-  const loadStream = useCallback(async () => {
-    if (!activeEnv) return
-    const res = await api.listImpressions(activeEnv.id, {
-      flagKey: flagFilter.trim() || undefined,
-      limit: PAGE_SIZE,
-      offset,
-    })
-    setItems(res.items)
-    setTotal(res.total)
-  }, [activeEnv, flagFilter, offset])
+  useEffect(() => {
+    setOffset(0)
+  }, [flagQuery])
 
-  const load = useCallback(async () => {
-    if (!activeEnv) return
-    setLoading(true)
-    setError(null)
-    try {
-      await Promise.all([loadStats(), loadStream()])
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load impressions')
-    } finally {
-      setLoading(false)
-    }
-  }, [activeEnv, loadStats, loadStream])
+  const loadList = useCallback(() => {
+    if (!activeEnv) return () => {}
+    let cancelled = false
+    setListLoading(true)
+    api
+      .listImpressions(activeEnv.id, { flagKey: flagQuery || undefined, limit: PAGE_SIZE, offset })
+      .then(res => {
+        if (cancelled) return
+        setItems(res.items)
+        setTotal(res.total)
+      })
+      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load impressions.') })
+      .finally(() => { if (!cancelled) setListLoading(false) })
+    return () => { cancelled = true }
+  }, [activeEnv, flagQuery, offset])
 
-  useEffect(() => { setOffset(0) }, [flagFilter, activeEnv])
-  useEffect(() => { void load() }, [load])
+  useEffect(() => loadList(), [loadList, reloadKey])
 
   const totalEvals = stats.reduce((sum, s) => sum + s.total, 0)
   const totalUsers = stats.reduce((sum, s) => sum + s.unique_users, 0)
   const topFlag = stats[0]?.flag_key ?? '—'
 
   return (
-    <div className="w-full space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-display font-bold text-gray-900">Impressions</h1>
-          <p className="text-sm text-gray-400 mt-0.5">
-            Flag evaluation events reported by SDK clients
-            {activeEnv && (
-              <span className="ml-2 inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: activeEnv.color }} />
-                {activeEnv.name}
-              </span>
-            )}
-          </p>
-        </div>
+    <div className="space-y-6">
+      <PageHeader
+        icon={Activity}
+        title="Impressions"
+        description="Flag evaluations reported by your SDKs: totals per flag, recent evaluations and a live stream."
+      />
 
-        {/* Tab switcher */}
-        <div className="flex gap-1 p-1 bg-gray-100 rounded-xl">
-          {(['analytics', 'stream'] as Tab[]).map(t => (
-            <button
-              key={t}
-              onClick={() => setTab(t)}
-              className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition-all capitalize ${
-                tab === t ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              {t === 'analytics' ? <TrendingUp className="w-3.5 h-3.5" /> : <Radio className="w-3.5 h-3.5" />}
-              {t === 'analytics' ? 'Analytics' : 'Stream'}
-            </button>
-          ))}
-        </div>
-      </div>
+      <ErrorBanner
+        message={error}
+        onRetry={() => {
+          setError(null)
+          setReloadKey(k => k + 1)
+        }}
+      />
 
-      {error && (
-        <div className="px-4 py-3 bg-rose-50 border border-rose-100 rounded-xl text-rose-600 text-sm">{error}</div>
-      )}
-
-      {tab === 'analytics' && (
-        <>
-          {/* Stats cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <StatCard label="Total evaluations" value={totalEvals.toLocaleString()} icon={Activity} />
-            <StatCard label="Unique users" value={totalUsers.toLocaleString()} icon={Users} sub="across all flags" />
-            <StatCard
-              label="Most evaluated"
-              value={topFlag}
-              icon={TrendingUp}
-              sub={topFlag !== '—' ? `${stats[0]?.total.toLocaleString()} evals` : undefined}
-            />
-          </div>
-
-          {/* Per-flag stats */}
-          <div className="premium-card bg-white shadow-premium-lg border-none">
-            <div className="px-6 py-4 border-b border-gray-50">
-              <h2 className="font-bold text-gray-900">By flag</h2>
-            </div>
-            {loading
-              ? <div className="flex items-center justify-center h-32 text-gray-400 text-sm">Loading…</div>
-              : <StatsTable stats={stats} />}
-          </div>
-
-          {/* Recent evaluations */}
-          <div className="premium-card bg-white shadow-premium-lg border-none">
-            <div className="px-6 py-4 border-b border-gray-50 flex items-center gap-3">
-              <h2 className="font-bold text-gray-900 flex-1">Recent evaluations</h2>
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400 pointer-events-none" />
-                <input
-                  type="search"
-                  placeholder="Filter by flag…"
-                  value={flagFilter}
-                  onChange={e => setFlagFilter(e.target.value)}
-                  className="bg-gray-50 border border-gray-100 rounded-xl pl-9 pr-4 py-2 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-brand-500/20 w-52"
+      <div>
+        <Tabs label="Impressions views" value={tab} onChange={setTab} tabs={TABS} idPrefix="impressions" />
+        <TabPanel idPrefix="impressions" value={tab}>
+          {tab === 'analytics' ? (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <StatCard label="Total evaluations" value={totalEvals.toLocaleString()} icon={Activity} />
+                <StatCard label="Unique users" value={totalUsers.toLocaleString()} icon={Users} sub="Summed across flags" />
+                <StatCard
+                  label="Most evaluated"
+                  value={topFlag}
+                  icon={TrendingUp}
+                  sub={topFlag !== '—' ? `${stats[0]?.total.toLocaleString()} evaluations` : undefined}
                 />
               </div>
-            </div>
-            {loading
-              ? <div className="flex items-center justify-center h-32 text-gray-400 text-sm">Loading…</div>
-              : <RecentTable items={items} total={total} offset={offset} onPage={setOffset} />}
-          </div>
-        </>
-      )}
 
-      {tab === 'stream' && <EvaluationStream />}
+              <SectionCard title="By flag" description="How often each flag was evaluated, and how many returned true." bodyClassName="">
+                {statsLoading ? <Loading /> : <StatsTable stats={stats} />}
+              </SectionCard>
+
+              <SectionCard
+                title="Recent evaluations"
+                description="Newest first, 50 per page."
+                bodyClassName=""
+                actions={
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="recent-flag-filter" className={labelClass}>
+                      Flag key
+                    </label>
+                    <input
+                      id="recent-flag-filter"
+                      type="search"
+                      value={flagFilter}
+                      onChange={e => setFlagFilter(e.target.value)}
+                      className={`${inputClass} w-48`}
+                    />
+                  </div>
+                }
+              >
+                {listLoading ? (
+                  <Loading />
+                ) : (
+                  <RecentTable items={items} total={total} offset={offset} onPage={setOffset} filtered={!!flagQuery} />
+                )}
+              </SectionCard>
+            </div>
+          ) : (
+            <EvaluationStream />
+          )}
+        </TabPanel>
+      </div>
     </div>
   )
 }

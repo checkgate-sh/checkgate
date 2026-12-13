@@ -1,10 +1,10 @@
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { ChangePasswordSection, SessionsSection, describeDevice, timeAgo } from './Account'
+import Account, { ChangePasswordSection, SessionsSection, describeDevice, timeAgo } from './Account'
 import { StatusBadge } from './Users'
-import { accountApi, type SessionInfo, type ApiUser } from '../api'
+import { accountApi, tokensApi, type SessionInfo, type ApiUser } from '../api'
+import { renderWithProviders } from '../test/render'
 
 const logout = vi.fn()
 
@@ -12,6 +12,9 @@ vi.mock('../api', () => ({
   accountApi: { sessions: vi.fn(), revokeSession: vi.fn(), revokeAll: vi.fn(), changePassword: vi.fn() },
   userApi: {},
   tokensApi: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
+  errorCode: () => undefined,
+  ssoApi: { buttons: vi.fn().mockResolvedValue([]), identities: vi.fn().mockResolvedValue([]) },
+  adminGrantsApi: { list: vi.fn() },
 }))
 
 vi.mock('../context/AuthContext', () => ({
@@ -64,7 +67,7 @@ describe('device and time labels', () => {
 describe('change password', () => {
   it('checks the confirmation before calling the server', async () => {
     const user = userEvent.setup()
-    render(<ChangePasswordSection />)
+    renderWithProviders(<ChangePasswordSection />)
     await user.type(screen.getByLabelText('Current password'), 'old-password')
     await user.type(screen.getByLabelText('New password'), 'new-password-1')
     await user.type(screen.getByLabelText('Confirm new password'), 'new-password-2')
@@ -75,7 +78,7 @@ describe('change password', () => {
 
   it('reports how many other sessions were signed out', async () => {
     const user = userEvent.setup()
-    render(<ChangePasswordSection />)
+    renderWithProviders(<ChangePasswordSection />)
     await user.type(screen.getByLabelText('Current password'), 'old-password')
     await user.type(screen.getByLabelText('New password'), 'new-password-1')
     await user.type(screen.getByLabelText('Confirm new password'), 'new-password-1')
@@ -87,7 +90,7 @@ describe('change password', () => {
   it('shows the server message for a wrong current password', async () => {
     vi.mocked(accountApi.changePassword).mockRejectedValue(new Error('Your current password is incorrect.'))
     const user = userEvent.setup()
-    render(<ChangePasswordSection />)
+    renderWithProviders(<ChangePasswordSection />)
     await user.type(screen.getByLabelText('Current password'), 'nope')
     await user.type(screen.getByLabelText('New password'), 'new-password-1')
     await user.type(screen.getByLabelText('Confirm new password'), 'new-password-1')
@@ -99,7 +102,7 @@ describe('change password', () => {
 describe('sessions', () => {
   it('marks this browser and signs out another one', async () => {
     const user = userEvent.setup()
-    render(<MemoryRouter><SessionsSection /></MemoryRouter>)
+    renderWithProviders(<SessionsSection />)
     const list = await screen.findByRole('list', { name: 'Signed-in sessions' })
     const items = within(list).getAllByRole('listitem')
     expect(items).toHaveLength(2)
@@ -112,7 +115,7 @@ describe('sessions', () => {
 
   it('signing out this browser logs out instead of revoking by id', async () => {
     const user = userEvent.setup()
-    render(<MemoryRouter><SessionsSection /></MemoryRouter>)
+    renderWithProviders(<SessionsSection />)
     await user.click(await screen.findByRole('button', { name: 'Sign out of this browser' }))
     expect(logout).toHaveBeenCalled()
     expect(accountApi.revokeSession).not.toHaveBeenCalled()
@@ -120,14 +123,42 @@ describe('sessions', () => {
 
   it('sign out everywhere asks first and then logs out', async () => {
     const user = userEvent.setup()
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     vi.mocked(accountApi.revokeAll).mockResolvedValue({ sessions_ended: 2 })
-    render(<MemoryRouter><SessionsSection /></MemoryRouter>)
+    renderWithProviders(<SessionsSection />)
     await user.click(await screen.findByRole('button', { name: /Sign out everywhere/ }))
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('including this browser'))
-    expect(accountApi.revokeAll).toHaveBeenCalled()
+    const dialog = screen.getByRole('dialog', { name: 'Sign out everywhere?' })
+    expect(dialog).toHaveTextContent('including this browser')
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(accountApi.revokeAll).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: /Sign out everywhere/ }))
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Sign out everywhere' }))
+    await waitFor(() => expect(accountApi.revokeAll).toHaveBeenCalled())
     expect(logout).toHaveBeenCalled()
-    confirm.mockRestore()
+  })
+})
+
+describe('My account page', () => {
+  it('has one page heading, a plain workspace role and the token section at #tokens', async () => {
+    vi.mocked(tokensApi.list).mockResolvedValue([])
+    const { container } = renderWithProviders(<Account />, { route: '/account#tokens' })
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    expect(screen.getByText('Member')).toBeInTheDocument()
+    expect(container.textContent).not.toMatch(/\bviewer\b/)
+    expect(container.querySelectorAll('#tokens')).toHaveLength(1)
+    const kinds = await screen.findByRole('list', { name: 'Kinds of credentials' })
+    const current = within(kinds).getAllByRole('listitem').find(li => li.getAttribute('aria-current') === 'true')
+    expect(current).toHaveTextContent('Personal access token')
+  })
+
+  it('shows why a personal access token was not created', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tokensApi.list).mockResolvedValue([])
+    vi.mocked(tokensApi.create).mockRejectedValue(new Error('Token limit reached.'))
+    renderWithProviders(<Account />)
+    await user.click(await screen.findByRole('button', { name: /New token/ }))
+    await user.type(screen.getByLabelText('Token name'), 'cli')
+    await user.click(screen.getByRole('button', { name: 'Create token' }))
+    expect(await screen.findByText(/Token limit reached/)).toBeInTheDocument()
   })
 })
 

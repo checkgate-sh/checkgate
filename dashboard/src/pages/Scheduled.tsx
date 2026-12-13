@@ -1,169 +1,177 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { CalendarClock, Trash2 } from 'lucide-react'
 import { scheduledApi } from '../api'
 import { useEnvironment } from '../context/EnvironmentContext'
+import { P, useCan } from '../permissions'
 import type { ScheduledChange } from '../types'
+import { PatchSummary } from '../components/PatchSummary'
+import {
+  Badge,
+  Card,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  Loading,
+  PageHeader,
+  SectionCard,
+  buttonClass,
+  formatDateTime,
+  useConfirm,
+  useToast,
+} from '../components/ui'
 
-function statusBadge(sc: ScheduledChange) {
-  if (sc.executed_at) {
-    return (
-      <span className="px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-500">
-        executed
-      </span>
-    )
-  }
-  const due = new Date(sc.scheduled_at).getTime()
-  if (due < Date.now()) {
-    return (
-      <span className="px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700">
-        pending
-      </span>
-    )
-  }
-  return (
-    <span className="px-2 py-0.5 rounded text-xs font-medium bg-indigo-100 text-indigo-700">
-      scheduled
-    </span>
-  )
+function StatusBadge({ sc }: { readonly sc: ScheduledChange }) {
+  if (sc.executed_at) return <Badge>Applied</Badge>
+  if (new Date(sc.scheduled_at).getTime() < Date.now()) return <Badge tone="warning">Due now</Badge>
+  return <Badge tone="brand">Scheduled</Badge>
 }
 
-function PatchPreview({ patch }: { patch: Record<string, unknown> }) {
-  const entries = Object.entries(patch)
-  if (entries.length === 0) {
-    return <span className="text-gray-400 text-xs italic">empty patch</span>
-  }
-  return (
-    <ul className="text-xs space-y-0.5 mt-1">
-      {entries.map(([k, v]) => (
-        <li key={k} className="font-mono">
-          <span className="text-gray-500">{k}:</span>{' '}
-          <span className="text-gray-800">{JSON.stringify(v)}</span>
-        </li>
-      ))}
-    </ul>
-  )
+function flagLink(key: string) {
+  return `/flags?edit=${encodeURIComponent(key)}`
 }
 
 export default function Scheduled() {
   const { activeEnv } = useEnvironment()
+  const can = useCan()
+  const confirm = useConfirm()
+  const toast = useToast()
   const [changes, setChanges] = useState<ScheduledChange[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
 
-  async function load() {
-    if (!activeEnv) return
+  const envId = activeEnv?.id
+  const canWrite = can(P.flagWrite) && (!activeEnv?.protected || can(P.flagWriteProtected))
+
+  const load = useCallback(async () => {
+    if (!envId) return
     setLoading(true)
+    setError(null)
     try {
-      setChanges(await scheduledApi.list(activeEnv.id))
+      setChanges(await scheduledApi.list(envId))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The scheduled changes could not be loaded.')
     } finally {
       setLoading(false)
     }
-  }
+  }, [envId])
 
   useEffect(() => {
-    load()
-  }, [activeEnv?.id])
+    void load()
+  }, [load])
 
   async function handleDelete(sc: ScheduledChange) {
-    if (!activeEnv || !confirm(`Cancel scheduled change for "${sc.flag_key}"?`)) return
+    if (!envId) return
+    const ok = await confirm({
+      title: `Cancel the scheduled change to ${sc.flag_key}?`,
+      message: `It was due ${formatDateTime(sc.scheduled_at)}. The flag will stay as it is.`,
+      confirmLabel: 'Cancel change',
+      cancelLabel: 'Keep it',
+      tone: 'danger',
+    })
+    if (!ok) return
     setDeleting(sc.id)
     try {
-      await scheduledApi.delete(activeEnv.id, sc.id)
-      setChanges((c) => c.filter((x) => x.id !== sc.id))
+      await scheduledApi.delete(envId, sc.id)
+      setChanges(c => c.filter(x => x.id !== sc.id))
+      toast.success(`Scheduled change to ${sc.flag_key} cancelled.`)
     } catch (err) {
-      alert(String(err))
+      toast.error(err instanceof Error ? err.message : 'The scheduled change could not be cancelled.')
     } finally {
       setDeleting(null)
     }
   }
 
-  const pending = changes.filter((c) => !c.executed_at)
-  const done = changes.filter((c) => c.executed_at)
+  const pending = changes.filter(c => !c.executed_at)
+  const done = changes.filter(c => c.executed_at)
 
   return (
-    <div className="w-full space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-gray-900">Scheduled Changes</h1>
-        <p className="text-gray-500 text-sm mt-1">
-          Upcoming flag patches queued to apply automatically in{' '}
-          <span className="font-medium">{activeEnv?.name ?? 'this environment'}</span>.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        title="Scheduled changes"
+        icon={CalendarClock}
+        description={`Flag changes queued to apply automatically in ${activeEnv?.name ?? 'this environment'}. To schedule one, open a flag and use its Scheduled changes section.`}
+        actions={
+          <Link to="/flags" className={buttonClass('secondary')}>
+            Go to flags
+          </Link>
+        }
+      />
 
       {loading ? (
-        <p className="text-gray-500">Loading…</p>
+        <Loading label="Loading scheduled changes…" />
+      ) : error ? (
+        <ErrorBanner message={error} onRetry={() => void load()} />
       ) : changes.length === 0 ? (
-        <div className="border border-dashed border-gray-300 rounded-xl p-12 text-center text-gray-400">
-          <CalendarClock className="w-8 h-8 mx-auto mb-3 opacity-40" />
-          <p>No scheduled changes for this environment.</p>
-          <p className="text-sm mt-1">
-            Open a flag's editor and use the "Schedule" tab to queue a future patch.
-          </p>
-        </div>
+        <Card>
+          <EmptyState
+            icon={CalendarClock}
+            title="No scheduled changes in this environment"
+            description={
+              <>
+                Turn a flag on, change its rollout or update its rules at a set time. Open a flag from{' '}
+                <Link to="/flags" className="font-medium text-brand-700 underline underline-offset-2">Flags</Link>{' '}
+                and add a change in its <strong>Scheduled changes</strong> section.
+              </>
+            }
+          />
+        </Card>
       ) : (
         <>
           {pending.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-sm font-semibold text-gray-600 uppercase tracking-wide">
-                Upcoming ({pending.length})
-              </h2>
-              {pending.map((sc) => (
-                <div
-                  key={sc.id}
-                  className="bg-white border border-gray-200 rounded-xl px-5 py-4 flex gap-5"
-                >
-                  <div className="flex-1 min-w-0 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold text-gray-900 font-mono">{sc.flag_key}</span>
-                      {statusBadge(sc)}
+            <SectionCard title={`Upcoming (${pending.length})`} bodyClassName="">
+              <ul className="divide-y divide-gray-100">
+                {pending.map(sc => (
+                  <li key={sc.id} className="flex gap-4 px-5 py-4">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link to={flagLink(sc.flag_key)} className="font-mono font-semibold text-brand-700 hover:underline">
+                          {sc.flag_key}
+                        </Link>
+                        <StatusBadge sc={sc} />
+                      </div>
+                      <p className="text-xs text-gray-600">
+                        Applies <strong className="text-gray-800">{formatDateTime(sc.scheduled_at)}</strong>
+                      </p>
+                      <PatchSummary patch={sc.patch} />
                     </div>
-                    <p className="text-xs text-gray-500">
-                      Scheduled for{' '}
-                      <strong className="text-gray-700">
-                        {new Date(sc.scheduled_at).toLocaleString()}
-                      </strong>
-                    </p>
-                    <PatchPreview patch={sc.patch} />
-                  </div>
-                  <div className="shrink-0 flex items-start pt-0.5">
-                    <button
-                      onClick={() => handleDelete(sc)}
-                      disabled={deleting === sc.id}
-                      className="text-red-400 hover:text-red-600 disabled:opacity-40"
-                      title="Cancel scheduled change"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </section>
+                    {canWrite && (
+                      <div className="shrink-0">
+                        <IconButton
+                          label={`Cancel scheduled change to ${sc.flag_key}`}
+                          icon={<Trash2 />}
+                          tone="danger"
+                          disabled={deleting === sc.id}
+                          onClick={() => void handleDelete(sc)}
+                        />
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </SectionCard>
           )}
 
           {done.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-sm font-semibold text-gray-600 uppercase tracking-wide">
-                Executed ({done.length})
-              </h2>
-              {done.map((sc) => (
-                <div
-                  key={sc.id}
-                  className="bg-gray-50 border border-gray-200 rounded-xl px-5 py-4 opacity-70"
-                >
-                  <div className="flex items-center gap-2 flex-wrap mb-1">
-                    <span className="font-semibold text-gray-700 font-mono">{sc.flag_key}</span>
-                    {statusBadge(sc)}
-                  </div>
-                  <p className="text-xs text-gray-500">
-                    Executed at{' '}
-                    <strong>{new Date(sc.executed_at!).toLocaleString()}</strong>
-                    {' · '}
-                    scheduled for {new Date(sc.scheduled_at).toLocaleString()}
-                  </p>
-                  <PatchPreview patch={sc.patch} />
-                </div>
-              ))}
-            </section>
+            <SectionCard title={`Applied (${done.length})`} bodyClassName="">
+              <ul className="divide-y divide-gray-100">
+                {done.map(sc => (
+                  <li key={sc.id} className="space-y-1.5 px-5 py-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Link to={flagLink(sc.flag_key)} className="font-mono font-semibold text-gray-800 hover:underline">
+                        {sc.flag_key}
+                      </Link>
+                      <StatusBadge sc={sc} />
+                    </div>
+                    <p className="text-xs text-gray-600">
+                      Applied {formatDateTime(sc.executed_at)} · scheduled for {formatDateTime(sc.scheduled_at)}
+                    </p>
+                    <PatchSummary patch={sc.patch} />
+                  </li>
+                ))}
+              </ul>
+            </SectionCard>
           )}
         </>
       )}

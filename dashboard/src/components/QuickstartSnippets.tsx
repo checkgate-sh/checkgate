@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { useId, useState } from 'react'
+import { CopyButton, Tabs } from './ui'
 
 // Copyable "install and evaluate" snippets for the first-run experience.
 // With `sdkKey` the snippet is ready to paste (shown once, right after setup);
@@ -34,52 +34,26 @@ export function quickstartSnippet(lang: Lang, serverUrl: string, flagKey: string
   ].join('\n')
 }
 
+const LANGS = [
+  { id: 'node' as const, label: 'Node.js' },
+  { id: 'python' as const, label: 'Python' },
+]
+
 export default function QuickstartSnippets({ sdkKey, flagKey = 'new-checkout' }: { sdkKey?: string; flagKey?: string }) {
   const [lang, setLang] = useState<Lang>('node')
-  const [copied, setCopied] = useState(false)
+  const idPrefix = `quickstart${useId().replace(/:/g, '')}`
   const serverUrl = typeof window === 'undefined' ? 'http://localhost:3000' : window.location.origin
   const code = quickstartSnippet(lang, serverUrl, flagKey, sdkKey)
 
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch {
-      // Clipboard unavailable (insecure origin): the text stays selectable.
-    }
-  }
-
   return (
-    <div className="rounded-xl border border-gray-200 overflow-hidden" data-testid="quickstart-snippets">
-      <div className="flex items-center justify-between bg-gray-50 border-b border-gray-200 px-3 py-1.5">
-        <div className="flex gap-1" role="tablist">
-          {(['node', 'python'] as const).map((l) => (
-            <button
-              key={l}
-              type="button"
-              role="tab"
-              aria-selected={lang === l}
-              onClick={() => setLang(l)}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold ${
-                lang === l ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              {l === 'node' ? 'Node.js' : 'Python'}
-            </button>
-          ))}
-        </div>
-        <button
-          type="button"
-          onClick={() => void copy()}
-          className="p-1.5 rounded-md text-gray-400 hover:text-gray-700"
-          title="Copy snippet"
-          aria-label="Copy snippet"
-        >
-          {copied ? <Check className="w-4 h-4 text-brand-500" /> : <Copy className="w-4 h-4" />}
-        </button>
+    <div className="overflow-hidden rounded-xl border border-gray-200" data-testid="quickstart-snippets">
+      <div className="flex items-end justify-between gap-2 bg-gray-50 px-3 pt-1">
+        <Tabs label="Snippet language" value={lang} onChange={setLang} tabs={LANGS} idPrefix={idPrefix} />
+        <CopyButton text={code} label={`Copy ${lang === 'node' ? 'Node.js' : 'Python'} snippet`} className="mb-1.5" />
       </div>
-      <pre className="p-3 text-xs font-mono text-gray-800 bg-white overflow-x-auto whitespace-pre">{code}</pre>
+      <div role="tabpanel" id={`${idPrefix}-panel`} aria-labelledby={`${idPrefix}-tab-${lang}`} className="border-t border-gray-200">
+        <pre tabIndex={0} className="overflow-x-auto whitespace-pre bg-white p-3 font-mono text-xs text-gray-800">{code}</pre>
+      </div>
     </div>
   )
 }

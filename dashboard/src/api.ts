@@ -109,6 +109,55 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await requestRaw<T>(path, init)).body
 }
 
+/** One page of a listing (v0.3.0 M7). `total` is null when the server did not report it. */
+export interface Paged<T> {
+  items: T[]
+  total: number | null
+  /** The server stopped at its cap (`X-Checkgate-Truncated`). */
+  truncated: boolean
+}
+
+/** Paging parameters for administration listings. */
+export interface PageQuery {
+  q?: string
+  limit: number
+  offset: number
+}
+
+/** GET returning an array plus the paging headers. */
+async function requestPage<T>(path: string): Promise<Paged<T>> {
+  const res = await fetch(`${baseUrl()}${path}`, {
+    credentials: 'same-origin',
+    headers: { 'X-Checkgate-Request': 'true' },
+  })
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    let json: { error?: string; code?: string } | null = null
+    try {
+      json = JSON.parse(text) as { error?: string; code?: string }
+    } catch {
+      json = null
+    }
+    if (json?.error) throw new ApiError(json.error, res.status, json.code)
+    throw new ApiError(text || res.statusText || `Error ${res.status}`, res.status)
+  }
+  const total = res.headers.get('x-total-count')
+  const parsed = total == null ? NaN : Number(total)
+  return {
+    items: (await res.json()) as T[],
+    total: Number.isFinite(parsed) ? parsed : null,
+    truncated: res.headers.get('x-checkgate-truncated') === 'true',
+  }
+}
+
+function pageParams(p: PageQuery, prefix = ''): string {
+  const qs = new URLSearchParams()
+  if (p.q?.trim()) qs.set(`${prefix}q`, p.q.trim())
+  qs.set(`${prefix}limit`, String(p.limit))
+  qs.set(`${prefix}offset`, String(p.offset))
+  return qs.toString()
+}
+
 /** Flags per list request — the server's maximum page size. */
 const FLAG_PAGE_SIZE = 500
 /** The server clamps deeper offsets, so paging past this would repeat a page. */
@@ -427,8 +476,23 @@ export const healthApi = {
 }
 
 export const userApi = {
+  /** Every account (unpaged; prefer {@link userApi.page} for display). */
   list(): Promise<ApiUser[]> {
     return request('/api/users')
+  },
+  /**
+   * One page of accounts, filtered by name or email (v0.3.0 M7). An older
+   * server ignores the parameters and returns everyone: the page is then cut
+   * here and the total is the full count.
+   */
+  async page(p: PageQuery): Promise<Paged<ApiUser>> {
+    const page = await requestPage<ApiUser>(`/api/users?${pageParams(p)}`)
+    if (page.total != null) return page
+    const needle = p.q?.trim().toLowerCase() ?? ''
+    const all = needle
+      ? page.items.filter(u => u.name.toLowerCase().includes(needle) || u.email.toLowerCase().includes(needle))
+      : page.items
+    return { items: all.slice(p.offset, p.offset + p.limit), total: all.length, truncated: false }
   },
 
   /**
@@ -996,6 +1060,13 @@ export const rolesApi = {
   },
 }
 
+/** A project's environments (any project the caller can read). */
+export const environmentsApi = {
+  list(projectId: string): Promise<{ id: string; name: string; slug: string; color: string; is_default: boolean; protected?: boolean; require_approval: boolean; created_at: string }[]> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/environments`)
+  },
+}
+
 export const projectsApi = {
   list(): Promise<ProjectSummary[]> {
     return request('/api/projects')
@@ -1199,6 +1270,8 @@ export interface GroupGrant {
 
 export interface GroupDetail extends GroupSummary {
   members: GroupMember[]
+  /** Members matching the member filter (v0.3.0 M7); absent from older servers. */
+  member_count?: number
   grants: GroupGrant[]
   mapping_rules: { id: number; provider_id: number; provider: string; provider_name: string; claim: string; value: string }[]
 }
@@ -1231,8 +1304,9 @@ export const groupsApi = {
   list(): Promise<GroupSummary[]> {
     return request('/api/groups')
   },
-  get(id: number): Promise<GroupDetail> {
-    return request(`/api/groups/${id}`)
+  /** The group; with `members`, one page of its members (v0.3.0 M7). */
+  get(id: number, members?: PageQuery): Promise<GroupDetail> {
+    return request(`/api/groups/${id}${members ? `?${pageParams(members, 'member_')}` : ''}`)
   },
   create(input: { name: string; description: string }): Promise<GroupSummary> {
     return request('/api/groups', { method: 'POST', body: JSON.stringify(input) })
@@ -1268,6 +1342,10 @@ export const groupsApi = {
   },
   projectAccess(projectId: string): Promise<ProjectAccessRow[]> {
     return request(`/api/projects/${projectId}/access`)
+  },
+  /** Effective access with the server's truncation marker (v0.3.0 M7). */
+  projectAccessPage(projectId: string): Promise<Paged<ProjectAccessRow>> {
+    return requestPage(`/api/projects/${projectId}/access`)
   },
   userAccess(userId: number): Promise<UserAccess> {
     return request(`/api/users/${userId}/access`)
@@ -1419,10 +1497,14 @@ export interface AdminGrantPending {
 
 export interface AdminGrantRequest {
   id: number
-  user_id: number
+  /** The account; null for a retention request. */
+  user_id: number | null
   user_name: string | null
   user_email: string | null
-  kind: 'promote' | 'emergency_access' | 'reactivate'
+  /** `audit_retention`: a shorter audit retention period (v0.3.0 M7). */
+  kind: 'promote' | 'emergency_access' | 'reactivate' | 'audit_retention'
+  /** The requested period, for `audit_retention`. */
+  retention_days?: number | null
   requested_by: number | null
   requested_by_name: string | null
   created_at: string
@@ -1506,6 +1588,21 @@ export interface AuditSettings {
   export_max_days: number
   export_max_rows: number
   categories: AuditCategory[]
+  /** A shorter period needs another administrator's approval (v0.3.0 M7). */
+  reduction_needs_approval?: boolean
+  /** The shorter period waiting for approval (administrators). */
+  pending_reduction?: AuditRetentionRequest | null
+  /** Set on the answer to a request for a shorter period (202). */
+  retention_request?: { id: number; status: 'pending'; retention_days: number; message: string }
+}
+
+export interface AuditRetentionRequest {
+  id: number
+  retention_days: number
+  requested_by: number | null
+  requested_by_name: string | null
+  created_at: string
+  expires_at: string
 }
 
 export interface AuditFilters {
@@ -1544,6 +1641,13 @@ export function auditQuery(filters: AuditFilters, extra: Record<string, string> 
   return s ? `?${s}` : ''
 }
 
+/** The parts of the File System Access API the export uses. */
+type SaveFileHandle = { createWritable(): Promise<WritableStream<Uint8Array>> }
+type ShowSaveFilePicker = (options: {
+  suggestedName?: string
+  types?: { description: string; accept: Record<string, string[]> }[]
+}) => Promise<SaveFileHandle>
+
 export const auditLogApi = {
   search(filters: AuditFilters, cursor?: string, limit = 50): Promise<AuditPage> {
     const extra: Record<string, string> = { limit: String(limit) }
@@ -1560,24 +1664,80 @@ export const auditLogApi = {
   setRetention(days: number | null): Promise<AuditSettings> {
     return request('/api/audit/settings', { method: 'PUT', body: JSON.stringify({ retention_days: days }) })
   },
-  /** Downloads an export; resolves with the file name and contents. */
-  async export(filters: AuditFilters, format: 'csv' | 'ndjson'): Promise<{ name: string; blob: Blob }> {
-    const res = await fetch(`${baseUrl()}/api/audit/export${auditQuery(filters, { format })}`, {
-      credentials: 'same-origin',
-      headers: { 'X-Checkgate-Request': 'true' },
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      try {
-        const json = JSON.parse(text) as { error?: string; code?: string }
-        if (json.error) throw new ApiError(json.error, res.status, json.code)
-      } catch (e) {
-        if (e instanceof SyntaxError === false) throw e
-      }
-      throw new ApiError(text || res.statusText || `Error ${res.status}`, res.status)
+  /** The export's address (same origin; the session cookie authenticates the GET). */
+  exportUrl(filters: AuditFilters, format: 'csv' | 'ndjson'): string {
+    return `${baseUrl()}/api/audit/export${auditQuery(filters, { format })}`
+  },
+  /**
+   * Exports without holding the file in memory (v0.3.0 M7). Where the
+   * browser can write files (File System Access API), the person picks the
+   * file first and the response is streamed into it, with progress, errors
+   * shown in the page and cancellation (the partial file is discarded).
+   * Elsewhere the browser downloads the same address itself (`native`):
+   * it streams to disk, and a refusal shows as a failed download.
+   *
+   * The request is the same GET either way: the session cookie
+   * (`SameSite=Strict`) authenticates it, the server authorizes and audits
+   * it, and no token or secret is put in the address.
+   */
+  async exportToFile(
+    filters: AuditFilters,
+    format: 'csv' | 'ndjson',
+    opts: { signal?: AbortSignal; onProgress?: (bytes: number) => void; suggestedName?: string } = {},
+  ): Promise<{ mode: 'stream' | 'native' | 'cancelled'; bytes: number }> {
+    const url = this.exportUrl(filters, format)
+    const picker = (window as unknown as { showSaveFilePicker?: ShowSaveFilePicker }).showSaveFilePicker
+    if (typeof picker !== 'function') {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = ''
+      a.rel = 'noopener'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      return { mode: 'native', bytes: 0 }
     }
-    const disposition = res.headers.get('content-disposition') ?? ''
-    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `checkgate-audit.${format}`
-    return { name, blob: await res.blob() }
+    let handle: SaveFileHandle
+    try {
+      handle = await picker({
+        suggestedName: opts.suggestedName ?? `checkgate-audit.${format}`,
+        types: [
+          format === 'csv'
+            ? { description: 'CSV', accept: { 'text/csv': ['.csv'] } }
+            : { description: 'JSON Lines', accept: { 'application/x-ndjson': ['.ndjson'] } },
+        ],
+      })
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return { mode: 'cancelled', bytes: 0 }
+      throw e
+    }
+    const res = await fetch(url, { credentials: 'same-origin', signal: opts.signal })
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '')
+      let json: { error?: string; code?: string } | null = null
+      try {
+        json = JSON.parse(text) as { error?: string; code?: string }
+      } catch {
+        json = null
+      }
+      throw new ApiError(json?.error ?? (text || res.statusText || `Error ${res.status}`), res.status, json?.code)
+    }
+    const writable = await handle.createWritable()
+    let bytes = 0
+    const counter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength
+        opts.onProgress?.(bytes)
+        controller.enqueue(chunk)
+      },
+    })
+    try {
+      await res.body.pipeThrough(counter).pipeTo(writable, { signal: opts.signal })
+    } catch (e) {
+      // pipeTo aborts the writable on failure, which discards the partial file.
+      if (e instanceof DOMException && e.name === 'AbortError') return { mode: 'cancelled', bytes }
+      throw e
+    }
+    return { mode: 'stream', bytes }
   },
 }

@@ -1,162 +1,205 @@
-import { useEffect, useState } from 'react'
-import { Wifi } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { RefreshCw, Wifi } from 'lucide-react'
 import { healthApi } from '../api'
 import type { ConnectedClient, EnvironmentHealth } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
+import { Badge, Button, Card, EmptyState, ErrorBanner, Loading, PageHeader, SectionCard, Table, Td, Th, codeClass } from '../components/ui'
 
-function relativeTime(unixSecs: number): string {
-  const diff = Math.floor(Date.now() / 1000) - unixSecs
+const REFRESH_MS = 10_000
+
+// ---------------------------------------------------------------------------
+// "30s ago" labels tick once a second. Only the labels re-render: a shared
+// one-second clock that runs while at least one label is on screen.
+// ---------------------------------------------------------------------------
+
+const clockListeners = new Set<() => void>()
+let clockTimer: ReturnType<typeof setInterval> | undefined
+let clockNow = Math.floor(Date.now() / 1000)
+
+function subscribeClock(listener: () => void) {
+  clockListeners.add(listener)
+  if (!clockTimer) {
+    clockNow = Math.floor(Date.now() / 1000)
+    clockTimer = setInterval(() => {
+      clockNow = Math.floor(Date.now() / 1000)
+      clockListeners.forEach(l => l())
+    }, 1_000)
+  }
+  return () => {
+    clockListeners.delete(listener)
+    if (clockListeners.size === 0 && clockTimer) {
+      clearInterval(clockTimer)
+      clockTimer = undefined
+    }
+  }
+}
+
+export function agoText(unixSecs: number, nowSecs: number): string {
+  const diff = Math.max(0, nowSecs - unixSecs)
   if (diff < 60) return `${diff}s ago`
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
   return `${Math.floor(diff / 3600)}h ago`
+}
+
+function Ago({ unixSecs }: { readonly unixSecs: number }) {
+  const now = useSyncExternalStore(subscribeClock, () => clockNow)
+  return <time dateTime={new Date(unixSecs * 1000).toISOString()}>{agoText(unixSecs, now)}</time>
 }
 
 export default function SdkHealth() {
   const [clients, setClients] = useState<ConnectedClient[]>([])
   const [envHealth, setEnvHealth] = useState<EnvironmentHealth[]>([])
   const { environments } = useEnvironment()
-  const envName = (id: string | null) =>
-    (id && environments.find((e) => e.id === id)?.name) || (id ? id.slice(0, 8) : '—')
+  const envName = (id: string | null) => {
+    if (!id) return '—'
+    return environments.find(e => e.id === id)?.name ?? 'Another project’s environment'
+  }
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // Tick to re-compute relative timestamps without re-fetching.
-  const [, setTick] = useState(0)
+  const inFlight = useRef(false)
+  const alive = useRef(true)
 
-  async function load() {
+  // Never overlaps: a poll that comes due while one is running is skipped.
+  const load = useCallback(async () => {
+    if (inFlight.current) return
+    inFlight.current = true
     try {
       const [data, envs] = await Promise.all([healthApi.connections(), healthApi.environments()])
+      if (!alive.current) return
       setClients(data)
       setEnvHealth(envs)
       setError(null)
     } catch (err) {
-      setError(String(err))
+      if (alive.current) setError(err instanceof Error ? err.message : 'Could not read the connection list.')
     } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    load()
-    const refreshInterval = setInterval(() => load(), 10_000)
-    const tickInterval = setInterval(() => setTick((t) => t + 1), 1_000)
-    return () => {
-      clearInterval(refreshInterval)
-      clearInterval(tickInterval)
+      inFlight.current = false
+      if (alive.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [])
 
-  return (
-    <div className="w-full space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">SDK Health</h1>
-          <p className="text-gray-500 text-sm mt-1">
-            Live SSE connections to this server instance, for the projects you can access.
-            Refreshes every 10 s.
-          </p>
-          <p className="text-gray-400 text-xs mt-1">
-            Each instance tracks its own connections. Client addresses are shown as a network
-            prefix unless you are a workspace admin.
-          </p>
-          <p className="text-gray-400 text-xs mt-1">
-            This is what the <strong>server observes</strong>: which streams are open and which
-            revision each has been sent. It does not prove an SDK applied it, and SDKs that poll or
-            serve their offline cache do not appear here. For an SDK's own state use{' '}
-            <code className="font-mono">getHealth()</code> in the application.
-          </p>
-        </div>
-        <button
-          onClick={() => { setLoading(true); load() }}
-          className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 hover:bg-gray-50"
-        >
-          Refresh
-        </button>
-      </div>
+  useEffect(() => {
+    alive.current = true
+    void load()
+    // Polls only while the tab is visible; catches up when it becomes visible again.
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') void load()
+    }, REFRESH_MS)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      alive.current = false
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [load])
 
-      {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-lg">
-          {error}
-        </div>
-      )}
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        icon={Wifi}
+        title="SDK health"
+        description="Live streaming connections from SDKs to this server, for the projects you can access. Refreshes every 10 seconds while this tab is open."
+        actions={
+          <Button
+            onClick={() => {
+              setRefreshing(true)
+              void load()
+            }}
+            loading={refreshing}
+            icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+          >
+            Refresh
+          </Button>
+        }
+      />
+
+      <p className="max-w-3xl text-sm text-gray-600">
+        This is what the <strong>server observes</strong>: which streams are open and which revision each has been
+        sent. It does not prove an SDK applied it, and SDKs that poll or serve their offline cache do not appear here.
+        For an SDK’s own state use <code className={codeClass}>getHealth()</code> in the application. Each server
+        instance tracks its own connections; client addresses are shown as a network prefix unless you are a
+        workspace administrator.
+      </p>
+
+      <ErrorBanner message={error} onRetry={() => void load()} />
 
       {envHealth.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3" data-testid="env-health">
-          {envHealth.map((e) => (
-            <div key={e.environment_id} className="bg-white border border-gray-200 rounded-xl px-5 py-4">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-gray-900">{envName(e.environment_id)}</span>
-                <span
-                  className={`text-xs font-bold px-2 py-0.5 rounded ${
-                    e.connections_behind === 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
-                  }`}
-                >
-                  {e.connections_behind === 0 ? 'all streams current' : `${e.connections_behind} behind`}
-                </span>
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
-                {e.connections} stream{e.connections !== 1 ? 's' : ''} · latest revision{' '}
-                <span className="font-mono">{e.latest_revision ?? '—'}</span>
-                {e.oldest_connected_at !== null && <> · oldest {relativeTime(e.oldest_connected_at)}</>}
-              </p>
-            </div>
+        <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3" data-testid="env-health" aria-label="Environments">
+          {envHealth.map(e => (
+            <li key={e.environment_id}>
+              <Card className="px-5 py-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-gray-900">{envName(e.environment_id)}</span>
+                  <Badge tone={e.connections_behind === 0 ? 'success' : 'warning'}>
+                    {e.connections_behind === 0 ? 'All streams current' : `${e.connections_behind} behind`}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs text-gray-600">
+                  {e.connections} stream{e.connections !== 1 ? 's' : ''} · latest revision{' '}
+                  <span className="font-mono">{e.latest_revision ?? '—'}</span>
+                  {e.oldest_connected_at !== null && (
+                    <>
+                      {' '}
+                      · oldest <Ago unixSecs={e.oldest_connected_at} />
+                    </>
+                  )}
+                </p>
+              </Card>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
 
-      <div className="bg-white border border-gray-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-3 border-b border-gray-100 flex items-center gap-2">
-          <Wifi className="w-4 h-4 text-gray-400" />
-          <span className="text-sm font-medium text-gray-700">
-            {loading ? '…' : clients.length} connection{clients.length !== 1 ? 's' : ''}
-          </span>
-          {clients.length > 0 && (
-            <span className="w-2 h-2 rounded-full bg-brand-400 animate-pulse inline-block ml-1" />
-          )}
-        </div>
-
+      <SectionCard
+        title={loading ? 'Connections' : `${clients.length} connection${clients.length !== 1 ? 's' : ''}`}
+        description="Open streams on this server instance."
+        icon={Wifi}
+        bodyClassName=""
+      >
         {loading ? (
-          <p className="px-5 py-8 text-gray-400 text-sm">Loading…</p>
+          <Loading label="Loading connections…" />
         ) : clients.length === 0 ? (
-          <p className="px-5 py-8 text-gray-400 text-sm">
-            No active SSE connections on this instance.
-          </p>
+          <EmptyState
+            title="No SDKs are connected to this instance"
+            description="When an application starts a Checkgate SDK with an SDK key, its stream shows up here within 10 seconds. SDK keys are created on the SDK keys page."
+          />
         ) : (
-          <table className="w-full text-sm">
-            <thead className="bg-gray-50 text-gray-500 text-xs uppercase">
-              <tr>
-                <th className="px-5 py-2 text-left">Connection</th>
-                <th className="px-5 py-2 text-left">SDK Key</th>
-                <th className="px-5 py-2 text-left">Environment</th>
-                <th className="px-5 py-2 text-left">Client IP</th>
-                <th className="px-5 py-2 text-left">Connected</th>
-                <th className="px-5 py-2 text-left" title="Highest revision written to this stream">
-                  Delivered rev.
-                </th>
+          <Table
+            caption="Connected SDK streams"
+            head={
+              <>
+                <Th>Connection</Th>
+                <Th>SDK key</Th>
+                <Th>Environment</Th>
+                <Th>Client address</Th>
+                <Th>Connected</Th>
+                <Th>
+                  <span title="Highest revision written to this stream">Delivered revision</span>
+                </Th>
+              </>
+            }
+          >
+            {clients.map(c => (
+              <tr key={c.connection_id}>
+                <Td className="font-mono text-xs text-gray-600">{c.connection_id}</Td>
+                <Td>{c.sdk_key_name ?? <span className="text-gray-600">Dashboard</span>}</Td>
+                <Td>{envName(c.environment_id)}</Td>
+                <Td className="font-mono text-xs">{c.client_ip}</Td>
+                <Td className="text-gray-600">
+                  <Ago unixSecs={c.connected_at} />
+                </Td>
+                <Td className="font-mono text-xs">{c.last_delivered_revision ?? '—'}</Td>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {clients.map((c) => (
-                <tr key={c.connection_id} className="hover:bg-gray-50">
-                  <td className="px-5 py-3 font-mono text-gray-400 text-xs">
-                    {c.connection_id}
-                  </td>
-                  <td className="px-5 py-3 text-gray-700">
-                    {c.sdk_key_name ?? (
-                      <span className="text-gray-400 italic">dashboard</span>
-                    )}
-                  </td>
-                  <td className="px-5 py-3 text-gray-500 text-xs">{envName(c.environment_id)}</td>
-                  <td className="px-5 py-3 text-gray-500">{c.client_ip}</td>
-                  <td className="px-5 py-3 text-gray-400">{relativeTime(c.connected_at)}</td>
-                  <td className="px-5 py-3 text-gray-500 font-mono text-xs">
-                    {c.last_delivered_revision ?? '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            ))}
+          </Table>
         )}
-      </div>
+      </SectionCard>
     </div>
   )
 }

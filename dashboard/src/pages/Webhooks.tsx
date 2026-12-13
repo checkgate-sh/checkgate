@@ -1,111 +1,123 @@
-import { useEffect, useState } from 'react'
-import { Webhook as WebhookIcon, Plus, Pencil, Trash2, ChevronRight } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Eye, EyeOff, History, Pencil, Plus, Trash2, Webhook as WebhookIcon } from 'lucide-react'
 import { webhooksApi } from '../api'
 import { useEnvironment } from '../context/EnvironmentContext'
 import type { Webhook, WebhookDelivery } from '../types'
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  EmptyState,
+  ErrorBanner,
+  Field,
+  IconButton,
+  Loading,
+  PageHeader,
+  Table,
+  Td,
+  Th,
+  Toggle,
+  codeClass,
+  formatDateTime,
+  inputClass,
+  useConfirm,
+  useToast,
+} from '../components/ui'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function statusBadge(code: number | null, error: string | null) {
-  if (error && !code) {
-    return (
-      <span className="px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700">
-        error
-      </span>
-    )
+function messageOf(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : 'That did not work.'
+}
+
+/**
+ * The scheme and host of a webhook URL, with the rest elided: paths and
+ * query strings often carry tokens, so the full URL is not shown in lists.
+ */
+export function maskUrl(url: string): string {
+  try {
+    const u = new URL(url)
+    const rest = `${u.pathname}${u.search}${u.hash}`
+    return rest && rest !== '/' ? `${u.protocol}//${u.host}/…` : `${u.protocol}//${u.host}`
+  } catch {
+    return url.length > 12 ? `${url.slice(0, 12)}…` : url
   }
-  if (code && code >= 200 && code < 300) {
-    return (
-      <span className="px-2 py-0.5 rounded text-xs font-medium bg-brand-100 text-brand-700">
-        {code}
-      </span>
-    )
-  }
+}
+
+/** "flag.updated" → "Flag updated". */
+export function eventName(event: string): string {
+  const words = event.replace(/[._]+/g, ' ').trim()
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : event
+}
+
+/** One delivery's outcome, in words. */
+export function DeliveryStatus({ code, error }: { code: number | null; error: string | null }) {
+  if (code != null && code >= 200 && code < 300) return <Badge tone="success">Delivered ({code})</Badge>
+  if (code != null) return <Badge tone="warning">Rejected ({code})</Badge>
+  return <Badge tone="danger" title={error ?? undefined}>Failed</Badge>
+}
+
+// ---------------------------------------------------------------------------
+// Delivery log
+// ---------------------------------------------------------------------------
+
+function DeliveryLog({ envId, webhook, onClose }: { envId: string; webhook: Webhook | null; onClose: () => void }) {
+  const [rows, setRows] = useState<WebhookDelivery[] | null>(null)
+  const [error, setError] = useState('')
+  const id = webhook?.id
+
+  const load = useCallback(async () => {
+    if (!id) return
+    setRows(null)
+    setError('')
+    try {
+      setRows(await webhooksApi.listDeliveries(envId, id))
+    } catch (err) {
+      setError(`The deliveries could not be loaded. ${messageOf(err)}`)
+    }
+  }, [envId, id])
+
+  useEffect(() => { void load() }, [load])
+
   return (
-    <span className="px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700">
-      {code ?? '—'}
-    </span>
+    <Dialog open={webhook !== null} onClose={onClose} size="xl" title="Recent deliveries" description={webhook?.name}>
+      {error ? (
+        <ErrorBanner message={error} onRetry={() => void load()} />
+      ) : rows === null ? (
+        <Loading label="Loading deliveries…" />
+      ) : rows.length === 0 ? (
+        <EmptyState icon={History} title="No deliveries yet" description="Each time a flag changes in this environment, the attempt to call this webhook appears here." />
+      ) : (
+        <Table
+          caption={`Recent deliveries of ${webhook?.name ?? 'the webhook'}`}
+          head={
+            <>
+              <Th>Time</Th>
+              <Th>Event</Th>
+              <Th>Result</Th>
+              <Th>Response or error</Th>
+            </>
+          }
+        >
+          {rows.map(d => (
+            <tr key={d.id}>
+              <Td className="whitespace-nowrap text-gray-600">{formatDateTime(Number(d.delivered_at) * 1000)}</Td>
+              <Td><span title={d.event}>{eventName(d.event)}</span></Td>
+              <Td><DeliveryStatus code={d.status_code} error={d.error} /></Td>
+              <Td className="max-w-xs truncate text-gray-700">{d.error ?? d.response_body ?? '—'}</Td>
+            </tr>
+          ))}
+        </Table>
+      )}
+    </Dialog>
   )
 }
 
 // ---------------------------------------------------------------------------
-// Delivery log panel
-// ---------------------------------------------------------------------------
-
-function DeliveryLog({
-  webhook,
-  onClose,
-}: {
-  webhook: Webhook
-  onClose: () => void
-}) {
-  const { activeEnv } = useEnvironment()
-  const [rows, setRows] = useState<WebhookDelivery[]>([])
-  const [loading, setLoading] = useState(true)
-
-  useEffect(() => {
-    if (!activeEnv) return
-    setLoading(true)
-    webhooksApi
-      .listDeliveries(activeEnv.id, webhook.id)
-      .then(setRows)
-      .finally(() => setLoading(false))
-  }, [activeEnv, webhook.id])
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-      <div className="bg-white rounded-xl shadow-xl w-full max-w-3xl max-h-[80vh] flex flex-col">
-        <div className="flex items-center justify-between px-6 py-4 border-b">
-          <div>
-            <h2 className="font-semibold text-gray-900">Delivery log</h2>
-            <p className="text-sm text-gray-500">{webhook.name}</p>
-          </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-xl leading-none">
-            ✕
-          </button>
-        </div>
-
-        <div className="overflow-y-auto flex-1">
-          {loading ? (
-            <p className="p-6 text-gray-500 text-sm">Loading…</p>
-          ) : rows.length === 0 ? (
-            <p className="p-6 text-gray-500 text-sm">No deliveries yet.</p>
-          ) : (
-            <table className="w-full text-sm">
-              <thead className="bg-gray-50 text-gray-500 text-xs uppercase sticky top-0">
-                <tr>
-                  <th className="px-4 py-2 text-left">Time</th>
-                  <th className="px-4 py-2 text-left">Event</th>
-                  <th className="px-4 py-2 text-left">Status</th>
-                  <th className="px-4 py-2 text-left">Response / Error</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {rows.map((d) => (
-                  <tr key={d.id} className="hover:bg-gray-50">
-                    <td className="px-4 py-2 whitespace-nowrap text-gray-500">
-                      {new Date(Number(d.delivered_at) * 1000).toLocaleString()}
-                    </td>
-                    <td className="px-4 py-2 font-mono text-gray-700">{d.event}</td>
-                    <td className="px-4 py-2">{statusBadge(d.status_code, d.error)}</td>
-                    <td className="px-4 py-2 text-gray-500 truncate max-w-xs">
-                      {d.error ?? d.response_body ?? '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Create / edit modal
+// Create / edit dialog
 // ---------------------------------------------------------------------------
 
 interface FormState {
@@ -115,7 +127,7 @@ interface FormState {
   enabled: boolean
 }
 
-function WebhookModal({
+function WebhookDialog({
   initial,
   onSave,
   onCancel,
@@ -130,6 +142,7 @@ function WebhookModal({
     secret: '',
     enabled: initial?.enabled ?? true,
   })
+  const [showSecret, setShowSecret] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -140,136 +153,122 @@ function WebhookModal({
     try {
       await onSave(form)
     } catch (err) {
-      setError(String(err))
+      setError(messageOf(err))
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-      <form
-        onSubmit={submit}
-        className="bg-white rounded-xl shadow-xl w-full max-w-md p-6 space-y-4"
-      >
-        <h2 className="font-semibold text-gray-900 text-lg">
-          {initial ? 'Edit webhook' : 'New webhook'}
-        </h2>
+    <Dialog
+      open
+      onClose={onCancel}
+      title={initial ? `Edit webhook ${initial.name}` : 'New webhook'}
+      footer={
+        <>
+          <Button onClick={onCancel}>Cancel</Button>
+          <Button type="submit" form="webhook-form" variant="primary" loading={saving}>Save</Button>
+        </>
+      }
+    >
+      <form id="webhook-form" onSubmit={e => void submit(e)} className="space-y-4">
+        {error && <ErrorBanner message={error} />}
 
-        {error && <p className="text-red-600 text-sm">{error}</p>}
+        <Field label="Name">
+          {props => (
+            <input {...props} data-autofocus required value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} className={inputClass} />
+          )}
+        </Field>
 
-        <label className="block">
-          <span className="text-sm font-medium text-gray-700">Name</span>
-          <input
-            className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            value={form.name}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, name: (e.target as HTMLInputElement).value }))
-            }
-            required
-          />
-        </label>
+        <Field label="URL" hint="Checkgate sends a POST request here when a flag changes.">
+          {props => (
+            <input
+              {...props}
+              type="url"
+              required
+              value={form.url}
+              onChange={e => setForm(f => ({ ...f, url: e.target.value }))}
+              placeholder="https://example.com/hook"
+              className={inputClass}
+            />
+          )}
+        </Field>
 
-        <label className="block">
-          <span className="text-sm font-medium text-gray-700">URL</span>
-          <input
-            type="url"
-            className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            value={form.url}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, url: (e.target as HTMLInputElement).value }))
-            }
-            placeholder="https://example.com/hook"
-            required
-          />
-        </label>
+        <Field
+          label="Signing secret"
+          optional={!initial?.has_secret}
+          hint={
+            <>
+              {initial?.has_secret ? 'A secret is set. Leave this empty to keep it. ' : ''}
+              Payloads are signed with HMAC-SHA256 in the <code className={codeClass}>X-Checkgate-Signature</code> header.
+            </>
+          }
+        >
+          {props => (
+            <div className="flex gap-2">
+              <input
+                {...props}
+                type={showSecret ? 'text' : 'password'}
+                autoComplete="off"
+                spellCheck={false}
+                value={form.secret}
+                onChange={e => setForm(f => ({ ...f, secret: e.target.value }))}
+                className={`${inputClass} font-mono`}
+              />
+              <IconButton
+                label={showSecret ? 'Hide signing secret' : 'Show signing secret'}
+                icon={showSecret ? <EyeOff /> : <Eye />}
+                aria-pressed={showSecret}
+                onClick={() => setShowSecret(s => !s)}
+                className="h-[38px] w-[38px] border border-gray-300"
+              />
+            </div>
+          )}
+        </Field>
 
-        <label className="block">
-          <span className="text-sm font-medium text-gray-700">
-            Secret{initial?.has_secret ? ' (leave blank to keep existing)' : ' (optional)'}
-          </span>
-          <input
-            className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            value={form.secret}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, secret: (e.target as HTMLInputElement).value }))
-            }
-            placeholder={initial?.has_secret ? '••••••••' : ''}
-          />
-          <p className="text-xs text-gray-400 mt-1">
-            Used to sign payloads with HMAC-SHA256 (<code>X-Checkgate-Signature</code>).
-          </p>
-        </label>
-
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input
-            type="checkbox"
-            className="w-4 h-4 rounded text-indigo-600"
-            checked={form.enabled}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, enabled: (e.target as HTMLInputElement).checked }))
-            }
-          />
-          <span className="text-sm text-gray-700">Enabled</span>
-        </label>
-
-        <div className="flex justify-end gap-3 pt-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="px-4 py-2 text-sm rounded-lg border border-gray-300 hover:bg-gray-50"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="px-4 py-2 text-sm rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
-          >
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-        </div>
+        <Toggle checked={form.enabled} onChange={v => setForm(f => ({ ...f, enabled: v }))} label="Send events to this webhook" showLabel />
       </form>
-    </div>
+    </Dialog>
   )
 }
 
 // ---------------------------------------------------------------------------
-// Main page
+// Page
 // ---------------------------------------------------------------------------
 
 export default function Webhooks() {
   const { activeEnv } = useEnvironment()
-  const [hooks, setHooks] = useState<Webhook[]>([])
-  const [loading, setLoading] = useState(true)
+  const confirm = useConfirm()
+  const toast = useToast()
+  const envId = activeEnv?.id ?? ''
+  const [hooks, setHooks] = useState<Webhook[] | null>(null)
+  const [loadError, setLoadError] = useState('')
   const [modal, setModal] = useState<'create' | Webhook | null>(null)
   const [deliveryWebhook, setDeliveryWebhook] = useState<Webhook | null>(null)
-  const [deleting, setDeleting] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
 
-  async function load() {
-    if (!activeEnv) return
-    setLoading(true)
+  const load = useCallback(async () => {
+    if (!envId) return
+    setLoadError('')
     try {
-      setHooks(await webhooksApi.list(activeEnv.id))
-    } finally {
-      setLoading(false)
+      setHooks(await webhooksApi.list(envId))
+    } catch (err) {
+      setLoadError(`The webhooks could not be loaded. ${messageOf(err)}`)
     }
-  }
+  }, [envId])
 
-  useEffect(() => {
-    load()
-  }, [activeEnv?.id])
+  useEffect(() => { void load() }, [load])
 
   async function handleSave(form: FormState) {
-    if (!activeEnv) return
     if (modal === 'create') {
-      const created = await webhooksApi.create(activeEnv.id, {
+      const created = await webhooksApi.create(envId, {
         name: form.name,
         url: form.url,
         secret: form.secret || undefined,
         enabled: form.enabled,
       })
-      setHooks((h) => [...h, created])
+      setHooks(h => [...(h ?? []), created])
+      toast.success(`Webhook "${created.name}" created.`)
     } else if (modal && typeof modal === 'object') {
       const patch: Record<string, unknown> = {
         name: form.name,
@@ -277,128 +276,142 @@ export default function Webhooks() {
         enabled: form.enabled,
       }
       if (form.secret) patch.secret = form.secret
-      const updated = await webhooksApi.patch(activeEnv.id, modal.id, patch)
-      setHooks((h) => h.map((w) => (w.id === updated.id ? updated : w)))
+      const updated = await webhooksApi.patch(envId, modal.id, patch)
+      setHooks(h => (h ?? []).map(w => (w.id === updated.id ? updated : w)))
+      toast.success(`Webhook "${updated.name}" saved.`)
     }
     setModal(null)
   }
 
   async function handleDelete(hook: Webhook) {
-    if (!activeEnv || !confirm(`Delete webhook "${hook.name}"?`)) return
-    setDeleting(hook.id)
+    const ok = await confirm({
+      title: `Delete webhook "${hook.name}"?`,
+      message: 'Checkgate stops calling it. This cannot be undone.',
+      confirmLabel: 'Delete webhook',
+      tone: 'danger',
+    })
+    if (!ok) return
+    setBusy(hook.id)
     try {
-      await webhooksApi.delete(activeEnv.id, hook.id)
-      setHooks((h) => h.filter((w) => w.id !== hook.id))
+      await webhooksApi.delete(envId, hook.id)
+      setHooks(h => (h ?? []).filter(w => w.id !== hook.id))
+      toast.success(`Webhook "${hook.name}" deleted.`)
+    } catch (err) {
+      toast.error(`The webhook was not deleted. ${messageOf(err)}`)
     } finally {
-      setDeleting(null)
+      setBusy(null)
     }
   }
 
   async function toggleEnabled(hook: Webhook) {
-    if (!activeEnv) return
-    const updated = await webhooksApi.patch(activeEnv.id, hook.id, { enabled: !hook.enabled })
-    setHooks((h) => h.map((w) => (w.id === updated.id ? updated : w)))
+    setBusy(hook.id)
+    try {
+      const updated = await webhooksApi.patch(envId, hook.id, { enabled: !hook.enabled })
+      setHooks(h => (h ?? []).map(w => (w.id === updated.id ? updated : w)))
+    } catch (err) {
+      toast.error(`The webhook was not ${hook.enabled ? 'turned off' : 'turned on'}. ${messageOf(err)}`)
+    } finally {
+      setBusy(null)
+    }
   }
 
+  const newButton = (
+    <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setModal('create')}>
+      New webhook
+    </Button>
+  )
+
   return (
-    <div className="w-full space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Webhooks</h1>
-          <p className="text-gray-500 text-sm mt-1">
-            Notify external systems when flags change in{' '}
-            <span className="font-medium">{activeEnv?.name ?? 'this environment'}</span>.
-          </p>
-        </div>
-        <button
-          onClick={() => setModal('create')}
-          className="flex items-center gap-2 px-4 py-2 text-sm rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-        >
-          <Plus className="w-4 h-4" />
-          New webhook
-        </button>
-      </div>
+    <div>
+      <PageHeader
+        title="Webhooks"
+        description={<>Call your own systems when flags change in <span className="font-medium text-gray-900">{activeEnv?.name ?? 'this environment'}</span>.</>}
+        actions={newButton}
+      />
 
-      {loading ? (
-        <p className="text-gray-500">Loading…</p>
-      ) : hooks.length === 0 ? (
-        <div className="border border-dashed border-gray-300 rounded-xl p-12 text-center text-gray-400">
-          <WebhookIcon className="w-8 h-8 mx-auto mb-3 opacity-40" />
-          <p>No webhooks yet. Click "New webhook" to add one.</p>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {hooks.map((hook) => (
-            <div
-              key={hook.id}
-              className="flex items-center gap-4 bg-white border border-gray-200 rounded-xl px-5 py-4"
-            >
-              <WebhookIcon className="w-4 h-4 text-gray-400 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-medium text-gray-900">{hook.name}</span>
-                  {hook.enabled ? (
-                    <span className="px-2 py-0.5 rounded text-xs bg-brand-100 text-brand-700">
-                      active
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-500">
-                      disabled
-                    </span>
-                  )}
-                  {hook.has_secret && (
-                    <span className="px-2 py-0.5 rounded text-xs bg-indigo-50 text-indigo-600">
-                      signed
-                    </span>
-                  )}
-                </div>
-                <p className="text-sm text-gray-500 font-mono truncate">{hook.url}</p>
-              </div>
-
-              <div className="flex items-center gap-3 shrink-0 text-sm">
-                <button
-                  onClick={() => setDeliveryWebhook(hook)}
-                  className="flex items-center gap-1 text-gray-500 hover:text-gray-700"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                  Deliveries
-                </button>
-                <button
-                  onClick={() => toggleEnabled(hook)}
-                  className="text-gray-500 hover:text-gray-700"
-                >
-                  {hook.enabled ? 'Disable' : 'Enable'}
-                </button>
-                <button
-                  onClick={() => setModal(hook)}
-                  className="text-indigo-600 hover:text-indigo-800"
-                >
-                  <Pencil className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => handleDelete(hook)}
-                  disabled={deleting === hook.id}
-                  className="text-red-400 hover:text-red-600 disabled:opacity-40"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      <Card>
+        {loadError ? (
+          <ErrorBanner className="m-5" message={loadError} onRetry={() => void load()} />
+        ) : hooks === null ? (
+          <Loading label="Loading webhooks…" />
+        ) : hooks.length === 0 ? (
+          <EmptyState
+            icon={WebhookIcon}
+            title="No webhooks yet"
+            description="A webhook sends a POST request to a URL of yours whenever a flag changes in this environment, for example to trigger a deploy or update a status page."
+            action={newButton}
+          />
+        ) : (
+          <Table
+            caption={`Webhooks in ${activeEnv?.name ?? 'this environment'}`}
+            head={
+              <>
+                <Th>Webhook</Th>
+                <Th>Status</Th>
+                <Th>On</Th>
+                <Th srOnly>Actions</Th>
+              </>
+            }
+          >
+            {hooks.map(hook => (
+              <tr key={hook.id}>
+                <Td>
+                  <p className="font-medium text-gray-900">{hook.name}</p>
+                  <p className="font-mono text-xs text-gray-600" title="Only the start of the address is shown, because the rest may contain a token.">
+                    {maskUrl(hook.url)}
+                  </p>
+                </Td>
+                <Td>
+                  <div className="flex flex-wrap gap-1.5">
+                    {hook.enabled ? <Badge tone="success">Active</Badge> : <Badge tone="neutral">Off</Badge>}
+                    {hook.has_secret ? <Badge tone="brand">Signed</Badge> : <Badge tone="neutral">Not signed</Badge>}
+                  </div>
+                </Td>
+                <Td>
+                  <Toggle
+                    size="sm"
+                    checked={hook.enabled}
+                    disabled={busy === hook.id}
+                    onChange={() => void toggleEnabled(hook)}
+                    label={`Send events to ${hook.name}`}
+                  />
+                </Td>
+                <Td>
+                  <div className="flex items-center justify-end gap-1">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`Deliveries of ${hook.name}`}
+                      icon={<History className="h-4 w-4" aria-hidden="true" />}
+                      onClick={() => setDeliveryWebhook(hook)}
+                    >
+                      Deliveries
+                    </Button>
+                    <IconButton label={`Edit webhook ${hook.name}`} icon={<Pencil />} onClick={() => setModal(hook)} />
+                    <IconButton
+                      label={`Delete webhook ${hook.name}`}
+                      icon={<Trash2 />}
+                      tone="danger"
+                      disabled={busy === hook.id}
+                      onClick={() => void handleDelete(hook)}
+                    />
+                  </div>
+                </Td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </Card>
 
       {modal !== null && (
-        <WebhookModal
+        <WebhookDialog
           initial={modal === 'create' ? undefined : modal}
           onSave={handleSave}
           onCancel={() => setModal(null)}
         />
       )}
 
-      {deliveryWebhook && (
-        <DeliveryLog webhook={deliveryWebhook} onClose={() => setDeliveryWebhook(null)} />
-      )}
+      <DeliveryLog envId={envId} webhook={deliveryWebhook} onClose={() => setDeliveryWebhook(null)} />
     </div>
   )
 }

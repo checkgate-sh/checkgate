@@ -1,35 +1,76 @@
+import { Suspense, useEffect } from 'react'
 import { Routes, Route, Navigate, useParams } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
-import { ProjectProvider, useProject } from './context/ProjectContext'
+import { ProjectProvider } from './context/ProjectContext'
 import { EnvironmentProvider } from './context/EnvironmentContext'
 import Layout from './components/Layout'
-import Login from './pages/Login'
-import Setup from './pages/Setup'
-import AuditLog from './pages/AuditLog'
-import EnterpriseAudit from './pages/EnterpriseAudit'
-import Playground from './pages/Playground'
-import Dashboard from './pages/Dashboard'
-import FlagList from './pages/FlagList'
-import Scheduled from './pages/Scheduled'
-import SdkHealth from './pages/SdkHealth'
-import Segments from './pages/Segments'
-import Users from './pages/Users'
-import Account from './pages/Account'
-import Settings from './pages/Settings'
-import { InviteRedeem } from './pages/SsoAdmin'
-import Environments from './pages/Environments'
-import EnvironmentDiff from './pages/EnvironmentDiff'
-import ChangeRequests from './pages/ChangeRequests'
-import Impressions from './pages/Impressions'
-import Exposure from './pages/Exposure'
-import Experiments from './pages/Experiments'
-import Projects from './pages/Projects'
-import ProjectSettings from './pages/ProjectSettings'
-import Roles from './pages/Roles'
-import Groups from './pages/Groups'
-import ServiceAccounts from './pages/ServiceAccounts'
-import Webhooks from './pages/Webhooks'
-import Integrations from './pages/Integrations'
+import { Loading } from './components/ui'
+import { lazyPage, whenIdle } from './lazyPage'
+
+// Every page is its own chunk (v0.3.0 M7): the first load fetches only the
+// frame and the page opened, not all thirty. See lazyPage for why the page
+// being opened is preloaded at startup.
+const Login = lazyPage(() => import('./pages/Login'))
+const Setup = lazyPage(() => import('./pages/Setup'))
+const AuditLog = lazyPage(() => import('./pages/AuditLog'))
+const EnterpriseAudit = lazyPage(() => import('./pages/EnterpriseAudit'))
+const Playground = lazyPage(() => import('./pages/Playground'))
+const Dashboard = lazyPage(() => import('./pages/Dashboard'))
+const FlagList = lazyPage(() => import('./pages/FlagList'))
+const Scheduled = lazyPage(() => import('./pages/Scheduled'))
+const SdkHealth = lazyPage(() => import('./pages/SdkHealth'))
+const Segments = lazyPage(() => import('./pages/Segments'))
+const Users = lazyPage(() => import('./pages/Users'))
+const Account = lazyPage(() => import('./pages/Account'))
+const Settings = lazyPage(() => import('./pages/Settings'))
+const SsoSettings = lazyPage(() => import('./pages/SsoSettings'))
+const Approvals = lazyPage(() => import('./pages/Approvals'))
+const InviteRedeem = lazyPage<object>(() => import('./pages/SsoAdmin').then(m => ({ default: m.InviteRedeem as React.ComponentType<object> })))
+const Environments = lazyPage(() => import('./pages/Environments'))
+const EnvironmentDiff = lazyPage(() => import('./pages/EnvironmentDiff'))
+const ChangeRequests = lazyPage(() => import('./pages/ChangeRequests'))
+const Impressions = lazyPage(() => import('./pages/Impressions'))
+const Exposure = lazyPage(() => import('./pages/Exposure'))
+const Experiments = lazyPage(() => import('./pages/Experiments'))
+const Projects = lazyPage(() => import('./pages/Projects'))
+const ProjectSettings = lazyPage<{ readonly section?: 'members' | 'keys' | 'settings' }>(() => import('./pages/ProjectSettings'))
+const Roles = lazyPage(() => import('./pages/Roles'))
+const Groups = lazyPage(() => import('./pages/Groups'))
+const ServiceAccounts = lazyPage(() => import('./pages/ServiceAccounts'))
+const Webhooks = lazyPage(() => import('./pages/Webhooks'))
+const Integrations = lazyPage(() => import('./pages/Integrations'))
+
+/** The page each path opens, to start loading its code at startup. */
+const PAGE_FOR_PATH: [prefix: string, page: { preload(): Promise<void> }][] = [
+  ['/login', Login], ['/setup', Setup], ['/sso-invite', InviteRedeem],
+  ['/flags', FlagList], ['/segments', Segments], ['/change-requests', ChangeRequests], ['/schedule', Scheduled],
+  ['/impressions', Impressions], ['/exposure', Exposure], ['/experiments', Experiments], ['/audit-log', EnterpriseAudit],
+  ['/audit', AuditLog], ['/playground', Playground], ['/sdk-health', SdkHealth], ['/webhooks', Webhooks],
+  ['/integrations', Integrations], ['/environments/diff', EnvironmentDiff], ['/environments', Environments],
+  ['/projects/', ProjectSettings], ['/projects', Projects], ['/members', ProjectSettings], ['/sdk-keys', ProjectSettings],
+  ['/project-settings', ProjectSettings], ['/users', Users], ['/roles', Roles], ['/groups', Groups],
+  ['/service-accounts', ServiceAccounts], ['/approvals', Approvals], ['/settings/sso', SsoSettings], ['/sso', SsoSettings],
+  ['/settings', Settings], ['/account', Account],
+]
+const ALL_PAGES = [...new Set(PAGE_FOR_PATH.map(([, page]) => page)), Dashboard]
+
+function pageForPath(path: string) {
+  if (path === '/') return Dashboard
+  return PAGE_FOR_PATH.find(([prefix]) => path === prefix || path.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`))?.[1]
+}
+
+// Start loading the opened page's code now, in parallel with the session,
+// project and environment requests (not after them).
+if (typeof window !== 'undefined') void pageForPath(window.location.pathname)?.preload().catch(() => undefined)
+
+/** Once the first page is up, fetch the other pages' code when the browser is idle. */
+function usePreloadPagesWhenIdle() {
+  useEffect(() => {
+    whenIdle(() => {
+      for (const page of ALL_PAGES) void page.preload().catch(() => undefined)
+    }, 2000)
+  }, [])
+}
 
 /**
  * Flag create/edit moved from standalone pages into a slide-over on the list.
@@ -72,14 +113,8 @@ function SetupOnly({ children }: { readonly children: React.ReactNode }) {
   return <>{children}</>
 }
 
-/** The settings of the project picked in the switcher (members, SDK keys). */
-function ActiveProjectSettings() {
-  const { activeProject } = useProject()
-  if (!activeProject) return null
-  return <Navigate to={`/projects/${activeProject.id}`} replace />
-}
-
 export default function App() {
+  usePreloadPagesWhenIdle()
   return (
     <Routes>
       {/* Auth routes (no sidebar) */}
@@ -87,7 +122,9 @@ export default function App() {
         path="/setup"
         element={
           <SetupOnly>
-            <Setup />
+            <Suspense fallback={<Loading />}>
+              <Setup />
+            </Suspense>
           </SetupOnly>
         }
       />
@@ -95,13 +132,22 @@ export default function App() {
         path="/login"
         element={
           <PublicOnly>
-            <Login />
+            <Suspense fallback={<Loading />}>
+              <Login />
+            </Suspense>
           </PublicOnly>
         }
       />
 
       {/* A single-use single sign-on invite (the code is in the fragment). */}
-      <Route path="/sso-invite" element={<InviteRedeem />} />
+      <Route
+        path="/sso-invite"
+        element={
+          <Suspense fallback={<Loading />}>
+            <InviteRedeem />
+          </Suspense>
+        }
+      />
 
       {/* Protected app routes */}
       <Route
@@ -111,6 +157,7 @@ export default function App() {
             <ProjectProvider>
               <EnvironmentProvider>
                 <Layout>
+                  <Suspense fallback={<Loading />}>
                   <Routes>
                     <Route path="/" element={<Dashboard />} />
                     <Route path="/flags" element={<FlagList />} />
@@ -132,16 +179,22 @@ export default function App() {
                     <Route path="/environments/diff" element={<EnvironmentDiff />} />
                     <Route path="/projects" element={<Projects />} />
                     <Route path="/projects/:projectId" element={<ProjectSettings />} />
+                    <Route path="/members" element={<ProjectSettings section="members" />} />
+                    <Route path="/sdk-keys" element={<ProjectSettings section="keys" />} />
+                    <Route path="/project-settings" element={<ProjectSettings section="settings" />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/roles" element={<Roles />} />
                     <Route path="/groups" element={<Groups />} />
                     <Route path="/service-accounts" element={<ServiceAccounts />} />
-                    <Route path="/project-settings" element={<ActiveProjectSettings />} />
+                    <Route path="/approvals" element={<Approvals />} />
+                    <Route path="/sso" element={<SsoSettings />} />
+                    {/* Single sign-on flows return here (re-authentication, test sign-in). */}
+                    <Route path="/settings/sso" element={<SsoSettings />} />
                     <Route path="/settings" element={<Settings />} />
-                    <Route path="/settings/sso" element={<Settings />} />
                     <Route path="/account" element={<Account />} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
+                  </Suspense>
                 </Layout>
               </EnvironmentProvider>
             </ProjectProvider>

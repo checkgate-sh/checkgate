@@ -1,4 +1,6 @@
 import type { Project } from './types'
+import { useAuth } from './context/AuthContext'
+import { useProject } from './context/ProjectContext'
 
 /** Project permission identifiers (server: `authz::Permission`). */
 export const P = {
@@ -29,4 +31,20 @@ export function can(role: string | undefined, project: Project | null | undefine
 /** Any of the project administration permissions (members, environments, keys, the project). */
 export function canAdministerProject(role: string | undefined, project: Project | null | undefined): boolean {
   return [P.membersManage, P.environmentManage, P.sdkKeyManage, P.projectManage].some(p => can(role, project, p))
+}
+
+/**
+ * `can(permission)` for the active project and the signed-in person. Only
+ * decides what the dashboard shows: the server checks every request.
+ */
+export function useCan(): (permission: string) => boolean {
+  const { session } = useAuth()
+  const { activeProject } = useProject()
+  const role = session?.user.role
+  return (permission: string) => can(role, activeProject, permission)
+}
+
+/** Whether the signed-in person is a workspace administrator. */
+export function useIsAdmin(): boolean {
+  return useAuth().session?.user.role === 'admin'
 }

@@ -1,5 +1,7 @@
+import { useId } from 'react'
 import { Trash2, Plus, Tags } from 'lucide-react'
 import type { FlagType, FlagValue, Segment, TargetingRule, Operator } from '../types'
+import { Button, IconButton, inputClass, labelClass, selectClass } from './ui'
 
 const OPERATORS: { value: Operator; label: string }[] = [
   { value: 'equals',                label: 'equals' },
@@ -12,12 +14,6 @@ const OPERATORS: { value: Operator; label: string }[] = [
   { value: 'less_than',             label: '< (less than)' },
   { value: 'less_than_or_equal',    label: '≤ (less than or equal)' },
 ]
-
-const inputClass =
-  'w-full bg-white border border-gray-100 rounded-xl px-4 py-2 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
-
-const selectClass =
-  'w-full bg-white border border-gray-100 rounded-xl px-4 py-2 text-gray-900 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium appearance-none'
 
 interface RuleEditorProps {
   rules: TargetingRule[]
@@ -45,6 +41,9 @@ function variantToString(v: FlagValue): string {
   return String(v)
 }
 
+const fieldLabel = `${labelClass} mb-1.5`
+const optionalMark = <span className="ml-1 font-normal text-gray-600">(optional)</span>
+
 export default function RuleEditor({
   rules,
   onChange,
@@ -52,6 +51,7 @@ export default function RuleEditor({
   segments = [],
 }: RuleEditorProps) {
   const isVariant = flagType !== 'boolean'
+  const baseId = useId()
 
   function addRule() {
     onChange([...rules, { attribute: '', operator: 'equals', values: [''] }])
@@ -79,68 +79,86 @@ export default function RuleEditor({
     updateRule(i, { variant })
   }
 
+  function returnValueInput(i: number, rule: TargetingRule, id: string) {
+    if (flagType === 'json') {
+      return (
+        <textarea
+          id={id}
+          rows={1}
+          value={variantToString(rule.variant ?? null)}
+          onChange={e => updateVariant(i, e.target.value)}
+          placeholder='{"key":"val"}'
+          className={`${inputClass} resize-none font-mono text-xs`}
+        />
+      )
+    }
+    return (
+      <input
+        id={id}
+        type={flagType === 'integer' ? 'number' : 'text'}
+        value={variantToString(rule.variant ?? null)}
+        onChange={e => updateVariant(i, e.target.value)}
+        placeholder={flagType === 'integer' ? '0' : 'value'}
+        className={`${inputClass} ${flagType === 'string' ? '' : 'font-mono'}`}
+      />
+    )
+  }
+
   return (
     <div className="space-y-3">
       {rules.map((rule, i) => {
         const isSegmentRule = !!rule.segment_key
+        const id = `${baseId}-rule-${i}`
         return (
-          <div
+          <fieldset
             key={i}
-            className={`flex flex-wrap gap-3 items-end p-4 rounded-lg border ${
-              isSegmentRule
-                ? 'bg-violet-50/50 border-violet-100'
-                : 'bg-gray-50 border-gray-200'
+            className={`flex flex-wrap items-end gap-3 rounded-lg border p-4 ${
+              isSegmentRule ? 'border-brand-200 bg-brand-50/50' : 'border-gray-200 bg-gray-50'
             }`}
           >
+            <legend className="sr-only">Rule {i + 1}</legend>
             {isSegmentRule ? (
-              // Segment rule display
-              <div className="flex-1 flex items-center gap-2 min-w-0">
-                <Tags className="w-4 h-4 text-violet-500 shrink-0" />
-                <div className="flex-1 min-w-0">
-                  <label className="block text-xs font-medium text-violet-600 mb-1">Segment</label>
-                  <select
-                    value={rule.segment_key}
-                    onChange={e =>
-                      updateRule(i, {
-                        segment_key: e.target.value || undefined,
-                        attribute: '',
-                        values: [],
-                      })
-                    }
-                    className={`${selectClass} border-violet-100 focus:ring-violet-500/10 focus:border-violet-500/30`}
-                  >
-                    {segments.map(s => (
-                      <option key={s.key} value={s.key}>
-                        {s.name} ({s.key})
-                      </option>
-                    ))}
-                    {segments.length === 0 && (
-                      <option value={rule.segment_key}>{rule.segment_key}</option>
-                    )}
-                  </select>
+              <>
+                <div className="flex min-w-0 flex-1 items-end gap-2">
+                  <Tags className="mb-2.5 h-4 w-4 shrink-0 text-brand-700" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <label htmlFor={`${id}-segment`} className={fieldLabel}>Segment</label>
+                    <select
+                      id={`${id}-segment`}
+                      value={rule.segment_key}
+                      onChange={e =>
+                        updateRule(i, {
+                          segment_key: e.target.value || undefined,
+                          attribute: '',
+                          values: [],
+                        })
+                      }
+                      className={selectClass}
+                    >
+                      {segments.map(s => (
+                        <option key={s.key} value={s.key}>
+                          {s.name} ({s.key})
+                        </option>
+                      ))}
+                      {!segments.some(s => s.key === rule.segment_key) && (
+                        <option value={rule.segment_key}>{rule.segment_key}</option>
+                      )}
+                    </select>
+                  </div>
                 </div>
-
                 {isVariant && (
-                  <div className="flex-1 min-w-32">
-                    <label className="block text-xs font-medium text-gray-500 mb-1.5">
-                      Return value <span className="text-gray-400">(optional)</span>
-                    </label>
-                    <input
-                      type={flagType === 'integer' ? 'number' : 'text'}
-                      value={variantToString(rule.variant ?? null)}
-                      onChange={e => updateVariant(i, e.target.value)}
-                      placeholder={flagType === 'integer' ? '0' : 'value'}
-                      className={inputClass}
-                    />
+                  <div className="min-w-32 flex-1">
+                    <label htmlFor={`${id}-variant`} className={fieldLabel}>Return value{optionalMark}</label>
+                    {returnValueInput(i, rule, `${id}-variant`)}
                   </div>
                 )}
-              </div>
+              </>
             ) : (
-              // Concrete rule
               <>
-                <div className="flex-1 min-w-32">
-                  <label className="block text-xs font-medium text-gray-500 mb-1.5">Attribute</label>
+                <div className="min-w-32 flex-1">
+                  <label htmlFor={`${id}-attr`} className={fieldLabel}>Attribute</label>
                   <input
+                    id={`${id}-attr`}
                     type="text"
                     value={rule.attribute}
                     onChange={e => updateRule(i, { attribute: e.target.value })}
@@ -149,9 +167,10 @@ export default function RuleEditor({
                   />
                 </div>
 
-                <div className="w-44">
-                  <label className="block text-xs font-medium text-gray-500 mb-1.5">Operator</label>
+                <div className="w-full sm:w-44">
+                  <label htmlFor={`${id}-op`} className={fieldLabel}>Operator</label>
                   <select
+                    id={`${id}-op`}
                     value={rule.operator}
                     onChange={e => updateRule(i, { operator: e.target.value as Operator })}
                     className={selectClass}
@@ -162,11 +181,12 @@ export default function RuleEditor({
                   </select>
                 </div>
 
-                <div className="flex-1 min-w-40">
-                  <label className="block text-xs font-medium text-gray-500 mb-1.5">
-                    Values <span className="text-gray-400">(comma-separated)</span>
+                <div className="min-w-40 flex-1">
+                  <label htmlFor={`${id}-values`} className={fieldLabel}>
+                    Values <span className="font-normal text-gray-600">(separate with commas)</span>
                   </label>
                   <input
+                    id={`${id}-values`}
                     type="text"
                     value={rule.values.join(', ')}
                     onChange={e => updateValues(i, e.target.value)}
@@ -176,75 +196,48 @@ export default function RuleEditor({
                 </div>
 
                 {isVariant && (
-                  <div className="flex-1 min-w-32">
-                    <label className="block text-xs font-medium text-gray-500 mb-1.5">
-                      Return value <span className="text-gray-400">(optional)</span>
-                    </label>
-                    {flagType === 'json' ? (
-                      <textarea
-                        rows={1}
-                        value={variantToString(rule.variant ?? null)}
-                        onChange={e => updateVariant(i, e.target.value)}
-                        placeholder='{"key":"val"}'
-                        className={`${inputClass} resize-none font-mono text-xs`}
-                      />
-                    ) : (
-                      <input
-                        type={flagType === 'integer' ? 'number' : 'text'}
-                        value={variantToString(rule.variant ?? null)}
-                        onChange={e => updateVariant(i, e.target.value)}
-                        placeholder={flagType === 'integer' ? '0' : 'value'}
-                        className={`${inputClass} ${flagType === 'string' ? '' : 'font-mono'}`}
-                      />
-                    )}
+                  <div className="min-w-32 flex-1">
+                    <label htmlFor={`${id}-variant`} className={fieldLabel}>Return value{optionalMark}</label>
+                    {returnValueInput(i, rule, `${id}-variant`)}
                   </div>
                 )}
               </>
             )}
 
-            <button
-              type="button"
+            <IconButton
+              label={`Remove rule ${i + 1}`}
+              tone="danger"
+              icon={<Trash2 />}
               onClick={() => removeRule(i)}
-              className="mb-0.5 p-2 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
-              aria-label="Remove rule"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-          </div>
+              className="mb-0.5"
+            />
+          </fieldset>
         )
       })}
 
-      <div className="flex items-center gap-3">
-        <button
-          type="button"
-          onClick={addRule}
-          className="flex items-center gap-1.5 text-sm text-brand-600 hover:text-brand-700 font-bold transition-colors"
-        >
-          <Plus className="w-4 h-4" /> Add rule
-        </button>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button size="sm" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={addRule}>
+          Add rule
+        </Button>
 
         {segments.length > 0 && (
-          <div className="relative group">
-            <button
-              type="button"
-              className="flex items-center gap-1.5 text-sm text-violet-600 hover:text-violet-700 font-bold transition-colors"
+          <div className="flex items-center gap-2">
+            <label htmlFor={`${baseId}-add-segment`} className="sr-only">Add a rule that targets a segment</label>
+            <select
+              id={`${baseId}-add-segment`}
+              value=""
+              onChange={e => {
+                if (e.target.value) addSegmentRule(e.target.value)
+              }}
+              className={`${selectClass} h-8 w-auto py-1 text-xs`}
             >
-              <Tags className="w-4 h-4" /> Add segment
-            </button>
-            {/* Dropdown */}
-            <div className="absolute left-0 top-full mt-1 z-20 hidden group-focus-within:block group-hover:block bg-white border border-gray-100 rounded-xl shadow-lg overflow-hidden min-w-48">
+              <option value="">Add segment rule…</option>
               {segments.map(s => (
-                <button
-                  key={s.key}
-                  type="button"
-                  onClick={() => addSegmentRule(s.key)}
-                  className="w-full text-left px-4 py-2.5 text-sm hover:bg-violet-50 transition-colors"
-                >
-                  <span className="font-semibold text-gray-900">{s.name}</span>
-                  <span className="block text-[10px] font-mono text-gray-400">{s.key}</span>
-                </button>
+                <option key={s.key} value={s.key}>
+                  {s.name} ({s.key})
+                </option>
               ))}
-            </div>
+            </select>
           </div>
         )}
       </div>

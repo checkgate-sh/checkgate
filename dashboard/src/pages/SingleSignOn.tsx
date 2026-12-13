@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, Fingerprint, Link2, Plus, Trash2, Unlink, XCircle } from 'lucide-react'
+import { useCallback, useEffect, useId, useState } from 'react'
+import { Fingerprint, Link2, Plus, Unlink } from 'lucide-react'
 import {
   errorCode,
   ssoApi,
@@ -12,18 +12,29 @@ import {
   type SignInPreview,
   type SsoButton,
 } from '../api'
-import { SectionCard } from './Settings'
+import { ConfirmIdentity, useConfirmed } from '../components/Reauth'
 import { ProviderProvisioning } from '../components/ProviderProvisioning'
 import {
-  ClaimPreview,
-  CompatibilityBadge,
-  ConfirmIdentity,
+  Badge,
+  Button,
   CopyButton,
-  PRESET_GUIDE,
-  PresetCards,
+  DescriptionList,
+  EmptyState,
+  ErrorBanner,
+  Field,
+  Loading,
+  Notice,
+  SectionCard,
+  codeClass,
+  formatDate,
+  formatDateTime,
   inputClass,
-  useConfirmed,
-} from './SsoAdmin'
+  labelClass,
+  selectClass,
+  useConfirm,
+  useToast,
+} from '../components/ui'
+import { ClaimPreview, CompatibilityBadge, PRESET_GUIDE, PresetCards } from './SsoAdmin'
 
 /** Plain-English text for the `sso_error` codes the server redirects with. */
 export function ssoErrorMessage(code: string | null): string | null {
@@ -79,7 +90,7 @@ export function SsoButtons({ returnTo = '/', lead = false }: { returnTo?: string
     <div className={lead ? '' : 'mt-6'}>
       <div className={`flex items-center gap-3 mb-4${lead ? ' hidden' : ''}`} aria-hidden="true">
         <span className="h-px flex-1 bg-gray-100" />
-        <span className="text-xs font-medium text-gray-400">or</span>
+        <span className="text-xs font-medium text-gray-600">or</span>
         <span className="h-px flex-1 bg-gray-100" />
       </div>
       <div className="space-y-2">
@@ -113,6 +124,8 @@ export function LinkedIdentitiesSection() {
   const [passwordFor, setPasswordFor] = useState<string | null>(null)
   const [password, setPassword] = useState('')
   const [confirmFor, setConfirmFor] = useState<string | null>(null)
+  const confirm = useConfirm()
+  const toast = useToast()
 
   const load = useCallback(async () => {
     try {
@@ -150,13 +163,19 @@ export function LinkedIdentitiesSection() {
   }
 
   async function unlink(identity: LinkedIdentity) {
-    if (!confirm(`Unlink ${identity.provider_name}? You will no longer be able to sign in with it, and its open sessions end.`)) return
+    const ok = await confirm({
+      title: `Unlink ${identity.provider_name}?`,
+      message: 'You will no longer be able to sign in with it, and its open sessions end.',
+      confirmLabel: 'Unlink',
+      tone: 'danger',
+    })
+    if (!ok) return
     setBusy(identity.id)
     setError('')
     try {
       await ssoApi.unlink(identity.id)
       setIdentities(prev => prev.filter(i => i.id !== identity.id))
-      setNotice(`${identity.provider_name} unlinked.`)
+      toast.success(`${identity.provider_name} unlinked.`)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not unlink.')
     } finally {
@@ -172,60 +191,60 @@ export function LinkedIdentitiesSection() {
     <SectionCard
       icon={Link2}
       title="Single sign-on"
-      description="Sign in with your organisation's identity provider. Linking is always your choice: Checkgate never links accounts by email address."
+      description="Sign in with your organization's identity provider. Linking is always your choice: Checkgate never links accounts by email address."
     >
-      <div aria-live="polite">
-        {error && <p role="alert" className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</p>}
-        {notice && <p role="status" className="mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm">{notice}</p>}
-      </div>
-      {loading ? (
-        <p className="text-gray-400 text-sm">Loading…</p>
-      ) : (
-        <>
-          {identities.length > 0 && (
-            <ul className="divide-y divide-gray-50 mb-4" aria-label="Linked sign-in methods">
-              {identities.map(i => (
-                <li key={i.id} className="flex items-center justify-between gap-4 py-3">
-                  <div className="min-w-0">
-                    <p className="text-gray-900 text-sm font-medium">
-                      {i.provider_name}
-                      {!i.provider_enabled && <span className="ml-2 text-xs text-amber-600">(turned off by an administrator)</span>}
-                    </p>
-                    <p className="text-gray-500 text-xs mt-0.5">
-                      {i.email_at_link ?? 'No email shared'} · linked {new Date(i.linked_at).toLocaleDateString()}
-                      {i.last_login_at ? ` · last used ${new Date(i.last_login_at).toLocaleString()}` : ' · not used yet'}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => void unlink(i)}
+      <div className="space-y-4">
+        <ErrorBanner message={error} />
+        {notice && <Notice tone="success">{notice}</Notice>}
+        {loading ? (
+          <Loading label="Loading your sign-in methods…" />
+        ) : (
+          <>
+            {identities.length > 0 && (
+              <ul className="divide-y divide-gray-100" aria-label="Linked sign-in methods">
+                {identities.map(i => (
+                  <li key={i.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div className="min-w-0">
+                      <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-gray-900">
+                        {i.provider_name}
+                        {!i.provider_enabled && <Badge tone="warning">Turned off by an administrator</Badge>}
+                      </p>
+                      <p className="mt-0.5 text-sm text-gray-600">
+                        {i.email_at_link ?? 'No email shared'} · linked {formatDate(i.linked_at)}
+                        {i.last_login_at ? ` · last used ${formatDateTime(i.last_login_at)}` : ' · not used yet'}
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      icon={<Unlink className="h-4 w-4" aria-hidden="true" />}
+                      onClick={() => void unlink(i)}
+                      disabled={busy !== null}
+                      aria-label={`Unlink ${i.provider_name}`}
+                    >
+                      Unlink
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {available.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {available.map(b => (
+                  <Button
+                    key={b.slug}
+                    icon={<Link2 className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void link(b.slug)}
                     disabled={busy !== null}
-                    className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition-colors"
-                    aria-label={`Unlink ${i.provider_name}`}
                   >
-                    <Unlink className="w-3.5 h-3.5" aria-hidden="true" /> Unlink
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {available.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {available.map(b => (
-                <button
-                  key={b.slug}
-                  onClick={() => void link(b.slug)}
-                  disabled={busy !== null}
-                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-brand-700 bg-brand-50 hover:bg-brand-100 disabled:opacity-50 transition-colors"
-                >
-                  <Link2 className="w-4 h-4" aria-hidden="true" /> Link {b.name}
-                </button>
-              ))}
-            </div>
-          )}
-          {confirmFor && (
-            <div className="mt-4">
+                    Link {b.name}
+                  </Button>
+                ))}
+              </div>
+            )}
+            {confirmFor && (
               <ConfirmIdentity
                 returnTo="/account"
+                subject="Linking a sign-in method"
                 onCancel={() => setConfirmFor(null)}
                 onConfirmed={() => {
                   const slug = confirmFor
@@ -233,35 +252,36 @@ export function LinkedIdentitiesSection() {
                   void link(slug)
                 }}
               />
-            </div>
-          )}
-          {passwordFor && (
-            <form
-              className="mt-4 max-w-md space-y-3"
-              onSubmit={e => {
-                e.preventDefault()
-                void link(passwordFor, password)
-              }}
-            >
-              <label htmlFor="link-password" className="block text-sm font-medium text-gray-700">
-                Enter your password to confirm it is you
-              </label>
-              <input
-                id="link-password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                className={inputClass}
-                required
-              />
-              <button type="submit" disabled={!password || busy !== null} className="px-5 py-2.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-bold rounded-xl">
-                Continue
-              </button>
-            </form>
-          )}
-        </>
-      )}
+            )}
+            {passwordFor && (
+              <form
+                className="max-w-md space-y-3"
+                onSubmit={e => {
+                  e.preventDefault()
+                  void link(passwordFor, password)
+                }}
+              >
+                <Field label="Enter your password to confirm it is you">
+                  {props => (
+                    <input
+                      {...props}
+                      type="password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      className={inputClass}
+                      required
+                    />
+                  )}
+                </Field>
+                <Button type="submit" variant="primary" disabled={!password || busy !== null}>
+                  Continue
+                </Button>
+              </form>
+            )}
+          </>
+        )}
+      </div>
     </SectionCard>
   )
 }
@@ -327,12 +347,16 @@ function ProviderForm({ editing, presets, onSaved, onCancel }: {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [advanced, setAdvanced] = useState(false)
-  const { run, prompt } = useConfirmed()
+  const formId = useId()
+  const { run, prompt } = useConfirmed(undefined, 'Changing a sign-in provider', err =>
+    setError(err instanceof Error ? err.message : 'Could not save the provider.'),
+  )
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm(f => ({ ...f, [k]: v }))
   const preset = presets.find(p => p.preset === form.preset)
   const guide = PRESET_GUIDE[form.preset]
   const allowed = preset?.allowed_algs ?? ALGORITHMS
   const locked = (editing?.linked_identities ?? 0) > 0
+  const envSlug = (form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -370,161 +394,249 @@ function ProviderForm({ editing, presets, onSaved, onCancel }: {
     }
   }
 
-  const field = (id: string, label: string, hint: string | null, input: React.ReactNode) => (
-    <div>
-      <label htmlFor={id} className="block text-sm font-medium text-gray-700 mb-1.5">{label}</label>
-      {input}
-      {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
-    </div>
-  )
+  const sub = 'text-sm font-semibold text-gray-900'
 
   return (
-    <form onSubmit={e => void submit(e)} className="space-y-4 p-4 rounded-xl border border-gray-100 bg-gray-50/50" aria-label={editing ? `Edit ${editing.display_name}` : 'Add a provider'}>
+    <form
+      onSubmit={e => void submit(e)}
+      className="space-y-5 rounded-lg border border-gray-200 bg-gray-50 p-4"
+      aria-label={editing ? `Edit ${editing.display_name}` : 'Add a provider'}
+    >
+      <h3 className="text-base font-semibold text-gray-900">{editing ? `Edit ${editing.display_name}` : 'Add a provider'}</h3>
+      {prompt}
       {!editing && presets.length > 0 && (
-        <PresetCards presets={presets} value={form.preset} onChange={p => setForm(f => fromPreset(p, f))} />
-      )}
-      {editing && locked && (
-        <p className="text-xs text-gray-500">
-          {editing.linked_identities} account{editing.linked_identities === 1 ? ' is' : 's are'} linked, so the provider kind, issuer and identity settings cannot change: their identities were proved under the current ones.
-        </p>
-      )}
-      {preset && (
-        <div className="p-3 rounded-lg bg-white border border-gray-100">
-          <div className="flex items-center gap-2"><span className="text-xs font-semibold text-gray-800">{preset.label}</span><CompatibilityBadge c={preset.compatibility} /></div>
-          <ol className="mt-2 list-decimal list-inside text-xs text-gray-600 space-y-0.5">
-            {guide.steps.map(step => <li key={step}>{step}</li>)}
-          </ol>
-          {preset.public_only && <p className="text-xs text-gray-400 mt-2">Checkgate only connects to this provider on public addresses.</p>}
-        </div>
-      )}
-      {!editing &&
-        field('sso-slug', 'Short name', 'Lowercase letters, digits and hyphens. It is part of the callback URL and cannot change later.',
-          <input id="sso-slug" className={inputClass} value={form.slug} onChange={e => set('slug', e.target.value)} placeholder="kanidm" required />)}
-      {field('sso-name', 'Button label', 'Shown as "Sign in with …".',
-        <input id="sso-name" className={inputClass} value={form.display_name} onChange={e => set('display_name', e.target.value)} placeholder={preset?.label ?? 'Kanidm'} required />)}
-      {field('sso-issuer', 'Issuer URL', guide.issuerHint,
-        <input id="sso-issuer" className={inputClass} value={form.issuer} onChange={e => set('issuer', e.target.value)} placeholder={guide.issuer} required disabled={locked} />)}
-      {field('sso-client', 'Client ID', form.preset === 'entra' ? 'The Application (client) ID of your app registration.' : null,
-        <input id="sso-client" className={inputClass} value={form.client_id} onChange={e => set('client_id', e.target.value)} required />)}
-      {form.preset === 'google' &&
-        field('sso-domains', 'Allowed Workspace domains', 'Comma-separated, for example acme.com. Accounts outside these domains (including personal Gmail) are refused.',
-          <input id="sso-domains" className={inputClass} value={form.allowed_domains} onChange={e => set('allowed_domains', e.target.value)} placeholder="acme.com" required />)}
-      {editing?.tenant_id && (
-        <p className="text-xs text-gray-500">Tenant: <code className="text-gray-700">{editing.tenant_id}</code> (from the issuer). Tokens from any other tenant are refused.</p>
-      )}
-      <fieldset>
-        <legend className="block text-sm font-medium text-gray-700 mb-1.5">Client secret</legend>
-        <div className="flex gap-4 text-sm mb-2">
-          <label className="flex items-center gap-2">
-            <input type="radio" name="secret-source" checked={form.secret_source === 'db'} onChange={() => set('secret_source', 'db')} />
-            Stored encrypted in Checkgate
-          </label>
-          <label className="flex items-center gap-2">
-            <input type="radio" name="secret-source" checked={form.secret_source === 'env'} onChange={() => set('secret_source', 'env')} />
-            From the server environment
-          </label>
-        </div>
-        {form.secret_source === 'db' ? (
-          <>
-            <input
-              id="sso-secret"
-              type="password"
-              autoComplete="new-password"
-              aria-label="Client secret"
-              className={inputClass}
-              value={form.client_secret}
-              onChange={e => set('client_secret', e.target.value)}
-              placeholder={editing?.has_client_secret ? 'Stored. Leave blank to keep it.' : 'Paste the client secret'}
-            />
-            <p className="text-xs text-gray-400 mt-1">Write-only: Checkgate never shows it again. Needs CHECKGATE_SECRET_KEY on every server. Changing the issuer or client ID removes it.</p>
-          </>
-        ) : (
-          <p className="text-xs text-gray-500">
-            Set <code className="text-gray-700">CHECKGATE_OIDC_{(form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')}_CLIENT_SECRET</code> (or <code>…_FILE</code>) and{' '}
-            <code className="text-gray-700">CHECKGATE_OIDC_{(form.slug || editing?.slug || '<SHORT_NAME>').toUpperCase().replace(/-/g, '_')}_ISSUER</code> (this provider&apos;s issuer) on every server. The secret is only sent to that issuer.
-          </p>
-        )}
-      </fieldset>
-      <button type="button" onClick={() => setAdvanced(a => !a)} className="text-xs font-semibold text-brand-700" aria-expanded={advanced}>
-        {advanced ? 'Hide advanced settings' : 'Advanced settings'}
-      </button>
-      {advanced && (
-        <div className="space-y-4">
-          <fieldset>
-            <legend className="block text-sm font-medium text-gray-700 mb-1.5">Accepted ID token signatures</legend>
-            <div className="flex flex-wrap gap-3 text-sm">
-              {ALGORITHMS.filter(a => allowed.includes(a)).map(a => (
-                <label key={a} className="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={form.signing_algs.includes(a)}
-                    onChange={e => set('signing_algs', e.target.checked ? [...form.signing_algs, a] : form.signing_algs.filter(x => x !== a))}
-                  />
-                  {a === 'EdDSA' ? 'EdDSA (Ed25519)' : a}
-                </label>
-              ))}
-            </div>
-            <p className="text-xs text-gray-400 mt-1">Unsigned and shared-secret (HS256) tokens are always refused.</p>
-          </fieldset>
-          {field('sso-auth', 'Client authentication', null,
-            <select id="sso-auth" className={inputClass} value={form.token_auth_method} onChange={e => set('token_auth_method', e.target.value as FormState['token_auth_method'])}>
-              <option value="client_secret_basic">HTTP Basic (client_secret_basic)</option>
-              <option value="client_secret_post">Form field (client_secret_post)</option>
-            </select>)}
-          <div className="grid sm:grid-cols-2 gap-4">
-            {field('sso-groups', 'Groups claim', 'Shown in the test sign-in preview. Not used for access yet.',
-              <input id="sso-groups" className={inputClass} value={form.groups_claim} onChange={e => set('groups_claim', e.target.value)} placeholder="groups" />)}
-            {field('sso-roles', 'Roles claim', 'A claim name or dotted path, such as realm_access.roles.',
-              <input id="sso-roles" className={inputClass} value={form.roles_claim} onChange={e => set('roles_claim', e.target.value)} placeholder="roles" />)}
+        <div>
+          <p className={sub}>Step 1: choose the provider type</p>
+          <div className="mt-2">
+            <PresetCards presets={presets} value={form.preset} onChange={p => setForm(f => fromPreset(p, f))} />
           </div>
         </div>
       )}
-      {prompt}
-      <div aria-live="polite">{error && <p role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</p>}</div>
-      <div className="flex gap-2">
-        <button type="submit" disabled={saving} className="px-5 py-2.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-bold rounded-xl">
-          {saving ? 'Saving…' : editing ? 'Save changes' : 'Add provider'}
-        </button>
-        <button type="button" onClick={onCancel} className="px-5 py-2.5 text-sm font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">Cancel</button>
+      {editing && locked && (
+        <Notice tone="info">
+          {editing.linked_identities} account{editing.linked_identities === 1 ? ' is' : 's are'} linked, so the provider
+          type, issuer and identity settings cannot change: their identities were proved under the current ones.
+        </Notice>
+      )}
+      {preset && (
+        <div className="rounded-lg border border-gray-200 bg-white p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-gray-900">At {preset.label}</span>
+            <CompatibilityBadge c={preset.compatibility} />
+          </div>
+          <ol className="mt-2 list-inside list-decimal space-y-0.5 text-sm text-gray-700">
+            {guide.steps.map(step => <li key={step}>{step}</li>)}
+          </ol>
+          {preset.public_only && <p className="mt-2 text-sm text-gray-600">Checkgate only connects to this provider on public addresses.</p>}
+        </div>
+      )}
+      <div className="space-y-4">
+        {!editing && <p className={sub}>Step 2: enter the issuer and client details</p>}
+        {!editing && (
+          <Field label="Short name" hint="Lowercase letters, digits and hyphens. It is part of the callback URL and cannot change later.">
+            {props => <input {...props} className={inputClass} value={form.slug} onChange={e => set('slug', e.target.value)} placeholder="kanidm" required />}
+          </Field>
+        )}
+        <Field label="Button label" hint='Shown as "Sign in with …".'>
+          {props => <input {...props} className={inputClass} value={form.display_name} onChange={e => set('display_name', e.target.value)} placeholder={preset?.label ?? 'Kanidm'} required />}
+        </Field>
+        <Field label="Issuer URL" hint={guide.issuerHint}>
+          {props => <input {...props} className={inputClass} value={form.issuer} onChange={e => set('issuer', e.target.value)} placeholder={guide.issuer} required disabled={locked} />}
+        </Field>
+        <Field label="Client ID" hint={form.preset === 'entra' ? 'The Application (client) ID of your app registration.' : undefined}>
+          {props => <input {...props} className={inputClass} value={form.client_id} onChange={e => set('client_id', e.target.value)} required />}
+        </Field>
+        {form.preset === 'google' && (
+          <Field label="Allowed Workspace domains" hint="Comma-separated, for example acme.com. Accounts outside these domains (including personal Gmail) are refused.">
+            {props => <input {...props} className={inputClass} value={form.allowed_domains} onChange={e => set('allowed_domains', e.target.value)} placeholder="acme.com" required />}
+          </Field>
+        )}
+        {editing?.tenant_id && (
+          <p className="text-sm text-gray-600">
+            Tenant: <code className={codeClass}>{editing.tenant_id}</code> (from the issuer). Tokens from any other tenant are refused.
+          </p>
+        )}
+        <fieldset>
+          <legend className={labelClass}>Where the client secret is kept</legend>
+          <div className="mt-1.5 flex flex-wrap gap-4 text-sm text-gray-800">
+            <label className="flex items-center gap-2">
+              <input type="radio" name={`${formId}-secret-source`} checked={form.secret_source === 'db'} onChange={() => set('secret_source', 'db')} />
+              Stored encrypted in Checkgate
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="radio" name={`${formId}-secret-source`} checked={form.secret_source === 'env'} onChange={() => set('secret_source', 'env')} />
+              From the server environment
+            </label>
+          </div>
+          {form.secret_source === 'db' ? (
+            <Field
+              className="mt-3"
+              label="Client secret"
+              hint="Write-only: Checkgate never shows it again. Needs CHECKGATE_SECRET_KEY on every server. Changing the issuer or client ID removes it."
+            >
+              {props => (
+                <input
+                  {...props}
+                  type="password"
+                  autoComplete="new-password"
+                  className={inputClass}
+                  value={form.client_secret}
+                  onChange={e => set('client_secret', e.target.value)}
+                  placeholder={editing?.has_client_secret ? 'Stored. Leave blank to keep it.' : 'Paste the client secret'}
+                />
+              )}
+            </Field>
+          ) : (
+            <p className="mt-3 text-sm text-gray-700">
+              Set <code className={codeClass}>CHECKGATE_OIDC_{envSlug}_CLIENT_SECRET</code> (or <code className={codeClass}>…_FILE</code>) and{' '}
+              <code className={codeClass}>CHECKGATE_OIDC_{envSlug}_ISSUER</code> (this provider&apos;s issuer) on every server. The
+              secret is only sent to that issuer.
+            </p>
+          )}
+        </fieldset>
+      </div>
+      <div>
+        <Button variant="link" onClick={() => setAdvanced(a => !a)} aria-expanded={advanced}>
+          {advanced ? 'Hide advanced settings' : 'Advanced settings'}
+        </Button>
+        {advanced && (
+          <div className="mt-3 space-y-4">
+            <fieldset>
+              <legend className={labelClass}>Accepted ID token signatures</legend>
+              <div className="mt-1.5 flex flex-wrap gap-3 text-sm text-gray-800">
+                {ALGORITHMS.filter(a => allowed.includes(a)).map(a => (
+                  <label key={a} className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={form.signing_algs.includes(a)}
+                      onChange={e => set('signing_algs', e.target.checked ? [...form.signing_algs, a] : form.signing_algs.filter(x => x !== a))}
+                    />
+                    {a === 'EdDSA' ? 'EdDSA (Ed25519)' : a}
+                  </label>
+                ))}
+              </div>
+              <p className="mt-1 text-xs text-gray-600">Unsigned and shared-secret (HS256) tokens are always refused.</p>
+            </fieldset>
+            <Field label="Client authentication" hint="Must match what the provider expects for this client.">
+              {props => (
+                <select {...props} className={selectClass} value={form.token_auth_method} onChange={e => set('token_auth_method', e.target.value as FormState['token_auth_method'])}>
+                  <option value="client_secret_basic">HTTP Basic (client_secret_basic)</option>
+                  <option value="client_secret_post">Form field (client_secret_post)</option>
+                </select>
+              )}
+            </Field>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Groups claim" optional hint="Used for the test sign-in preview and for groups from sign-in.">
+                {props => <input {...props} className={inputClass} value={form.groups_claim} onChange={e => set('groups_claim', e.target.value)} placeholder="groups" />}
+              </Field>
+              <Field label="Roles claim" optional hint="A claim name or dotted path, such as realm_access.roles.">
+                {props => <input {...props} className={inputClass} value={form.roles_claim} onChange={e => set('roles_claim', e.target.value)} placeholder="roles" />}
+              </Field>
+            </div>
+          </div>
+        )}
+      </div>
+      <ErrorBanner message={error} />
+      {!editing && (
+        <p className="text-sm text-gray-700">
+          After saving: step 3, run a test sign-in on the provider. Step 4, once it passes, require single sign-on if you want everyone to use it.
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="primary" loading={saving}>
+          {editing ? 'Save changes' : 'Add provider'}
+        </Button>
+        <Button onClick={onCancel}>Cancel</Button>
       </div>
     </form>
   )
 }
 
+const CHECK_LABEL: Record<string, string> = {
+  callback_url: 'Callback URL',
+  client_secret: 'Client secret',
+  discovery: 'Discovery',
+  signing_keys: 'Signing keys',
+}
+
 function CheckList({ checks }: { checks: ProviderCheck[] }) {
-  const label: Record<string, string> = {
-    callback_url: 'Callback URL',
-    client_secret: 'Client secret',
-    discovery: 'Discovery',
-    signing_keys: 'Signing keys',
-  }
   return (
-    <ul className="mt-3 space-y-1.5" aria-label="Connection test results">
+    <ul className="mt-2 space-y-1.5" aria-label="Connection test results">
       {checks.map(c => (
-        <li key={c.name} className="flex items-start gap-2 text-xs">
-          {c.ok ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-label="passed" /> : <XCircle className="w-4 h-4 text-rose-600 shrink-0" aria-label="failed" />}
-          <span><span className="font-semibold text-gray-800">{label[c.name] ?? c.name}:</span> <span className="text-gray-600 break-all">{c.detail}</span></span>
+        <li key={c.name} className="flex items-start gap-2 text-sm">
+          <Badge tone={c.ok ? 'success' : 'danger'}>{c.ok ? 'Passed' : 'Failed'}</Badge>
+          <span>
+            <span className="font-semibold text-gray-900">{CHECK_LABEL[c.name] ?? 'Check'}:</span>{' '}
+            <span className="break-all text-gray-700">{c.detail}</span>
+          </span>
         </li>
       ))}
     </ul>
   )
 }
 
-/** Settings → Single sign-on (workspace administrators). */
+/** The guided setup, with each step marked done from what exists. */
+function SetupSteps({ providers }: { providers: IdentityProvider[] }) {
+  const steps = [
+    { title: 'Choose the provider type', detail: 'Kanidm, Keycloak, Microsoft Entra ID, Okta, Google Workspace or any OpenID Connect provider.', done: providers.length > 0 },
+    {
+      title: 'Enter the issuer and client details',
+      detail: 'Register Checkgate at the provider with the callback URL shown here, then paste the issuer, client ID and secret.',
+      done: providers.some(p => p.issuer && p.client_id && (p.has_client_secret || p.secret_source === 'env')),
+    },
+    { title: 'Run a test sign-in', detail: 'Sign in at the provider yourself and check what Checkgate receives. Nothing is linked.', done: providers.some(p => p.verified) },
+    {
+      title: 'Then require single sign-on',
+      detail: (
+        <>
+          Optional. Once a provider passed its test sign-in, decide under{' '}
+          <a href="#sso-enforcement" className="font-medium text-brand-700 underline underline-offset-2">Require single sign-on</a>{' '}
+          whether everyone must use it.
+        </>
+      ),
+      done: null,
+    },
+  ]
+  return (
+    <ol aria-label="Setup steps" className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+      {steps.map((s, i) => (
+        <li key={s.title} className="rounded-lg border border-gray-200 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-semibold text-gray-900">{i + 1}. {s.title}</p>
+            {s.done !== null && <Badge tone={s.done ? 'success' : 'neutral'}>{s.done ? 'Done' : 'To do'}</Badge>}
+          </div>
+          <p className="mt-1 text-sm text-gray-600">{s.detail}</p>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+/** Where a provider's client secret comes from, in words. */
+function secretText(p: IdentityProvider): string {
+  if (p.secret_source === 'env') return p.has_client_secret ? 'Secret set (from the server environment)' : 'Missing from the server environment'
+  return p.has_client_secret ? 'Secret set (stored encrypted)' : 'Missing: edit the provider to add it'
+}
+
+/** Single sign-on → identity providers (workspace administrators). */
 export function SingleSignOnSection() {
   const [providers, setProviders] = useState<IdentityProvider[]>([])
   const [presets, setPresets] = useState<ProviderPreset[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(() => {
     const code = readQuery('sso_test_error')
-    return code ? `Test sign-in failed: ${ssoErrorMessage(code) ?? code}` : ''
+    return code ? `Test sign-in failed: ${ssoErrorMessage(code) ?? 'Single sign-on did not complete.'}` : ''
   })
   const [editing, setEditing] = useState<IdentityProvider | 'new' | null>(null)
   const [tests, setTests] = useState<Record<number, { ok: boolean; checks: ProviderCheck[] }>>({})
   const [preview, setPreview] = useState<SignInPreview | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
   const [groupsOpen, setGroupsOpen] = useState<number | null>(null)
-  const { run, prompt } = useConfirmed()
+  const confirm = useConfirm()
+  const toast = useToast()
+  const { run, prompt } = useConfirmed(undefined, 'Changing a sign-in provider', err =>
+    toast.error(err instanceof Error ? err.message : 'That did not work.'),
+  )
 
   const load = useCallback(async () => {
     try {
@@ -546,12 +658,13 @@ export function SingleSignOnSection() {
     }
   }, [])
 
-  async function act(id: number, f: () => Promise<unknown>) {
+  async function act(id: number, f: () => Promise<unknown>, done: string) {
     setBusy(id)
     setError('')
     try {
       await run(async () => {
         await f()
+        toast.success(done)
         await load()
       })
     } catch (err) {
@@ -586,118 +699,163 @@ export function SingleSignOnSection() {
     }
   }
 
+  async function toggle(p: IdentityProvider) {
+    if (p.enabled) {
+      const ok = await confirm({
+        title: `Turn off ${p.display_name}?`,
+        message: 'Nobody can sign in with it until you turn it on again, and everyone signed in with it is signed out now.',
+        confirmLabel: 'Turn off',
+        tone: 'danger',
+      })
+      if (!ok) return
+    }
+    await act(p.id, () => ssoApi.update(p.id, { enabled: !p.enabled }), p.enabled ? `${p.display_name} turned off.` : `${p.display_name} turned on.`)
+  }
+
+  async function remove(p: IdentityProvider) {
+    const ok = await confirm({
+      title: `Delete ${p.display_name}?`,
+      message: `${p.linked_identities} linked account${p.linked_identities === 1 ? '' : 's'} lose this sign-in method, and its sessions end. This cannot be undone.`,
+      confirmLabel: 'Delete provider',
+      tone: 'danger',
+    })
+    if (ok) await act(p.id, () => ssoApi.remove(p.id), `${p.display_name} deleted.`)
+  }
+
+  const saved = () => {
+    setEditing(null)
+    toast.success('Provider saved. Run a test sign-in to verify it.')
+    void load()
+  }
+
   return (
     <SectionCard
       icon={Fingerprint}
-      title="Single sign-on"
+      title="Identity providers"
       description="Let people sign in with Kanidm, Keycloak, Microsoft Entra ID, Okta, Google Workspace or another OpenID Connect provider. People link their own accounts from My account (or with an invite); nothing is linked by email."
     >
-      <div aria-live="polite">{error && <p role="alert" className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</p>}</div>
-      {preview && <div className="mb-4"><ClaimPreview preview={preview} onClose={() => setPreview(null)} /></div>}
-      {prompt && <div className="mb-4">{prompt}</div>}
-      {loading ? (
-        <p className="text-gray-400 text-sm">Loading…</p>
-      ) : (
-        <div className="space-y-4">
-          {providers.length === 0 && editing === null && (
-            <p className="text-sm text-gray-500">No provider yet. Password sign-in works as before.</p>
-          )}
-          {providers.map(p =>
-            editing !== 'new' && editing?.id === p.id ? (
-              <ProviderForm key={p.id} editing={p} presets={presets} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); void load() }} />
-            ) : (
-              <div key={p.id} className="p-4 rounded-xl border border-gray-100">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-gray-900 flex flex-wrap items-center gap-2">
-                      {p.display_name}
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ring-1 ${p.enabled ? 'bg-emerald-50 text-emerald-700 ring-emerald-200' : 'bg-gray-50 text-gray-500 ring-gray-200'}`}>
-                        {p.enabled ? 'On' : 'Off'}
-                      </span>
-                      <span className="text-xs font-normal text-gray-500">{p.preset_label}</span>
-                      <CompatibilityBadge c={p.compatibility} />
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ring-1 ${p.verified ? 'bg-brand-50 text-brand-700 ring-brand-200' : 'bg-amber-50 text-amber-700 ring-amber-200'}`}>
-                        {p.verified ? 'Test sign-in passed' : 'Not verified'}
-                      </span>
-                    </p>
-                    <p className="text-xs text-gray-500 mt-0.5 break-all">{p.issuer}</p>
-                    <p className="text-xs text-gray-500 mt-0.5">
-                      {p.linked_identities} linked account{p.linked_identities === 1 ? '' : 's'} · secret {p.has_client_secret ? 'set' : 'missing'} · {p.signing_algs.join(', ')}
-                      {p.subject_strategy === 'tid_oid' && ' · identity: tenant + object ID'}
-                      {p.allowed_domains.length > 0 && ` · domains: ${p.allowed_domains.join(', ')}`}
-                    </p>
-                    <p className="text-xs text-gray-500 mt-1 flex flex-wrap items-center gap-1">
-                      Callback URL to register at the provider:{' '}
-                      {p.redirect_uri ? (
-                        <>
-                          <code className="text-gray-700 break-all">{p.redirect_uri}</code>
-                          <CopyButton text={p.redirect_uri} label={`Copy the callback URL of ${p.display_name}`} />
-                        </>
-                      ) : <span className="text-amber-600">set CHECKGATE_PUBLIC_URL first</span>}
-                    </p>
+      {prompt}
+      <div className="space-y-4">
+        <ErrorBanner message={error} />
+        {preview && <ClaimPreview preview={preview} onClose={() => setPreview(null)} />}
+        {loading ? (
+          <Loading label="Loading identity providers…" />
+        ) : (
+          <>
+            <SetupSteps providers={providers} />
+            {providers.length === 0 && editing === null && (
+              <EmptyState
+                icon={Fingerprint}
+                title="No identity provider yet"
+                description="Password sign-in works as before. Add your organization's provider to let people sign in with their work account."
+                action={
+                  <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setEditing('new')}>
+                    Add a provider
+                  </Button>
+                }
+              />
+            )}
+            {providers.map(p =>
+              editing !== 'new' && editing?.id === p.id ? (
+                <ProviderForm key={p.id} editing={p} presets={presets} onCancel={() => setEditing(null)} onSaved={saved} />
+              ) : (
+                <article key={p.id} aria-label={p.display_name} className="rounded-lg border border-gray-200 p-4">
+                  <h3 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900">
+                    {p.display_name}
+                    <Badge tone={p.enabled ? 'success' : 'neutral'}>{p.enabled ? 'On' : 'Off'}</Badge>
+                    <span className="text-sm font-normal text-gray-600">{p.preset_label}</span>
+                    <CompatibilityBadge c={p.compatibility} />
+                    {p.verified ? (
+                      <Badge tone="success" title="A test sign-in succeeded since the last change.">
+                        Test sign-in passed{p.verified_at ? ` ${formatDateTime(p.verified_at)}` : ''}
+                      </Badge>
+                    ) : (
+                      <Badge tone="warning" title="Run a test sign-in before relying on it or requiring single sign-on.">
+                        No test sign-in since the last change
+                      </Badge>
+                    )}
+                  </h3>
+                  <DescriptionList
+                    className="mt-3"
+                    items={[
+                      { term: 'Issuer', detail: <span className="break-all">{p.issuer}</span> },
+                      { term: 'Client secret', detail: secretText(p) },
+                      { term: 'Linked accounts', detail: String(p.linked_identities) },
+                      { term: 'Accepted signatures', detail: p.signing_algs.join(', ') },
+                      ...(p.subject_strategy === 'tid_oid' ? [{ term: 'Identity', detail: 'Tenant and object ID (never the email address)' }] : []),
+                      ...(p.allowed_domains.length > 0 ? [{ term: 'Allowed domains', detail: p.allowed_domains.join(', ') }] : []),
+                      {
+                        term: 'Callback URL',
+                        detail: p.redirect_uri ? (
+                          <span className="flex flex-wrap items-center gap-2">
+                            <code className={`${codeClass} break-all`}>{p.redirect_uri}</code>
+                            <CopyButton text={p.redirect_uri} label={`Copy the callback URL of ${p.display_name}`} />
+                          </span>
+                        ) : (
+                          <span className="text-amber-900">
+                            Set <code className={codeClass}>CHECKGATE_PUBLIC_URL</code> on the server first.
+                          </span>
+                        ),
+                      },
+                    ]}
+                  />
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <Button size="sm" aria-label={`Test connection of ${p.display_name}`} onClick={() => void test(p)} disabled={busy !== null} loading={busy === p.id}>
+                      Test connection
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={p.verified ? 'secondary' : 'primary'}
+                      aria-label={`Test sign-in with ${p.display_name}`}
+                      onClick={() => void testSignIn(p)}
+                      disabled={busy !== null || !p.has_client_secret}
+                      title="Sign in at the provider yourself and see what Checkgate receives. Nothing is linked."
+                    >
+                      Test sign-in
+                    </Button>
+                    <Button size="sm" aria-label={`${p.enabled ? 'Turn off' : 'Turn on'} ${p.display_name}`} onClick={() => void toggle(p)} disabled={busy !== null}>
+                      {p.enabled ? 'Turn off' : 'Turn on'}
+                    </Button>
+                    <Button size="sm" aria-label={`Edit ${p.display_name}`} onClick={() => setEditing(p)} disabled={busy !== null}>
+                      Edit
+                    </Button>
+                    <Button size="sm" variant="ghost" aria-label={`Groups and new accounts for ${p.display_name}`} onClick={() => setGroupsOpen(groupsOpen === p.id ? null : p.id)} aria-expanded={groupsOpen === p.id}>
+                      Groups and new accounts
+                    </Button>
+                    <Button size="sm" variant="ghost" className="text-red-700 hover:bg-red-50" aria-label={`Delete ${p.display_name}`} onClick={() => void remove(p)} disabled={busy !== null}>
+                      Delete
+                    </Button>
                   </div>
-                </div>
-                <div className="flex flex-wrap gap-2 mt-3">
-                  <button onClick={() => void test(p)} disabled={busy !== null} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 disabled:opacity-50">
-                    {busy === p.id ? 'Working…' : 'Test connection'}
-                  </button>
-                  <button onClick={() => void testSignIn(p)} disabled={busy !== null || !p.has_client_secret} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 disabled:opacity-50" title="Sign in at the provider yourself and see what Checkgate receives. Nothing is linked.">
-                    Test sign-in
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (p.enabled && !confirm(`Turn off ${p.display_name}? Everyone signed in with it is signed out now.`)) return
-                      void act(p.id, () => ssoApi.update(p.id, { enabled: !p.enabled }))
-                    }}
-                    disabled={busy !== null}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-brand-50 hover:bg-brand-100 text-brand-700 disabled:opacity-50"
-                  >
-                    {p.enabled ? 'Turn off' : 'Turn on'}
-                  </button>
-                  <button onClick={() => setEditing(p)} disabled={busy !== null} className="px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100 disabled:opacity-50">Edit</button>
-                  <button
-                    onClick={() => setGroupsOpen(groupsOpen === p.id ? null : p.id)}
-                    aria-expanded={groupsOpen === p.id}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100"
-                  >
-                    Groups and new accounts
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (!confirm(`Delete ${p.display_name}? ${p.linked_identities} linked account${p.linked_identities === 1 ? '' : 's'} lose this sign-in method, and its sessions end.`)) return
-                      void act(p.id, () => ssoApi.remove(p.id))
-                    }}
-                    disabled={busy !== null}
-                    className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"
-                    aria-label={`Delete ${p.display_name}`}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" /> Delete
-                  </button>
-                </div>
-                {tests[p.id] && (
-                  <div role="status" className="mt-2">
-                    <p className={`text-xs font-semibold ${tests[p.id].ok ? 'text-emerald-700' : 'text-rose-700'}`}>
-                      {tests[p.id].ok ? 'Everything Checkgate can check from here works. Run a test sign-in to verify the provider end to end.' : 'Something needs attention:'}
+                  {!p.verified && (
+                    <p className="mt-2 text-sm text-gray-600">
+                      Next step: run a test sign-in. Requiring single sign-on needs at least one provider that passed it.
                     </p>
-                    <CheckList checks={tests[p.id].checks} />
-                  </div>
-                )}
-                {groupsOpen === p.id && <ProviderProvisioning providerId={p.id} />}
-              </div>
-            ),
-          )}
-          {editing === 'new' ? (
-            <ProviderForm editing={null} presets={presets} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); void load() }} />
-          ) : (
-            <button
-              onClick={() => setEditing('new')}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-brand-700 bg-brand-50 hover:bg-brand-100"
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" /> Add a provider
-            </button>
-          )}
-        </div>
-      )}
+                  )}
+                  {tests[p.id] && (
+                    <Notice
+                      className="mt-3"
+                      tone={tests[p.id].ok ? 'success' : 'warning'}
+                      title={tests[p.id].ok
+                        ? 'Everything Checkgate can check from here works. Run a test sign-in to verify the provider end to end.'
+                        : 'Something needs attention:'}
+                    >
+                      <CheckList checks={tests[p.id].checks} />
+                    </Notice>
+                  )}
+                  {groupsOpen === p.id && <ProviderProvisioning providerId={p.id} />}
+                </article>
+              ),
+            )}
+            {editing === 'new' ? (
+              <ProviderForm editing={null} presets={presets} onCancel={() => setEditing(null)} onSaved={saved} />
+            ) : providers.length > 0 && (
+              <Button icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setEditing('new')}>
+                Add a provider
+              </Button>
+            )}
+          </>
+        )}
+      </div>
     </SectionCard>
   )
 }
