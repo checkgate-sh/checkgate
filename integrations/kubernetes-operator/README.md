@@ -36,22 +36,54 @@ spec:
 ## Token Secrets and namespaces
 
 The operator reads the token from `spec.server.tokenSecretRef` and sends it to
-`spec.server.url`. Since both are chosen by whoever writes the `FeatureFlag`,
-and the operator can read every Secret, a Secret in **another namespace** is
-refused by default: the `FeatureFlag` gets `Ready=False`, reason
-`SecretNotAllowed`, and the operator sends nothing. Keep the token Secret in the
-`FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
-Start the operator with `--allow-cross-namespace-secrets` only where everyone
-who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
+`spec.server.url`. Both are chosen by whoever writes the `FeatureFlag`, so the
+operator limits which Secrets it sends, and where:
 
-Within one namespace the same holds: whoever can create a `FeatureFlag` there
-can have the operator send any Secret of that namespace to a URL of their
-choosing. Grant `FeatureFlag` create/update only to people who may read the
-namespace's Secrets, or keep Checkgate tokens in namespaces of their own.
-Before deleting a `FeatureFlag` that 0.2.0 ran with a Secret from another
-namespace, move the Secret (or start with `--allow-cross-namespace-secrets`):
-a refused `FeatureFlag` is deleted without touching Checkgate, so its flag and
-pending requests stay there.
+- **Only labelled Secrets.** The operator uses a token Secret only if it carries
+  the label `checkgate.sh/operator-token: "true"`. Other Secrets are not even
+  cached: the operator's Secret informer selects that label, so an unrelated
+  Secret never reaches the operator's memory. A `FeatureFlag` naming an
+  unlabelled Secret gets `Ready=False`, reason `SecretNotLabelled`, and the
+  operator sends nothing (it tells an unlabelled Secret from a missing one by
+  reading only the Secret's metadata). Label the Secret to fix it:
+  `kubectl label secret -n <namespace> <name> checkgate.sh/operator-token=true`.
+  Start the operator with `--require-token-label=false` for the 0.2.x behaviour
+  (any Secret the `FeatureFlag` names, all Secrets cached).
+- **Same namespace only.** A Secret in **another namespace** is refused:
+  `Ready=False`, reason `SecretNotAllowed`. Keep the token Secret in the
+  `FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
+  Start the operator with `--allow-cross-namespace-secrets` only where everyone
+  who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
+- **Optionally, only to known servers.** `--allowed-server-urls` takes a
+  comma-separated list of Checkgate servers (`scheme://host[:port]`, e.g.
+  `https://flags.example.com,https://flags.internal:8443`). A `FeatureFlag`
+  whose `spec.server.url` is not on it gets `Ready=False`, reason
+  `ServerNotAllowed`, before its Secret is even read. Empty (the default): any
+  server.
+
+The label stops a `FeatureFlag` from sending an *unrelated* Secret; it does not
+stop someone who can create `FeatureFlag`s in a namespace from sending that
+namespace's labelled Checkgate token to a URL of their choosing. Set
+`--allowed-server-urls`, grant `FeatureFlag` create/update only to people who
+may use the namespace's Checkgate tokens, or keep Checkgate tokens in
+namespaces of their own.
+
+Refusals are configuration problems: the operator does not back off and retry
+them, it re-checks at the next resync (every 5 minutes). Before deleting a
+`FeatureFlag` the operator refuses, fix the refusal (or start with the
+matching escape hatch): a refused `FeatureFlag` is deleted without touching
+Checkgate, so its flag and pending requests stay there.
+
+### RBAC
+
+`config/rbac/role.yaml` is a ClusterRole: `get`/`list`/`watch` on
+`featureflags`, `update`/`patch` on them, their `status` and `finalizers`,
+and `get`/`list`/`watch` on `secrets`. Kubernetes RBAC cannot grant access by
+label, so `list`/`watch` on Secrets stay cluster-wide: the operator's informer
+needs them. With `--require-token-label` (the default) the informer requests
+only labelled Secrets, so the API server never sends the operator any other
+Secret's value; the `get` is also used to read an unlabelled Secret's
+metadata (never its value) for the `SecretNotLabelled` message.
 
 ## Environments that require approval
 
@@ -113,23 +145,33 @@ applies anything itself:
 
 If two `FeatureFlag` objects (in any namespaces) name the same server,
 environment and key, exactly one manages the flag: the one created first (ties
-broken by namespace, then name). The other reports `Conflict=True` (and
-`Ready=False`, reason `Conflict`) naming the manager, withdraws any request of
-its own, and changes nothing in Checkgate — also not when it is deleted. When
-the manager is deleted or points elsewhere, the next one takes over
-immediately and its `Conflict` condition turns `False`; the flag is not
-deleted from Checkgate in between (only deleting the last `FeatureFlag` that
-could manage the flag deletes it; one refused for its token Secret does not
-count). Detection covers the
+broken by namespace, then name) **among those that can manage it**. The other
+reports `Conflict=True` (and `Ready=False`, reason `Conflict`) naming the
+manager, withdraws any request of its own, and changes nothing in Checkgate —
+also not when it is deleted. When the manager is deleted or points elsewhere,
+the next one takes over immediately and its `Conflict` condition turns `False`;
+the flag is not deleted from Checkgate in between (only deleting the last
+`FeatureFlag` that could manage the flag deletes it). Detection covers the
 objects this operator can see, with server URLs compared after case-folding
 the host and dropping trailing slashes: the same server reached through two
 different URLs, or the same flag managed from two clusters, is not detected.
 
-Arbitration is by age across all namespaces the operator watches. In a
-multi-tenant cluster, a tenant who can create an older `FeatureFlag` for another
-team's flag (same server, environment and key) holds it even with a token that
-cannot write it; restrict who may create `FeatureFlag`s, or give each tenant its
-own Checkgate environment.
+A `FeatureFlag` cannot manage a flag — and never outranks another one for it —
+while the operator refuses its token (`SecretNotAllowed`, `SecretNotLabelled`,
+`ServerNotAllowed`), while its token Secret is missing or empty, or after
+Checkgate rejected its token (HTTP 401 or 403: `Ready=False`, reason
+`CredentialRejected`, for the current spec generation). So an older object
+created by someone without a working token cannot hold another team's flag:
+it loses at its first failed call. Once its token works again it is an
+ordinary, older candidate and takes the flag back. An older object whose token
+*can* write the flag still wins, as before; that token could change the flag
+directly anyway.
+
+The `CredentialRejected` marker lives in `status`. **Do not let tenants write
+`featureflags/status`** (the `status` subresource: a rule for `featureflags`
+does not cover it, a wildcard `*` resource rule does): whoever can write
+another object's status can mark it rejected and take its flag over. Give each tenant its own Checkgate environment where
+that is not enough.
 
 ### Replicas
 
@@ -168,8 +210,9 @@ updated).
 # 1. Install the CRD.
 kubectl apply -f config/crd/bases/flags.checkgate.io_featureflags.yaml
 
-# 2. Create the token Secret (never commit it).
+# 2. Create the token Secret (never commit it) and label it for the operator.
 kubectl create secret generic checkgate-token --from-literal=token=cg_pat_xxx
+kubectl label secret checkgate-token checkgate.sh/operator-token=true
 
 # 3. Run the controller (in-cluster it uses its ServiceAccount; the generated
 #    RBAC role is in config/rbac/role.yaml).
@@ -182,6 +225,33 @@ or run it out-of-cluster against your kubeconfig for development:
 ```bash
 go run .
 ```
+
+## Upgrading to 0.3.0
+
+- **Action required: label your token Secrets.** The operator now uses only
+  Secrets labelled `checkgate.sh/operator-token: "true"`. Before upgrading,
+  label every Secret a `FeatureFlag` names in `spec.server.tokenSecretRef`:
+
+  ```bash
+  kubectl get featureflags -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.server.tokenSecretRef.name}{"\n"}{end}' \
+    | sort -u | while read ns name; do
+        kubectl label --overwrite secret -n "$ns" "$name" checkgate.sh/operator-token=true
+      done
+  ```
+
+  (A `tokenSecretRef.namespace` other than the `FeatureFlag`'s is refused
+  anyway unless you run with `--allow-cross-namespace-secrets`; label those
+  Secrets in their own namespace.) An unlabelled one makes its `FeatureFlag`
+  `Ready=False`, reason `SecretNotLabelled`, and nothing is sent until it is
+  labelled. To keep the 0.2.x behaviour for now, start the operator with
+  `--require-token-label=false`.
+- Optionally restrict where tokens go with `--allowed-server-urls`.
+- Conflict arbitration ignores objects that cannot manage their flag (see
+  "Two `FeatureFlag` objects for one flag"). If a `FeatureFlag` reported
+  `Conflict` because of an older object without a working token, it now
+  manages the flag.
+- The ClusterRole no longer grants `create` or `delete` on `featureflags`
+  (never used). Re-apply `config/rbac/role.yaml`.
 
 ## Development
 

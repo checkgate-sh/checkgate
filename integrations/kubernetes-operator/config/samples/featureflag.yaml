@@ -1,11 +1,16 @@
-# The Checkgate access token (a read_write personal access token), referenced by
-# the FeatureFlag below. Never commit a real token — create the Secret out of band:
+# The Checkgate access token (a read_write token), referenced by the FeatureFlag
+# below. Never commit a real token — create the Secret out of band:
 #   kubectl create secret generic checkgate-token --from-literal=token=cg_pat_xxx
+#   kubectl label secret checkgate-token checkgate.sh/operator-token=true
+# The operator only uses Secrets with that label (unless it runs with
+# --require-token-label=false).
 apiVersion: v1
 kind: Secret
 metadata:
   name: checkgate-token
   namespace: default
+  labels:
+    checkgate.sh/operator-token: "true"
 type: Opaque
 stringData:
   token: "REPLACE_WITH_A_READ_WRITE_TOKEN"
