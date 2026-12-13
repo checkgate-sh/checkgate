@@ -527,6 +527,10 @@ const NOT_ROUTED: &[(&str, &str)] = &[
         "startup with CHECKGATE_SSO_RECOVERY (oidc_m2.rs)",
     ),
     (
+        "admin.admin_grant.bootstrap_rearm",
+        "startup with CHECKGATE_ADMIN_BOOTSTRAP_REARM (audit_log.rs)",
+    ),
+    (
         "admin.idp.test_sign_in",
         "GET /api/auth/oidc/{slug}/callback (oidc_m2.rs)",
     ),

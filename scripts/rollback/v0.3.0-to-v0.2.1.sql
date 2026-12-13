@@ -78,7 +78,10 @@
 --     so approver tenure stays correct after a re-upgrade, which also puts
 --     the guard back. A pending request for a shorter audit retention
 --     period (M7) stays too and is not applied by 0.2.1; after a re-upgrade
---     it can still be approved until it expires (seven days).
+--     it can still be approved until it expires (seven days). The
+--     one-time bootstrap marker (M8, table admin_bootstrap) stays: 0.2.1
+--     never reads it, and a re-upgrade keeps it consumed (and consumes it
+--     if 0.2.1 added a second administrator meanwhile).
 --   * Protected environments (M3). 0.2.1 cannot protect an environment:
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you

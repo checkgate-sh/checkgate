@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- **A stopped administrator's recovery request or invite stops working.**
+  Approving an administrator sign-in recovery re-checks that whoever asked is
+  still an enabled administrator (`409 requester_not_admin`), and redeeming a
+  sign-in invite requires its issuer (for a recovery, also the requester and
+  approver) to still be enabled administrators. Before, a recovery requested
+  by an administrator who was then disabled could still be approved, and the
+  code they held redeemed.
+- **Disabling or deleting a person withdraws what they left waiting**, as for
+  service accounts: pending change requests rejected, scheduled changes
+  deleted, administrator, retention and recovery requests cancelled, unused
+  invites deleted (all audited). Approvals and the scheduler refuse a
+  disabled or deleted author's change.
+- **The single-administrator bootstrap works once** (migration 042).
+  `CHECKGATE_ADMIN_BOOTSTRAP=allow` no longer reopens when a workspace falls
+  back to one administrator: it is consumed by its first use, an approved
+  administrator grant or two enabled administrators (`409
+  bootstrap_consumed`). New `CHECKGATE_ADMIN_BOOTSTRAP_REARM` lets the
+  operator re-arm it once, audited.
+- **Refused sensitive changes are audited** (outcome `denied`, with the
+  reason's code): account changes, emergency access, administrator-grant,
+  recovery and change-request approvals, personal access tokens.
 - **A shorter audit retention period needs a second administrator.** In the
   dashboard (`PUT /api/audit/settings`), shortening how long audit events
   are kept is a request (`202`, `retention_request`) that another

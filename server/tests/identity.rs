@@ -223,18 +223,26 @@ async fn recreated_account_does_not_inherit_requests() {
 
     // Not theirs to withdraw.
     assert_eq!(fx.status(&new, "DELETE", &fx.cr_url(cr, "")).await, 404);
-    // Not theirs to approve either: the address may be the same person.
+    // Not theirs to approve either: deleting the account withdrew it (M8),
+    // so it is no longer pending for anyone.
     assert_eq!(
         fx.status(&new, "POST", &fx.cr_url(cr, "/approve")).await,
-        403
+        409
     );
+    let status: String = sqlx::query_scalar("SELECT status FROM change_requests WHERE id = $1")
+        .bind(cr)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "rejected");
 
-    // History still names the original requester, by snapshot and by id.
+    // History still names the original requester, by snapshot and by id;
+    // the reviewer of record is the administrator whose deletion withdrew it.
     let list = request(
         &fx.admin,
         "GET",
         &fx.url(&format!(
-            "/api/environments/{}/change-requests?status=pending",
+            "/api/environments/{}/change-requests?status=rejected",
             fx.prod
         )),
         None,
@@ -242,17 +250,19 @@ async fn recreated_account_does_not_inherit_requests() {
     )
     .await;
     assert_eq!(list[0]["requested_by"], "dana@acme.test");
-    assert_eq!(fx.ids(cr).await, (Some(old_id), None));
+    let (requester, reviewer) = fx.ids(cr).await;
+    assert_eq!(requester, Some(old_id));
+    assert!(reviewer.is_some_and(|r| r != new_id && r != old_id));
 
-    // A different reviewer can still decide it; an admin can still cancel.
-    let reviewer_id = fx.editor("rui@acme.test").await;
+    // Nobody can approve it any more, not even a different reviewer (M8:
+    // a deleted account's pending work is withdrawn, as a disabled one's).
+    fx.editor("rui@acme.test").await;
     let reviewer = fx.login("rui@acme.test").await;
     assert_eq!(
         fx.status(&reviewer, "POST", &fx.cr_url(cr, "/approve"))
             .await,
-        200
+        409
     );
-    assert_eq!(fx.ids(cr).await, (Some(old_id), Some(reviewer_id)));
 }
 
 /// v0.2.1: after an address change the requester could approve their own

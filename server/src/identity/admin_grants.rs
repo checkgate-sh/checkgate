@@ -32,7 +32,10 @@
 //!   make such a change directly, from a dashboard session with a recent
 //!   sign-in. Each use is audited and the server warns at startup; remove the
 //!   variable once a second administrator exists. First-run setup is
-//!   unchanged.
+//!   unchanged. **Once** (M8, migration 042): the marker `admin_bootstrap` is
+//!   consumed by the first use, an approved grant or two enabled
+//!   administrators, and stays consumed; the operator re-arms it deliberately
+//!   with `CHECKGATE_ADMIN_BOOTSTRAP_REARM` ([`startup_bootstrap`], audited).
 //! - Requests expire after [`REQUEST_LIFETIME_DAYS`] days. The conditions are
 //!   checked again at approval (the account may have changed meanwhile).
 //!

@@ -1378,9 +1378,10 @@ async fn workspace_role_changes_are_guarded() {
             .unwrap();
     assert_eq!((role.as_str(), emergency), ("editor", false));
     assert_eq!(status(&u, "GET", &fx.url("/api/users"), None).await, 403);
-    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'admin.user.role.update' AND target_id = $1")
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'admin.user.role.update' AND outcome = 'success' AND target_id = $1")
         .bind(u_id.to_string()).fetch_one(&fx.db).await.unwrap();
-    // The demotion (the promotion was a direct grant here).
+    // The demotion (the promotion was a direct grant here; refused attempts
+    // are recorded as `denied` since M8).
     assert_eq!(audited, 1);
 }
 

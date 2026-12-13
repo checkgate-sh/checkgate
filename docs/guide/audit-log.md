@@ -28,7 +28,7 @@ Open it from **Workspace → Audit log** in the dashboard. Each flag's own histo
 | Affected | What changed (a flag key, an account id, a token id, …), its project and environment |
 | Details | Before and after values where they matter: roles, policies, flags, segments, settings |
 
-A successful change and its event are written in **one database transaction**: an event is never lost while its change stands, and never recorded for a change that was rolled back. If the event cannot be written, the change fails. Failed and refused attempts change nothing and are recorded on their own.
+A successful change and its event are written in **one database transaction**: an event is never lost while its change stands, and never recorded for a change that was rolled back. If the event cannot be written, the change fails. Failed and refused attempts change nothing and are recorded on their own. <Since v="0.3.0" /> Refused sensitive changes are recorded with outcome `denied` and the reason's code in the details: account creation, role changes, disabling, reactivation and removal (for example the last administrator, or an approval being required), emergency access, administrator-grant, recovery and change-request approvals (for example by the requester, or of a disabled requester's request), and personal access tokens refused for their scope or lifetime.
 
 ## What is never recorded
 
