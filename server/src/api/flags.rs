@@ -830,6 +830,15 @@ pub(super) async fn merge_and_validate(
     Ok((before_val, flag_val, flag, new_tags, new_owner_email))
 }
 
+/// What [`merge_patch`] produces: the merged data, the flag it parses to,
+/// and the `tags` / `owner_email` the patch set (outer `None`: unchanged).
+pub(crate) type MergedPatch = (
+    serde_json::Value,
+    Flag,
+    Option<Vec<String>>,
+    Option<Option<String>>,
+);
+
 /// The pure part of [`merge_and_validate`]: `patch` merged over the stored
 /// `before` data and validated, with `tags`/`owner_email` pulled out. No
 /// database access, so the write path runs it on the row it already holds
@@ -837,15 +846,7 @@ pub(super) async fn merge_and_validate(
 pub(crate) fn merge_patch(
     before_val: &serde_json::Value,
     mut patch: serde_json::Value,
-) -> Result<
-    (
-        serde_json::Value,
-        Flag,
-        Option<Vec<String>>,
-        Option<Option<String>>,
-    ),
-    StatusCode,
-> {
+) -> Result<MergedPatch, StatusCode> {
     if !patch.is_object() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
