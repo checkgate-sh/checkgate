@@ -53,6 +53,13 @@ func main() {
 		setupLog.Error(err, "invalid --allowed-server-urls")
 		os.Exit(1)
 	}
+	if len(allowedServers) == 0 {
+		// M8 review M4: without an allow-list, whoever may create a
+		// FeatureFlag in a namespace can point it at their own server and
+		// receive that namespace's labelled token Secrets.
+		setupLog.Info("WARNING: --allowed-server-urls is not set: a FeatureFlag may send its namespace's labelled token " +
+			"Secrets to any server URL. Set it to your Checkgate server(s) in shared clusters.")
+	}
 	if !requireTokenLabel {
 		setupLog.Info("--require-token-label=false: any Secret a FeatureFlag names may be sent as its token")
 	}

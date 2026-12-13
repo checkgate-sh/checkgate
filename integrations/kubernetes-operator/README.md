@@ -54,12 +54,12 @@ operator limits which Secrets it sends, and where:
   `FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
   Start the operator with `--allow-cross-namespace-secrets` only where everyone
   who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
-- **Optionally, only to known servers.** `--allowed-server-urls` takes a
+- **Only to known servers (recommended in shared clusters).** `--allowed-server-urls` takes a
   comma-separated list of Checkgate servers (`scheme://host[:port]`, e.g.
   `https://flags.example.com,https://flags.internal:8443`). A `FeatureFlag`
   whose `spec.server.url` is not on it gets `Ready=False`, reason
   `ServerNotAllowed`, before its Secret is even read. Empty (the default): any
-  server.
+  server, and the operator logs a warning at startup.
 
 The label stops a `FeatureFlag` from sending an *unrelated* Secret; it does not
 stop someone who can create `FeatureFlag`s in a namespace from sending that

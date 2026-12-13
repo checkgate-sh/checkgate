@@ -384,10 +384,14 @@ func (r *FeatureFlagReconciler) readToken(ctx context.Context, ff *flagsv1alpha1
 	}
 	raw, ok := secret.Data[secretKey]
 	if !ok || len(raw) == 0 {
-		return "", fmt.Errorf("secret %s/%s has no non-empty key %q", ns, ref.Name, secretKey)
+		return "", fmt.Errorf("secret %s/%s has no non-empty key %q: %w", ns, ref.Name, secretKey, errNoTokenKey)
 	}
 	return string(raw), nil
 }
+
+// errNoTokenKey marks a token Secret without a non-empty value at its key:
+// the object cannot manage its flag (as opposed to a transient read error).
+var errNoTokenKey = errors.New("no token in the Secret")
 
 func notLabelled(ns, name string) error {
 	return &refusal{reasonSecretNotLabelled, fmt.Sprintf("token Secret %s/%s is not labelled %s=true; label it to let the operator use it "+

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -403,5 +404,39 @@ func TestCacheOptionsSelectOnlyLabelledSecrets(t *testing.T) {
 	}
 	if off := CacheOptions(false); len(off.ByObject) != 0 || off.DefaultLabelSelector != nil {
 		t.Errorf("--require-token-label=false must keep the default cache: %+v", off)
+	}
+}
+
+// M8 review L4: only a definite answer rules a peer out. A transient read
+// error (here: a cache that is not ready) is an error to retry, not "cannot
+// manage", which would hand the flag to another object for a while. An empty
+// token key is a definite answer.
+func TestTransientSecretReadIsRetriedNotTakenAsCannotManage(t *testing.T) {
+	t0 := time.Now().Add(-time.Hour).Truncate(time.Second)
+	peer := olderPeer("https://checkgate.example", t0)
+	failing := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(peer, labelledSecret("team-b", "cg-token", operatorToken)).
+		WithStatusSubresource(&flagsv1alpha1.FeatureFlag{}).
+		WithIndex(&flagsv1alpha1.FeatureFlag{}, targetIndex, indexTarget).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return errors.New("the cache is not ready")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := newApprovalReconciler(testScheme(t), failing, peer)
+	ok, err := r.canManage(context.Background(), peer)
+	if err == nil || ok {
+		t.Fatalf("a transient read error must be returned, got ok=%v err=%v", ok, err)
+	}
+
+	empty := newApprovalReconciler(testScheme(t), nil, peer, labelledSecret("team-b", "cg-token", ""))
+	ok, err = empty.canManage(context.Background(), peer)
+	if err != nil || ok {
+		t.Fatalf("an empty token key means cannot manage, got ok=%v err=%v", ok, err)
 	}
 }
