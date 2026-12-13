@@ -1174,16 +1174,43 @@ async fn export(
 /// `pg_read_all_stats`): another role's transactions show no start time and
 /// cannot hold the horizon back. Prepared (two-phase) transactions are not
 /// counted; Checkgate uses none.
-const HORIZON_SQL: &str = "SELECT LEAST(NOW() - make_interval(secs => $1), \
-     (SELECT min(a.xact_start) FROM pg_stat_activity a \
-       WHERE a.datname = current_database() AND a.backend_type = 'client backend' \
-         AND a.pid <> pg_backend_pid() AND a.xact_start IS NOT NULL))";
+///
+/// Only Checkgate's own transactions count (M8 review M3): those whose
+/// `application_name` is this connection's (`checkgate` unless the
+/// operator's `DATABASE_URL` names one), so an idle `psql` or reporting
+/// session cannot hold exports back. And no transaction holds the end back
+/// more than [`HORIZON_MAX_HOLD`]: an event of a Checkgate transaction open
+/// longer than that may be missed by the next window (logged as a warning
+/// when it happens).
+// GREATEST ignores NULLs in PostgreSQL: with no transaction open (`oldest`
+// NULL) the cap alone must not become the horizon, hence the CASE.
+const HORIZON_SQL: &str = "SELECT CASE WHEN o.oldest IS NULL THEN NOW() - make_interval(secs => $1) \
+            ELSE LEAST(NOW() - make_interval(secs => $1), \
+                       GREATEST(o.oldest, NOW() - make_interval(secs => $2))) END, \
+            o.oldest IS NOT NULL AND o.oldest < NOW() - make_interval(secs => $2) \
+       FROM (SELECT min(a.xact_start) AS oldest FROM pg_stat_activity a \
+              WHERE a.datname = current_database() AND a.backend_type = 'client backend' \
+                AND a.application_name = current_setting('application_name') \
+                AND a.pid <> pg_backend_pid() AND a.xact_start IS NOT NULL) o";
+
+/// Longest an open transaction holds back the end of an export (M8 review
+/// M3): bounded, so a stuck transaction cannot stall every export.
+const HORIZON_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 async fn export_horizon(db: &sqlx::PgPool) -> Result<OffsetDateTime, sqlx::Error> {
-    sqlx::query_scalar(HORIZON_SQL)
+    let (horizon, capped): (OffsetDateTime, bool) = sqlx::query_as(HORIZON_SQL)
         .bind(EXPORT_SETTLE.as_seconds_f64())
+        .bind(HORIZON_MAX_HOLD.as_secs_f64())
         .fetch_one(db)
-        .await
+        .await?;
+    if capped {
+        warn!(
+            max_hold_secs = HORIZON_MAX_HOLD.as_secs(),
+            "Audit export: a Checkgate database transaction has been open longer than the export \
+             window waits for; events it writes may be missed by incremental exports"
+        );
+    }
+    Ok(horizon)
 }
 
 /// Callers with an export running on this instance (review M8-4).
@@ -1357,7 +1384,9 @@ async fn produce_export(
     // end of the body.
     let _slot = slot;
     let started = std::time::Instant::now();
-    let mut checked = started;
+    // The first check runs before the first batch (M8 review L3): a
+    // revocation between authentication and the subscription is caught.
+    let mut checked: Option<std::time::Instant> = None;
     let send = |chunk: Result<Bytes, std::io::Error>| {
         let tx = tx.clone();
         async move { tx.send_timeout(chunk, EXPORT_STALL).await.is_ok() }
@@ -1380,9 +1409,11 @@ async fn produce_export(
             let _sent = send(Err(abort("audit export deadline reached"))).await;
             return;
         }
-        if signalled(&mut job.signals, job.scope.caller) || checked.elapsed() >= job.recheck {
+        if signalled(&mut job.signals, job.scope.caller)
+            || checked.is_none_or(|c| c.elapsed() >= job.recheck)
+        {
             match recheck(&job).await {
-                Access::Allowed => checked = std::time::Instant::now(),
+                Access::Allowed => checked = Some(std::time::Instant::now()),
                 Access::Ended => {
                     warn!(
                         user_id = job.scope.caller,

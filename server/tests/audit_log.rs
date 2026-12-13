@@ -4716,11 +4716,28 @@ async fn an_open_transaction_holds_back_the_export_window() {
         t.format(&time::format_description::well_known::Rfc3339)
             .unwrap()
     };
-    // A change that has written its event but not committed yet, and stays
-    // open longer than the minute an export keeps back.
-    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&fx.db_url)
+    // Another tool's session, idle in a transaction for the whole test (M8
+    // review M3): it must not hold any export back.
+    let mut other = <sqlx::PgConnection as sqlx::Connection>::connect(&format!(
+        "{}?application_name=psql",
+        fx.db_url
+    ))
+    .await
+    .unwrap();
+    let mut other_tx = sqlx::Connection::begin(&mut other).await.unwrap();
+    let other_started: time::OffsetDateTime = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *other_tx)
         .await
         .unwrap();
+    // A change that has written its event but not committed yet, and stays
+    // open longer than the minute an export keeps back, on a Checkgate
+    // server's connection (same application name).
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&format!(
+        "{}?application_name=checkgate",
+        fx.db_url
+    ))
+    .await
+    .unwrap();
     let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
     let started: time::OffsetDateTime = sqlx::query_scalar("SELECT NOW()")
         .fetch_one(&mut *tx)
@@ -4765,6 +4782,13 @@ async fn an_open_transaction_holds_back_the_export_window() {
         lag >= time::Duration::seconds(59) && lag < time::Duration::seconds(120),
         "{lag}"
     );
+    // The other tool's transaction, still open and older, held nothing back
+    // (held, the window would end exactly at its start).
+    assert!(
+        next_to > other_started + time::Duration::seconds(1),
+        "{next_to} held back by another tool's transaction ({other_started})"
+    );
+    other_tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

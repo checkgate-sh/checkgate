@@ -249,12 +249,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(max_connections = max_conns, "Connecting to PostgreSQL");
 
+    // Checkgate's connections carry an application name (`checkgate`, unless
+    // DATABASE_URL names one): the audit export window counts only their
+    // open transactions (M8 review M3).
+    let mut connect_options: sqlx::postgres::PgConnectOptions = db_url.parse().map_err(|e| {
+        error!(error = %e, "DATABASE_URL is not a valid PostgreSQL URL");
+        e
+    })?;
+    if !db_url.contains("application_name") {
+        connect_options = connect_options.application_name("checkgate");
+    }
     let db = PgPoolOptions::new()
         .max_connections(max_conns)
         // Fail a request that cannot get a connection, rather than holding it
         // for sqlx's default 30 s while the pool is exhausted.
         .acquire_timeout(Duration::from_secs(10))
-        .connect(&db_url)
+        .connect_with(connect_options)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to connect to PostgreSQL");
