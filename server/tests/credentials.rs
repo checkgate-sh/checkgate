@@ -491,7 +491,9 @@ async fn disabling_an_account_stops_every_credential() {
         .await,
         422
     );
-    let second = new_user(&admin, &a, "second@acme.test", "admin").await;
+    // M5-3: administrators come from an approved grant (helper).
+    let second = new_user(&admin, &a, "second@acme.test", "viewer").await;
+    grant_admin(&url, second).await;
     let second_client = with_cookie(&sign_in(&a, "second@acme.test", PASSWORD).await);
     request(
         &second_client,
@@ -512,7 +514,9 @@ async fn disabling_an_account_stops_every_credential() {
         .await,
         422
     );
-    let third = new_user(&second_client, &a, "third@acme.test", "admin").await;
+    // M5-3: administrators come from an approved grant (helper).
+    let third = new_user(&second_client, &a, "third@acme.test", "viewer").await;
+    grant_admin(&url, third).await;
     let third_client = with_cookie(&sign_in(&a, "third@acme.test", PASSWORD).await);
     request(
         &third_client,

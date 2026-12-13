@@ -49,6 +49,11 @@ pub(crate) struct IdentityConfig {
     /// password although single sign-on is required. Every such sign-in is
     /// audited, and the server logs a warning at startup.
     pub sso_recovery: bool,
+    /// `CHECKGATE_ADMIN_BOOTSTRAP=allow` (M5-3): while exactly one workspace
+    /// administrator is enabled, that administrator may make another one
+    /// (or grant emergency access, or reactivate one) without a second
+    /// administrator's approval. Audited; warned about at startup.
+    pub admin_bootstrap: bool,
 }
 
 impl std::fmt::Debug for IdentityConfig {
@@ -69,6 +74,7 @@ impl std::fmt::Debug for IdentityConfig {
             .field("clock_skew", &self.clock_skew)
             .field("private_endpoint_issuers", &self.private_endpoint_issuers)
             .field("sso_recovery", &self.sso_recovery)
+            .field("admin_bootstrap", &self.admin_bootstrap)
             .finish()
     }
 }
@@ -206,6 +212,19 @@ impl IdentityConfig {
             }
         };
 
+        let admin_bootstrap = match lookup("CHECKGATE_ADMIN_BOOTSTRAP")
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => false,
+            Some("allow") => true,
+            Some(other) => {
+                return Err(format!(
+                    "CHECKGATE_ADMIN_BOOTSTRAP must be allow (or unset), got {other:?}"
+                ));
+            }
+        };
+
         Ok(Self {
             public_url,
             secret_key,
@@ -216,6 +235,7 @@ impl IdentityConfig {
             clock_skew: Duration::from_secs(clock_skew),
             private_endpoint_issuers,
             sso_recovery,
+            admin_bootstrap,
         })
     }
 }
@@ -234,6 +254,7 @@ impl IdentityConfig {
             clock_skew: Duration::ZERO,
             private_endpoint_issuers: Vec::new(),
             sso_recovery: false,
+            admin_bootstrap: false,
         }
     }
 }
@@ -375,6 +396,15 @@ mod tests {
         );
         for bad in ["true", "1", "yes", "password"] {
             assert!(cfg(&[("CHECKGATE_SSO_RECOVERY", bad)]).is_err(), "{bad}");
+        }
+        assert!(!cfg(&[]).unwrap().admin_bootstrap);
+        assert!(
+            cfg(&[("CHECKGATE_ADMIN_BOOTSTRAP", "allow")])
+                .unwrap()
+                .admin_bootstrap
+        );
+        for bad in ["true", "1", "yes", "Allow"] {
+            assert!(cfg(&[("CHECKGATE_ADMIN_BOOTSTRAP", bad)]).is_err(), "{bad}");
         }
         let c = cfg(&[(
             "OIDC_PRIVATE_ENDPOINT_ISSUERS",

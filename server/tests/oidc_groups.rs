@@ -628,11 +628,18 @@ async fn emergency_administrators_are_never_synchronized() {
     // The setup admin links the mock identity, has emergency access, and
     // signs in with mapped groups: nothing is written for them.
     let admin_id = w.user_id(ADMIN_EMAIL).await.unwrap();
-    sqlx::query("UPDATE users SET emergency_access = true WHERE id = $1")
-        .bind(admin_id)
-        .execute(&w.db)
+    // An approved grant (M5-3: the database refuses an unapproved one).
+    let mut tx = w.db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query("UPDATE users SET emergency_access = true WHERE id = $1")
+        .bind(admin_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     sqlx::query(
         "INSERT INTO user_identities (user_id, provider_id, issuer, subject) VALUES ($1, $2, $3, 'alice-sub')",
     )

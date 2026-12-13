@@ -319,6 +319,9 @@ async fn kanidm_end_to_end() {
         ("CHECKGATE_PUBLIC_URL", Some(PUBLIC_URL)),
         ("CHECKGATE_SECRET_KEY", Some(SECRET_KEY)),
         ("OIDC_EXTRA_CA_FILE", Some(k.ca_file.as_str())),
+        // M5-3: the single administrator gives itself emergency access
+        // before requiring single sign-on: the operator's bootstrap path.
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
     ];
     let server = Server::spawn(&db_url, &env.redis_url, &vars).await;
     let (_, sdk_key, env_id) = complete_setup(&server).await;

@@ -110,12 +110,7 @@ async fn rollback_keeps_disabled_accounts_out() {
     let Some(env) = test_env() else {
         return;
     };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     let old = [(SERVER_BIN, Some(old_bin.as_str()))];
@@ -241,9 +236,9 @@ async fn rollback_keeps_disabled_accounts_out() {
             .fetch_one(&mut *conn)
             .await
             .unwrap();
-    // 031–037 (035: single sign-on enforcement, M2; 036: roles, M3; 037:
-    // groups and provisioning, M4).
-    assert_eq!(still_applied, 7);
+    // Every 0.3.0 migration (031 and later) is still recorded: counted from
+    // the source tree, so a new migration never breaks this.
+    assert_eq!(still_applied, v030_migration_count());
     sqlx::raw_sql("SET checkgate.session_secret_rotated = 'yes'")
         .execute(&mut *conn)
         .await

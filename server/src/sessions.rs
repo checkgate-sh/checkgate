@@ -421,6 +421,7 @@ async fn lookup(
         name: row.get("name"),
         role: row.get("role"),
         session_id: Some(session_id),
+        principal: crate::auth::Principal::User,
     }))
 }
 

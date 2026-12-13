@@ -27,7 +27,10 @@ mod mock_idp;
 
 use std::time::{Duration, Instant};
 
-use common::{ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, complete_setup, request, test_env};
+use common::{
+    ADMIN_EMAIL, ADMIN_PASSWORD, SERVER_BIN, Server, baseline_server_bin, complete_setup, request,
+    test_env,
+};
 use mock_idp::{
     CLIENT_ID, CLIENT_SECRET, Key, MockIdp, PUBLIC_URL, Signing, browser, finish, sign_in,
 };
@@ -46,6 +49,11 @@ fn sso_env() -> Vec<(&'static str, Option<&'static str>)> {
         ("CHECKGATE_SECRET_KEY", Some(SECRET_KEY)),
         ("RATE_LIMIT_AUTH_PER_MINUTE", Some("10000")),
         ("RATE_LIMIT_API_PER_MINUTE", Some("100000")),
+        // M5-3: these tests start from a single administrator who gives
+        // emergency access (to themselves, or to the administrators they
+        // add): the operator's bootstrap path. Two-person grants are tested
+        // in credential_lifecycle.rs.
+        ("CHECKGATE_ADMIN_BOOTSTRAP", Some("allow")),
     ]
 }
 
@@ -227,6 +235,22 @@ fn rsa_signing(idp: &MockIdp) {
 
 /// Admin linked, provider verified, admin has emergency access: enforcement
 /// can be turned on.
+/// Emergency access as an approved two-person grant would give it (M5-3).
+async fn approved_emergency(w: &World, user: i64) {
+    let pool = db(w).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET emergency_access = true WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 async fn make_ready(w: &World) {
     link(&w.admin, &w.server).await;
     let preview = test_sign_in(&w.admin, w).await;
@@ -732,12 +756,33 @@ async fn enforcement_end_to_end() {
             .0,
         401
     );
+    // M5: a token refused once stays refused, even when the limit no longer
+    // applies (here: enforcement restarted now).
     sqlx::query("UPDATE sso_policy SET enforced_since = NOW()")
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(
         status(&pat, "GET", &w.server.url("/api/tokens"), None)
+            .await
+            .0,
+        401
+    );
+    // Inactivity, on a new token.
+    let fresh = common::bearer_client(
+        request(
+            &w.admin,
+            "POST",
+            &w.server.url("/api/tokens"),
+            Some(json!({ "name": "fresh", "scope": "read_only" })),
+            200,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        status(&fresh, "GET", &w.server.url("/api/tokens"), None)
             .await
             .0,
         200
@@ -747,7 +792,7 @@ async fn enforcement_end_to_end() {
         .await
         .unwrap();
     assert_eq!(
-        status(&pat, "GET", &w.server.url("/api/tokens"), None)
+        status(&fresh, "GET", &w.server.url("/api/tokens"), None)
             .await
             .0,
         401
@@ -991,14 +1036,9 @@ async fn enforcement_end_to_end() {
     // A second emergency admin; then the first may give it up, which ends
     // the first one's password session at once.
     let ada = create_user(&w, "ada@acme.test", "adapassword123", "admin").await;
-    request(
-        &w.admin,
-        "PUT",
-        &w.server.url(&format!("/api/users/{ada}/emergency-access")),
-        Some(json!({ "enabled": true })),
-        200,
-    )
-    .await;
+    // A second administrator's emergency access is a two-person grant (M5-3):
+    // approved directly here (credential_lifecycle.rs tests the approval).
+    approved_emergency(&w, ada).await;
     let ada_b = password_browser(&w.server, "ada@acme.test", "adapassword123").await;
     // Ada cannot be disabled or deleted while she... can: admin is still
     // emergency. Admin gives up emergency access instead.
@@ -1349,14 +1389,9 @@ async fn concurrent_policy_changes_on_two_instances() {
     // Two emergency administrators remove each other at the same time.
     let ada = create_user(&w, "ada@acme.test", "adapassword123", "admin").await;
     let admin_id = user_id(&w, ADMIN_EMAIL).await;
-    request(
-        &w.admin,
-        "PUT",
-        &w.server.url(&format!("/api/users/{ada}/emergency-access")),
-        Some(json!({ "enabled": true })),
-        200,
-    )
-    .await;
+    // A second administrator's emergency access is a two-person grant (M5-3):
+    // approved directly here (credential_lifecycle.rs tests the approval).
+    approved_emergency(&w, ada).await;
     set_mode(&w.admin, &w.server, "required").await;
     let ada_b = password_browser(&second, "ada@acme.test", "adapassword123").await;
     let off = json!({ "enabled": false });
@@ -1482,12 +1517,7 @@ async fn legacy_cookies_cannot_bypass_enforcement() {
     let Some(env) = test_env() else {
         return;
     };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     let db_url = env.fresh_database("cg_m2_legacy").await;
@@ -1582,4 +1612,57 @@ async fn legacy_cookies_cannot_bypass_enforcement() {
     .await
     .unwrap();
     assert_eq!(rows, 0);
+}
+
+/// M5 (decision M5-2): a personal access token the single sign-on policy
+/// refuses (here: its owner has not signed in through single sign-on for
+/// longer than the freshness limit) stays refused when the owner signs in
+/// again through the provider, even if it was never presented in between.
+/// The sign-in ends it before recording the new sign-in time.
+#[tokio::test]
+async fn a_new_sign_in_never_revives_a_refused_token() {
+    let Some(w) = world("cg_m5_signin_sweep", "", json!({})).await else {
+        return;
+    };
+    let pool = db(&w).await;
+    // The administrator links an identity (no sign-in time yet) and makes a
+    // token.
+    link(&w.admin, &w.server).await;
+    let token = request(
+        &w.admin,
+        "POST",
+        &w.server.url("/api/tokens"),
+        Some(json!({ "name": "stale", "scope": "read_only" })),
+        200,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Enforcement has been on for 60 days: the token is refused (freshness),
+    // but nobody presents it.
+    sqlx::query(
+        "UPDATE sso_policy SET mode = 'required', enforced_since = NOW() - interval '60 days', \
+                fresh_rule_since = NOW() - interval '60 days'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let landing = sign_in(&w.admin, &w.server.base, "mock").await;
+    assert_eq!(landing.location, "/flags", "{landing:?}");
+    let signed_in: bool = sqlx::query_scalar(
+        "SELECT bool_or(last_login_at > NOW() - interval '1 minute') FROM user_identities",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(signed_in, "the sign-in was recorded");
+    let (s, _) = status(
+        &common::bearer_client(&token),
+        "GET",
+        &w.server.url("/api/projects"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401, "the sign-in must not make the refused token fresh");
 }

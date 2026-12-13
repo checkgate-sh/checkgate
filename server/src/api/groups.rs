@@ -168,7 +168,10 @@ pub struct AccessGroup {
 
 #[derive(Serialize)]
 pub struct ProjectAccess {
+    /// A person's id, or a service account's (`service` set; M5).
     pub user_id: i64,
+    /// A service account, not a person (M5): its permissions are capped.
+    pub service: bool,
     pub name: String,
     pub email: String,
     pub disabled: bool,
@@ -1208,30 +1211,39 @@ async fn project_access_list(
         .await
         .map_err(bare)?;
     let rows = sqlx::query(concat!(
-        "SELECT u.id AS user_id, u.name, u.email, u.disabled_at IS NOT NULL AS disabled, \
+        "SELECT g.user_id, COALESCE(u.name, sa.name) AS name, \
+                COALESCE(u.email, 'svc-' || sa.id || '@service.checkgate.invalid') AS email, \
+                COALESCE(u.disabled_at, sa.disabled_at) IS NOT NULL AS disabled, \
+                sa.id IS NOT NULL AS service, \
                 g.group_id, grp.name AS group_name, r.id AS role_id, r.name AS role_name, \
                 r.builtin_key, r.permissions \
          FROM ",
         authz::effective_grants_sql!(),
-        " g JOIN users u ON u.id = g.user_id \
+        " g LEFT JOIN users u ON u.id = g.user_id \
+         LEFT JOIN service_accounts sa ON sa.id = g.user_id AND u.id IS NULL \
          JOIN roles r ON r.id = g.role_id \
          LEFT JOIN groups grp ON grp.id = g.group_id \
-         WHERE g.project_id = $1::uuid \
-         ORDER BY u.name, u.id, g.group_id NULLS FIRST LIMIT $2"
+         WHERE g.project_id = $1::uuid AND (u.id IS NOT NULL OR sa.id IS NOT NULL) \
+         ORDER BY 2, g.user_id, g.group_id NULLS FIRST LIMIT $2"
     ))
     .bind(&project_id)
     .bind(ACCESS_ROWS_MAX)
     .fetch_all(&state.db)
     .await
     .map_err(internal("Failed to list effective access"))?;
-    let mut people: BTreeMap<i64, (String, String, bool)> = BTreeMap::new();
+    let mut people: BTreeMap<i64, (String, String, bool, bool)> = BTreeMap::new();
     let grants = rows
         .iter()
         .map(|r| {
             let user_id: i64 = r.get("user_id");
-            people
-                .entry(user_id)
-                .or_insert_with(|| (r.get("name"), r.get("email"), r.get("disabled")));
+            people.entry(user_id).or_insert_with(|| {
+                (
+                    r.get("name"),
+                    r.get("email"),
+                    r.get("disabled"),
+                    r.get("service"),
+                )
+            });
             // Keyed by (name, id) so the listing stays in name order.
             let name: String = r.get("name");
             grant_row(r, (name, user_id))
@@ -1241,15 +1253,16 @@ async fn project_access_list(
         fold_access(grants)
             .into_iter()
             .filter_map(|((_, user_id), direct, groups, permissions)| {
-                let (name, email, disabled) = people.remove(&user_id)?;
+                let (name, email, disabled, service) = people.remove(&user_id)?;
                 Some(ProjectAccess {
                     user_id,
+                    service,
                     name,
                     email,
                     disabled,
                     direct,
                     groups,
-                    permissions: project_permission_ids(permissions),
+                    permissions: project_permission_ids(authz::for_principal(permissions, service)),
                 })
             })
             .collect(),

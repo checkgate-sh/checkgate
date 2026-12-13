@@ -141,8 +141,12 @@ object: the `status.proposal` write before proposing is a Kubernetes optimistic
 concurrency check, so only the replica holding the latest object version
 proposes.
 
-A dedicated Checkgate user for the operator's token is still recommended: it
-makes the operator's requests easy to tell apart for reviewers.
+A dedicated identity for the operator's token is still recommended: it makes
+the operator's requests easy to tell apart for reviewers. With Checkgate 0.3.0
+or later, use a **service account** (Workspace → Service accounts) with a
+`read_write` token: it is not a person, never approves, and its token always
+expires (rotate it before then, with a grace period so the Secret can be
+updated).
 
 ## Spec reference
 

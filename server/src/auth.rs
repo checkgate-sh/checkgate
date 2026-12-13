@@ -28,9 +28,31 @@ pub(crate) struct SessionClaims {
     pub role: String,
     /// `user_sessions.id` of the dashboard session; `None` for a token.
     pub session_id: Option<i64>,
+    /// A person or a service account (M5). For a service account,
+    /// `user_id` is the service account's id (never a person's: both come
+    /// from one sequence), `role` is [`SERVICE_ROLE`] (never a workspace
+    /// admin) and `email` a reserved display address.
+    pub principal: Principal,
 }
 
+/// Who authenticated: a person (session or personal access token) or a
+/// service account (service token, M5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Principal {
+    User,
+    Service,
+}
+
+/// `SessionClaims::role` of a service account: not a workspace role, so it
+/// reads as a workspace member and never as an admin.
+pub(crate) const SERVICE_ROLE: &str = "service";
+
 impl SessionClaims {
+    /// Whether the caller is a service account.
+    pub(crate) fn is_service(&self) -> bool {
+        self.principal == Principal::Service
+    }
+
     /// The caller as the actor of a change, for attribution.
     pub(crate) fn actor(&self) -> Actor<'_> {
         Actor {
@@ -71,6 +93,10 @@ pub(crate) struct PatIdentity {
     /// When the token expires; `None` for a token that never does. A token
     /// created with this one may not outlive it.
     pub expires_at: Option<time::OffsetDateTime>,
+    /// A person's personal access token (`personal_access_tokens.id`) or a
+    /// service account's token (`service_account_tokens.id`, M5). The two
+    /// id spaces overlap: always compare the kind too.
+    pub kind: Principal,
 }
 
 /// Token scope: reads only.
@@ -161,6 +187,71 @@ fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// that the server generates start with `sk_live_`.
 pub(crate) const PAT_PREFIX: &str = "pat_";
 
+/// Every service-account token starts with this (`api::service_accounts`,
+/// M5). Distinct from [`PAT_PREFIX`] and SDK keys, recognised by secret
+/// scanners, and stored in a table no release before 0.3.0 reads.
+pub(crate) const SERVICE_TOKEN_PREFIX: &str = "cgs_";
+
+/// The personal-access-token rules of single sign-on enforcement (M2,
+/// decision D-10, reconciled in M5 as decision M5-2), as one SQL condition
+/// over `pat` (the token), `u` (its owner) and `p` (`sso_policy`, joined only
+/// while `mode = 'required'`, so NULL otherwise). True when the token passes:
+///
+/// - used (or created) within `pat_idle_days`;
+/// - younger than `pat_max_days` (counted from `enforced_since` for tokens
+///   created before it);
+/// - its owner signed in through single sign-on within `sso_fresh_days`,
+///   counted from the latest of that sign-in, `enforced_since` and
+///   `fresh_rule_since` (so no token stops working the moment the rule
+///   applies). Emergency administrators sign in with a password by design
+///   and are exempt from this one.
+///
+/// A token that fails it is refused for good ([`EXPIRE_REFUSED_TOKENS_SQL`]):
+/// relaxing the policy, turning enforcement off or signing in again never
+/// makes it valid again.
+macro_rules! pat_policy_ok_sql {
+    () => {
+        "(p.mode IS NULL OR ( \
+            COALESCE(pat.last_used_at, pat.created_at) \
+                > NOW() - make_interval(days => p.pat_idle_days) \
+            AND GREATEST(pat.created_at, COALESCE(p.enforced_since, pat.created_at)) \
+                + make_interval(days => p.pat_max_days) > NOW() \
+            AND (u.emergency_access OR GREATEST( \
+                    (SELECT max(i.last_login_at) FROM user_identities i WHERE i.user_id = u.id), \
+                    p.enforced_since, p.fresh_rule_since) \
+                + make_interval(days => p.sso_fresh_days) > NOW())))"
+    };
+}
+pub(crate) use pat_policy_ok_sql;
+
+/// Gives every live personal access token that fails
+/// [`pat_policy_ok_sql`] an expiry of now, so it stays refused whatever
+/// changes next. `$1` = one account's id, or NULL for every account. Run
+/// before the policy changes (under its row lock) and before a single
+/// sign-on sign-in records the new sign-in time.
+pub(crate) const EXPIRE_REFUSED_TOKENS_SQL: &str = concat!(
+    "UPDATE personal_access_tokens AS t SET expires_at = NOW() \
+     FROM personal_access_tokens pat \
+     JOIN users u ON u.id = pat.user_id \
+     JOIN sso_policy p ON p.mode = 'required' \
+     WHERE t.id = pat.id AND ($1::bigint IS NULL OR pat.user_id = $1) \
+       AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) \
+       AND NOT ",
+    pat_policy_ok_sql!()
+);
+
+/// Runs [`EXPIRE_REFUSED_TOKENS_SQL`]; returns how many tokens it ended.
+pub(crate) async fn expire_refused_tokens(
+    conn: &mut sqlx::PgConnection,
+    user_id: Option<i64>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(EXPIRE_REFUSED_TOKENS_SQL)
+        .bind(user_id)
+        .execute(conn)
+        .await?
+        .rows_affected())
+}
+
 /// `personal_access_tokens.last_used_at` is written at most this often per
 /// token (it used to be written on every request, S-17).
 const PAT_TOUCH_INTERVAL_SECS: i64 = 300;
@@ -175,27 +266,23 @@ pub(crate) fn hash_token(token: &str) -> String {
 /// account — a normal "not a PAT" outcome, not an error. Returns `Err` only
 /// on genuine DB failure.
 ///
-/// While single sign-on is required (M2, decision D-10), a token is also
-/// refused (fail closed) once it is older than `sso_policy.pat_max_days`
-/// (counted from when enforcement was turned on for tokens created before
-/// it, so a token that never expires gets a 90-day transition), or unused
-/// for `pat_idle_days`. The check is in the same indexed query, joined to the
-/// one-row policy table: no extra round trip.
+/// While single sign-on is required, the token must also pass
+/// [`pat_policy_ok_sql`] (age, inactivity, single sign-on freshness), read
+/// in the same indexed query joined to the one-row policy table: no extra
+/// round trip. A token that fails it is given an expiry of now (one write,
+/// once), so it stays refused if the policy is relaxed later.
 async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentity>, ()> {
     let hash = hash_token(token);
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         "SELECT pat.id, pat.scope, pat.expires_at, pat.last_used_at, \
-                u.id AS user_id, u.email, u.name, u.role \
+                u.id AS user_id, u.email, u.name, u.role, ",
+        pat_policy_ok_sql!(),
+        " AS policy_ok \
          FROM personal_access_tokens pat JOIN users u ON u.id = pat.user_id \
          LEFT JOIN sso_policy p ON p.mode = 'required' \
          WHERE pat.token_hash = $1 AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) \
-           AND u.disabled_at IS NULL \
-           AND (p.mode IS NULL OR ( \
-                COALESCE(pat.last_used_at, pat.created_at) \
-                    > NOW() - make_interval(days => p.pat_idle_days) \
-            AND GREATEST(pat.created_at, COALESCE(p.enforced_since, pat.created_at)) \
-                    + make_interval(days => p.pat_max_days) > NOW()))",
-    )
+           AND u.disabled_at IS NULL"
+    ))
     .bind(&hash)
     .fetch_optional(db)
     .await
@@ -208,11 +295,24 @@ async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentit
     };
 
     let id: i64 = row.get("id");
+    if !row.get::<bool, _>("policy_ok") {
+        // Refused by the sign-in policy: make it permanent. Best effort: the
+        // request is refused either way, and the next policy change or
+        // sign-in of the owner ends it too.
+        if let Err(e) = sqlx::query(
+            "UPDATE personal_access_tokens SET expires_at = NOW() \
+             WHERE id = $1 AND (expires_at IS NULL OR expires_at > NOW())",
+        )
+        .bind(id)
+        .execute(db)
+        .await
+        {
+            debug!(error = %e, token_id = id, "Could not record a refused token");
+        }
+        return Ok(None);
+    }
     let last_used: Option<time::OffsetDateTime> = row.get("last_used_at");
-    let stale = time::OffsetDateTime::now_utc()
-        .checked_sub(time::Duration::seconds(PAT_TOUCH_INTERVAL_SECS))
-        .is_none_or(|limit| last_used.is_none_or(|t| t < limit));
-    if stale {
+    if is_stale(last_used) {
         // Best effort: a failed timestamp update must never block the request.
         if let Err(e) = sqlx::query(
             "UPDATE personal_access_tokens SET last_used_at = NOW() \
@@ -236,9 +336,77 @@ async fn resolve_pat(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentit
             name: row.get("name"),
             role: row.get("role"),
             session_id: None,
+            principal: Principal::User,
         },
         scope: row.get("scope"),
         expires_at: row.get("expires_at"),
+        kind: Principal::User,
+    }))
+}
+
+/// Whether `last_used` is older than [`PAT_TOUCH_INTERVAL_SECS`] (or unset).
+fn is_stale(last_used: Option<time::OffsetDateTime>) -> bool {
+    time::OffsetDateTime::now_utc()
+        .checked_sub(time::Duration::seconds(PAT_TOUCH_INTERVAL_SECS))
+        .is_none_or(|limit| last_used.is_none_or(|t| t < limit))
+}
+
+/// The reserved display address of a service account in audit snapshots
+/// and payloads (`.invalid`, RFC 2606: never mail, never a sign-in).
+pub(crate) fn service_display(id: i64) -> String {
+    format!("svc-{id}@service.checkgate.invalid")
+}
+
+/// Looks up a `cgs_` bearer token (M5): a live (unexpired) token of an
+/// enabled service account. One indexed query; `last_used_at` is written at
+/// most every [`PAT_TOUCH_INTERVAL_SECS`]. The single sign-on policy never
+/// applies (service accounts have no SSO identity, decision M5-2).
+async fn resolve_service_token(db: &sqlx::PgPool, token: &str) -> Result<Option<PatIdentity>, ()> {
+    let hash = Sha256::digest(token.as_bytes());
+    let row = sqlx::query(
+        "SELECT t.id, t.scope, t.expires_at, t.last_used_at, sa.id AS account_id, sa.name \
+         FROM service_account_tokens t \
+         JOIN service_accounts sa ON sa.id = t.service_account_id \
+         WHERE t.token_hash = $1 AND t.expires_at > NOW() AND sa.disabled_at IS NULL",
+    )
+    .bind(hash.as_slice())
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        warn!(error = %e, "DB error resolving service-account token");
+    })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: i64 = row.get("id");
+    // Best effort, like personal access tokens: never blocks the request.
+    if is_stale(row.get("last_used_at"))
+        && let Err(e) = sqlx::query(
+            "UPDATE service_account_tokens SET last_used_at = NOW() \
+             WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - $2 * interval '1 second')",
+        )
+        .bind(id)
+        .bind(PAT_TOUCH_INTERVAL_SECS)
+        .execute(db)
+        .await
+    {
+        debug!(error = %e, token_id = id, "Could not record service token use");
+    }
+    let account_id: i64 = row.get("account_id");
+    Ok(Some(PatIdentity {
+        id,
+        claims: SessionClaims {
+            user_id: account_id,
+            expires_at: i64::MAX,
+            email: service_display(account_id),
+            name: row.get("name"),
+            role: SERVICE_ROLE.to_string(),
+            session_id: None,
+            principal: Principal::Service,
+        },
+        scope: row.get("scope"),
+        expires_at: Some(row.get("expires_at")),
+        kind: Principal::Service,
     }))
 }
 
@@ -289,24 +457,55 @@ pub(crate) fn get_session_claims(ctx: &AuthContext) -> Option<SessionClaims> {
 }
 
 /// The personal access token that authenticated this request, when it was one
-/// (a session cookie takes priority, as in [`get_session_claims`]).
+/// (a session cookie takes priority, as in [`get_session_claims`]). Never a
+/// service-account token: see [`token`].
 pub(crate) fn pat_id(ctx: &AuthContext) -> Option<i64> {
+    token(ctx).and_then(|(kind, id)| (kind == Principal::User).then_some(id))
+}
+
+/// The token (personal or service account) that authenticated this request,
+/// with its kind: the two tables' ids overlap.
+pub(crate) fn token(ctx: &AuthContext) -> Option<(Principal, i64)> {
     if ctx.session.is_some() {
         return None;
     }
-    ctx.pat.as_ref().map(|p| p.id)
+    ctx.pat.as_ref().map(|p| (p.kind, p.id))
 }
 
 /// The credential that authenticated this request, for audit events:
-/// `("session", session id)`, `("pat", token id)` or `("sdk_key", None)`.
+/// `("session", session id)`, `("pat", token id)`, `("service_token", token
+/// id)` or `("sdk_key", None)`.
 pub(crate) fn credential(ctx: &AuthContext) -> (&'static str, Option<i64>) {
     if let Some(session) = &ctx.session {
         return ("session", session.session_id);
     }
     if let Some(pat) = &ctx.pat {
-        return ("pat", Some(pat.id));
+        return match pat.kind {
+            Principal::User => ("pat", Some(pat.id)),
+            Principal::Service => ("service_token", Some(pat.id)),
+        };
     }
     ("sdk_key", None)
+}
+
+/// Whether a service account authenticated this request (M5).
+pub(crate) fn is_service(ctx: &AuthContext) -> bool {
+    ctx.session.is_none()
+        && ctx
+            .pat
+            .as_ref()
+            .is_some_and(|p| p.kind == Principal::Service)
+}
+
+/// `403` for a service account: for routes that belong to people only (own
+/// tokens, My account, approvals). Workspace-admin routes refuse service
+/// accounts already (never an admin).
+pub(crate) fn refuse_service(ctx: &AuthContext) -> Result<(), StatusCode> {
+    if is_service(ctx) {
+        warn!("Refused: a service account cannot use this route");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
 /// The dashboard session behind this request, when a session (not a token)
@@ -433,8 +632,33 @@ pub async fn require_auth(
         return Ok(next.run(req).await);
     }
 
+    // A service-account token is looked up among service tokens only, and
+    // never falls back to an SDK key (not even the operator's `SDK_KEY`):
+    // an unknown or ended one is a plain 401.
+    if let Some(token) =
+        extract_bearer(req.headers()).filter(|t| t.starts_with(SERVICE_TOKEN_PREFIX))
+    {
+        let identity = resolve_service_token(&state.db, token)
+            .await
+            .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
+        let Some(identity) = identity else {
+            warn!(
+                method = %req.method(),
+                path = %req.uri().path(),
+                "Rejected request: invalid or ended service-account token"
+            );
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        req.extensions_mut().insert(identity);
+        return Ok(next.run(req).await);
+    }
+
     let query = req.uri().query().unwrap_or("");
-    if let Some(key) = extract_sdk_key(req.headers(), query) {
+    // A `cgs_` value is never an SDK key, not even the operator's `SDK_KEY`
+    // (in the query, where the bearer branch above does not look).
+    if let Some(key) =
+        extract_sdk_key(req.headers(), query).filter(|k| !k.starts_with(SERVICE_TOKEN_PREFIX))
+    {
         // Database validation makes creation and revocation effective on every
         // replica. Generated SDK keys never start with `pat_`, so such a value
         // can only be the operator's `SDK_KEY`.
@@ -513,6 +737,29 @@ pub(crate) fn has_csrf_header(headers: &axum::http::HeaderMap) -> bool {
         .get("X-Checkgate-Request")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.is_empty())
+}
+
+/// Routes for people only (own personal access tokens, My account): a
+/// service account is refused (`403`), so it can neither mint a personal
+/// access token nor reach account settings. Layered inside `require_auth`.
+pub async fn require_person(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if req
+        .extensions()
+        .get::<PatIdentity>()
+        .is_some_and(|p| p.kind == Principal::Service)
+        && req.extensions().get::<SessionClaims>().is_none()
+    {
+        warn!(
+            method = %req.method(),
+            path = %req.uri().path(),
+            "Rejected a service account on a route for people"
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
 }
 
 /// Workspace-admin routes (users, single sign-on, webhooks, integrations):
@@ -696,9 +943,11 @@ mod tests {
                 name: "Owner".into(),
                 role: "admin".into(),
                 session_id: None,
+                principal: Principal::User,
             },
             scope: scope.into(),
             expires_at: None,
+            kind: Principal::User,
         });
         req
     }

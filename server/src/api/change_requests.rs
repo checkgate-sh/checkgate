@@ -193,12 +193,15 @@ fn may_review(requested_by_user_id: Option<i64>, requested_by: &str, reviewer: A
 /// Who may approve or reject: holders of [`Permission::ChangeApprove`],
 /// and in a protected environment also [`Permission::FlagWriteProtected`]
 /// (approving applies the change). A `propose` token never reaches these
-/// routes (`require_project_write`).
+/// routes (`require_project_write`). A service account never reviews (M5):
+/// refused here, whatever its role (its permissions never include
+/// `change.approve` either, `authz::SERVICE_CEILING`).
 async fn review_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
     env_id: &str,
 ) -> Result<EnvAccess, StatusCode> {
+    crate::auth::refuse_service(jar)?;
     let access = authz::env_access(db, jar, env_id, Permission::ChangeApprove).await?;
     require_review(&access, access.protected)?;
     Ok(access)

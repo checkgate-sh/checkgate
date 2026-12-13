@@ -1161,6 +1161,11 @@ async fn sign_in(c: &Ctx<'_>) -> Result<Done, Failure> {
     )
     .await
     .map_err(start_failure)?;
+    // M5-2: a token the sign-in policy already refuses stays refused; this
+    // sign-in does not make it fresh again.
+    crate::auth::expire_refused_tokens(&mut tx, Some(user_id))
+        .await
+        .map_err(|e| db_failure(&e))?;
     if let Some(identity_id) = identity_id {
         sqlx::query("UPDATE user_identities SET last_login_at = NOW() WHERE id = $1")
             .bind(identity_id)
@@ -1670,6 +1675,11 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
     )
     .await
     .map_err(start_failure)?;
+    // M5-2: a token the sign-in policy already refuses stays refused; this
+    // sign-in does not make it fresh again.
+    crate::auth::expire_refused_tokens(&mut tx, Some(user_id))
+        .await
+        .map_err(|e| db_failure(&e))?;
     sqlx::query(
         "UPDATE user_identities SET last_login_at = NOW() WHERE issuer = $1 AND subject = $2",
     )

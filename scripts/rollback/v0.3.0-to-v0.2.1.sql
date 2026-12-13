@@ -60,6 +60,23 @@
 --     provider mappings stay. Pending scheduled changes whose author may
 --     write only through a group are parked like the other held changes
 --     (0.2.1 would run them with nobody allowed to make them).
+--   * Service accounts (M5). 0.2.1 has none and never reads their tables,
+--     so their 'cgs_' tokens are refused there (401) and their project roles
+--     give nothing. They are not left in place either: starting 0.3.0 again
+--     must not bring back a token an administrator could not revoke while
+--     0.2.1 ran, or a role nobody could review. Every service-account token
+--     is deleted (an administrator issues new ones), and every
+--     service-account role is moved to rollback_parked_service_account_grants
+--     (an administrator gives it again). The accounts themselves stay.
+--   * Personal access token limits under single sign-on (M5 adds the
+--     sign-in freshness rule): a token the policy already refuses gets an
+--     expiry in the past first, so 0.2.1 refuses it too.
+--   * Two-person administrator grants (M5). 0.2.1 has no approvals: the
+--     database guard (trigger users_admin_grant_guard) is dropped, so 0.2.1
+--     can create and promote administrators again. Pending requests stay,
+--     unused. users.privileged_since stays maintained (its trigger is kept),
+--     so approver tenure stays correct after a re-upgrade, which also puts
+--     the guard back.
 --   * Protected environments (M3). 0.2.1 cannot protect an environment:
 --     anyone who may change flags can change them everywhere. While any
 --     environment is protected, this script refuses to run unless you
@@ -132,6 +149,27 @@ BEGIN
                 MESSAGE = 'Rollback stopped: single sign-on is required in this workspace, and 0.2.1 cannot enforce it.',
                 HINT = 'After the rollback everybody can sign in with a password. To accept that, run this script '
                        'after "SET checkgate.sso_enforcement_dropped = ''yes''" in the same session.';
+        END IF;
+        -- Refused by the policy now (age, inactivity, or, since M5, the
+        -- single sign-on freshness rule): stays refused.
+        IF EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'sso_policy' AND column_name = 'sso_fresh_days') THEN
+            UPDATE personal_access_tokens AS t SET expires_at = NOW()
+              FROM personal_access_tokens pat
+              JOIN users u ON u.id = pat.user_id
+              JOIN sso_policy p ON p.mode = 'required'
+             WHERE t.id = pat.id
+               AND (pat.expires_at IS NULL OR pat.expires_at > NOW())
+               AND NOT (COALESCE(pat.last_used_at, pat.created_at)
+                            > NOW() - make_interval(days => p.pat_idle_days)
+                        AND GREATEST(pat.created_at, COALESCE(p.enforced_since, pat.created_at))
+                            + make_interval(days => p.pat_max_days) > NOW()
+                        AND (u.emergency_access OR GREATEST(
+                                (SELECT max(i.last_login_at) FROM user_identities i
+                                  WHERE i.user_id = u.id),
+                                p.enforced_since, p.fresh_rule_since)
+                             + make_interval(days => p.sso_fresh_days) > NOW()));
         END IF;
         UPDATE personal_access_tokens t
            SET expires_at = LEAST(
@@ -290,8 +328,54 @@ BEGIN
         parked_grants, external_members;
 END $$;
 
-DELETE FROM _sqlx_migrations
- WHERE version IN (20261211000031, 20261212000032, 20261212000033, 20261213000034,
-                   20261214000035, 20261215000036, 20261216000037);
+DO $$
+DECLARE
+    tokens bigint := 0;
+    parked bigint := 0;
+BEGIN
+    IF to_regclass('public.service_account_tokens') IS NULL THEN
+        RETURN;  -- 0.3.0 before M5
+    END IF;
+    -- Every service-account token goes, whatever the state: 0.2.1 cannot
+    -- use them, and none may come back after a re-upgrade.
+    DELETE FROM service_account_tokens;
+    GET DIAGNOSTICS tokens = ROW_COUNT;
+    CREATE TABLE IF NOT EXISTS rollback_parked_service_account_grants (
+        service_account_id   BIGINT      NOT NULL,
+        service_account_name TEXT        NOT NULL,
+        project_id           UUID        NOT NULL,
+        role_id              BIGINT      NOT NULL,
+        role_name            TEXT        NOT NULL,
+        parked_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (service_account_id, project_id)
+    );
+    WITH moved AS (
+        DELETE FROM service_account_project_roles s
+         USING service_accounts sa, roles r
+         WHERE sa.id = s.service_account_id AND r.id = s.role_id
+        RETURNING s.service_account_id, sa.name AS service_account_name, s.project_id,
+                  s.role_id, r.name AS role_name
+    )
+    INSERT INTO rollback_parked_service_account_grants
+           (service_account_id, service_account_name, project_id, role_id, role_name)
+    SELECT service_account_id, service_account_name, project_id, role_id, role_name FROM moved
+    ON CONFLICT (service_account_id, project_id) DO UPDATE
+        SET role_id = EXCLUDED.role_id, role_name = EXCLUDED.role_name,
+            service_account_name = EXCLUDED.service_account_name, parked_at = NOW();
+    GET DIAGNOSTICS parked = ROW_COUNT;
+    DROP TRIGGER IF EXISTS users_admin_grant_guard ON users;
+    DROP FUNCTION IF EXISTS users_admin_grant_guard();
+    -- Administrators made while 0.2.1 runs had no second administrator: a
+    -- re-upgrade restarts their tenure (migration 038).
+    INSERT INTO settings (key, value)
+    VALUES ('rollback_ran_at', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+    ON CONFLICT (key) DO NOTHING;
+    RAISE NOTICE 'Service-account tokens deleted: %. Service-account roles moved to rollback_parked_service_account_grants: %. Two-person administrator grants are not enforced by 0.2.1.',
+        tokens, parked;
+END $$;
+
+-- Every migration of the 0.3.0 line (031 and later), whatever how many this
+-- release has: 0.2.1 refuses to start while any of them is recorded.
+DELETE FROM _sqlx_migrations WHERE version >= 20261211000031;
 
 COMMIT;

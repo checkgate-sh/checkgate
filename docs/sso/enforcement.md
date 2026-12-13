@@ -49,15 +49,28 @@ While single sign-on is required:
   (renew it before then).
 - A token unused for the **inactivity limit** (30 days by default) stops
   working.
+- A token stops working once its owner has not **signed in through single
+  sign-on** for the **sign-in limit** (30 days by default, 1–90). It is
+  counted from the owner's last single sign-on sign-in, or from when this rule
+  started applying if that is later, so no token stops working the moment
+  you turn enforcement on or upgrade. Emergency administrators, who sign in
+  with a password by design, are not subject to it. <Since v="0.3.0" />
 - A token created by another token can never outlive it.
 - Expired and inactive tokens fail closed (HTTP 401).
+- **A token refused once stays refused.** Relaxing a limit, turning
+  enforcement off, or the owner signing in again never makes it work again:
+  Checkgate ends it for good the first time it is refused, and again for
+  every token the policy refuses whenever you change the policy.
+- [Service-account](/guide/service-accounts) tokens are not subject to these
+  rules: they always expire within a year and are managed by administrators.
 
 ::: warning Turning someone off at the provider is not immediate
-Checkgate does not hear from your provider when someone leaves. Their tokens
-keep working until they expire or go unused for the inactivity limit, and an
-open session lasts until it expires (8 hours by default). **Disable the
-account in Checkgate** (Users) to stop all of its sessions and tokens at once.
-Checkgate does not offer SCIM deprovisioning.
+Checkgate does not hear from your provider when someone leaves. Their
+personal access tokens keep working until they expire, go unused for the
+inactivity limit, or reach the sign-in limit, and an open session lasts until
+it expires (8 hours by default). **Disable the account in Checkgate** (Users)
+to stop all of its sessions and tokens at once, or revoke their tokens (Users
+→ access). Checkgate does not offer SCIM deprovisioning.
 :::
 
 ## Emergency administrators
@@ -69,6 +82,14 @@ needed. Checkgate refuses to remove emergency access from, disable, or delete
 the **last** usable emergency administrator while single sign-on is required.
 It also refuses to turn off or delete the last verified provider, or change
 what decides identity on it, while enforcement is on.
+
+Giving emergency access needs a **second administrator's approval**
+<Since v="0.3.0" /> (see [Roles and permissions](/guide/roles-and-permissions)).
+In a workspace with a single administrator, nobody can approve: the server
+operator starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, the
+administrator gives themselves emergency access (or adds a second
+administrator), and the operator removes the variable. Requiring single
+sign-on needs a usable emergency administrator, so plan this step first.
 
 ## Sensitive changes need a recent sign-in
 

@@ -16,6 +16,7 @@ pub mod projects;
 pub mod roles;
 pub mod scheduled;
 pub mod segments;
+pub mod service_accounts;
 pub mod session;
 pub mod tokens;
 pub mod users;
@@ -151,6 +152,7 @@ pub fn read_router() -> Router<AppState> {
         .merge(playground::read_router())
         .merge(roles::read_router())
         .merge(groups::read_router())
+        .merge(service_accounts::read_router())
         .route("/identity-providers", get(crate::identity::admin::list))
         .route(
             "/identity-providers/presets",
@@ -169,13 +171,19 @@ pub fn read_router() -> Router<AppState> {
             "/sso-recovery-requests",
             get(crate::identity::policy::list_recovery_requests),
         )
+        .route(
+            "/admin-grant-requests",
+            get(crate::identity::admin_grants::list),
+        )
 }
 
 /// Self-service write routes — any authenticated user, no elevated role
 /// required. Handlers enforce their own "self only" scoping (e.g. a user
 /// managing their own personal access tokens).
 pub fn self_service_router() -> Router<AppState> {
-    tokens::self_service_router().merge(account::router())
+    tokens::self_service_router()
+        .merge(account::router())
+        .route_layer(axum::middleware::from_fn(crate::auth::require_person))
 }
 
 /// SDK ingest routes — authorized per environment inside the handlers.
@@ -210,6 +218,8 @@ pub fn admin_write_router() -> Router<AppState> {
     users::write_router()
         .merge(roles::write_router())
         .merge(groups::admin_write_router())
+        .merge(service_accounts::admin_write_router())
+        .merge(tokens::admin_write_router())
         .route("/identity-providers", post(crate::identity::admin::create))
         .route(
             "/identity-providers/{id}",
@@ -251,6 +261,14 @@ pub fn admin_write_router() -> Router<AppState> {
         .route(
             "/sso-recovery-requests/{id}/reject",
             post(crate::identity::policy::reject_recovery),
+        )
+        .route(
+            "/admin-grant-requests/{id}/approve",
+            post(crate::identity::admin_grants::approve),
+        )
+        .route(
+            "/admin-grant-requests/{id}/reject",
+            post(crate::identity::admin_grants::reject),
         )
 }
 

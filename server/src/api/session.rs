@@ -998,6 +998,16 @@ pub async fn setup_complete(
     // A row for this email may predate password auth (migration
     // 20260416000004 left such rows without a password); setup may claim it.
     // An account that already has a password is never overwritten.
+    // First-run setup is the one administrator grant without a second
+    // administrator (there is none yet): marked approved for the database
+    // guard (migration 038, M5-3), for this transaction only.
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *db_tx)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to mark the setup grant");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let row = sqlx::query(
         "INSERT INTO users (name, email, role, password_hash) VALUES ($1, $2, 'admin', $3) \
          ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name, role = 'admin', \

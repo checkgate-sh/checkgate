@@ -16,6 +16,7 @@ use sqlx::Row;
 use tracing::{error, info, warn};
 
 use super::session::hash_password;
+use crate::identity::admin_grants::{self, Filed, GrantKind};
 
 /// Formats a timestamp as RFC 3339 for JSON responses. `OffsetDateTime`'s
 /// `Display`/`to_string()` uses a proprietary space-separated, triple-colon-offset
@@ -140,6 +141,11 @@ pub async fn create_user(
     }
 
     let password_hash = hash_password(&req.password).await?;
+    // M5-3: an administrator is created as a member, with a request that a
+    // second administrator approves (or the operator's bootstrap path).
+    let wants_admin = role == "admin";
+    let recent = wants_admin && admin_grants::is_recent_session(&state, &ctx).await;
+    let stored_role = if wants_admin { "viewer" } else { role.as_str() };
 
     let mut tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
@@ -151,7 +157,7 @@ pub async fn create_user(
     )
     .bind(&name)
     .bind(&email)
-    .bind(&role)
+    .bind(stored_role)
     .bind(&password_hash)
     .fetch_one(&mut *tx)
     .await
@@ -190,7 +196,7 @@ pub async fn create_user(
             client: &client,
             target_type: Some("user"),
             target_id: Some(id.to_string()),
-            details: Some(json!({ "role": role })),
+            details: Some(json!({ "role": stored_role, "requested_role": role })),
         },
     )
     .await
@@ -198,14 +204,39 @@ pub async fn create_user(
         error!(error = %e, "Failed to audit user creation");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    let filed = if wants_admin {
+        let kind = GrantKind::Promote;
+        let filed = match admin_grants::file(&mut tx, &state, &claims, id, kind, recent).await {
+            Ok(f) => f,
+            // Nothing is created: the transaction rolls back.
+            Err(refusal) => return Ok(refusal.into_response()),
+        };
+        let actor = audit::Actor::from_ctx(&ctx, &claims);
+        if let Err(refusal) =
+            admin_grants::audit_filed(&mut tx, &actor, &client, id, kind, &filed).await
+        {
+            return Ok(refusal.into_response());
+        }
+        Some(filed)
+    } else {
+        None
+    };
     tx.commit().await.map_err(|e| {
         error!(error = %e, "Failed to commit user creation");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    info!(user_id = id, role = %role, "User created");
-
-    Ok(Json(UserInfo {
+    let (status, role, request) = match &filed {
+        None => (StatusCode::OK, role, None),
+        Some(f @ Filed::Requested(_)) => (
+            StatusCode::ACCEPTED,
+            stored_role.to_string(),
+            Some(f.request_json(GrantKind::Promote)),
+        ),
+        Some(Filed::Bootstrapped(_)) => (StatusCode::OK, role, None),
+    };
+    info!(user_id = id, role = %role, pending_admin = request.is_some(), "User created");
+    let user = UserInfo {
         id,
         name,
         email,
@@ -215,8 +246,17 @@ pub async fn create_user(
         active_sessions: 0,
         emergency_access: false,
         sso_identities: 0,
+    };
+    Ok(match request {
+        None => (status, Json(user)).into_response(),
+        Some(request) => {
+            let mut body = serde_json::to_value(&user).unwrap_or_default();
+            if let Some(map) = body.as_object_mut() {
+                map.insert("admin_grant_request".into(), request);
+            }
+            (status, Json(body)).into_response()
+        }
     })
-    .into_response())
 }
 
 pub async fn delete_user(
@@ -326,7 +366,7 @@ pub async fn update_user_role(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(req): Json<UpdateUserRoleRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let fail = |status: StatusCode, msg: &str, code: &str| {
         (status, Json(json!({ "error": msg, "code": code })))
     };
@@ -389,7 +429,42 @@ pub async fn update_user_role(
     let before: String = row.get("role");
     let disabled: bool = row.get("disabled");
     if before == role {
-        return Ok(Json(json!({ "id": id, "role": role })));
+        return Ok((StatusCode::OK, Json(json!({ "id": id, "role": role }))));
+    }
+    // M5-3: becoming a workspace administrator needs a second administrator
+    // (or the operator's bootstrap path): recorded as a request.
+    if role == "admin" {
+        let kind = GrantKind::Promote;
+        let filed = admin_grants::file(&mut tx, &state, &claims, id, kind, true).await?;
+        let actor = audit::Actor::from_ctx(&ctx, &claims);
+        admin_grants::audit_filed(&mut tx, &actor, &client, id, kind, &filed).await?;
+        tx.commit()
+            .await
+            .map_err(|_| status_only(StatusCode::INTERNAL_SERVER_ERROR))?;
+        return Ok(match filed {
+            Filed::Requested(request) => {
+                info!(
+                    user_id = id,
+                    request_id = request,
+                    "Promotion to administrator requested"
+                );
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({ "id": id, "role": before,
+                                 "admin_grant_request": filed.request_json(kind) })),
+                )
+            }
+            Filed::Bootstrapped(applied) => {
+                if applied.identities_unlinked > 0 {
+                    super::account::signal_recheck(&state, id).await;
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": id, "role": "admin", "bootstrap": true,
+                                 "identities_unlinked": applied.identities_unlinked })),
+                )
+            }
+        });
     }
     let demotion =
         crate::authz::WorkspaceRole::from_stored(&before) == crate::authz::WorkspaceRole::Admin;
@@ -418,18 +493,8 @@ pub async fn update_user_role(
         error!(error = %e, "Failed to update workspace role");
         status_only(StatusCode::INTERNAL_SERVER_ERROR)
     })?;
-    // M4: a promotion unlinks identities that one administrator's invite
-    // linked (they could belong to that administrator).
-    let identities_unlinked = if role == "admin" {
-        crate::identity::account::unlink_invite_identities(&mut tx, id)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to unlink invite identities");
-                status_only(StatusCode::INTERNAL_SERVER_ERROR)
-            })?
-    } else {
-        0
-    };
+    // Promotions go through admin_grants (above): nothing to unlink here.
+    let identities_unlinked = 0;
     audit::record(
         &mut tx,
         audit::Event {
@@ -453,13 +518,14 @@ pub async fn update_user_role(
         status_only(StatusCode::INTERNAL_SERVER_ERROR)
     })?;
     info!(user_id = id, before = %before, after = %role, "Workspace role changed");
-    if demotion || identities_unlinked > 0 {
-        // Workspace-wide streams of a former admin, or streams of the
-        // unlinked identities' sessions, close now on every instance.
+    if demotion {
+        // Workspace-wide streams of a former admin close now on every
+        // instance.
         super::account::signal_recheck(&state, id).await;
     }
-    Ok(Json(
-        json!({ "id": id, "role": role, "identities_unlinked": identities_unlinked }),
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "id": id, "role": role, "identities_unlinked": identities_unlinked })),
     ))
 }
 
@@ -599,20 +665,59 @@ pub async fn disable_user(
 }
 
 /// `POST /api/users/{id}/enable`: reactivates a disabled account. Its
-/// personal access tokens work again; its old sessions stay ended.
+/// personal access tokens work again; its old sessions stay ended. A
+/// disabled administrator or emergency administrator is reactivated only
+/// with a second administrator's approval (M5-3): `202` with the request.
 pub async fn enable_user(
     State(state): State<AppState>,
     ctx: AuthContext,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let claims = admin_claims(&ctx)?;
     let client = ClientInfo::from_parts(Some(ip), &headers);
+    let recent = admin_grants::is_recent_session(&state, &ctx).await;
     let mut tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    let privileged: Option<bool> = sqlx::query_scalar(
+        "SELECT disabled_at IS NOT NULL AND (role = 'admin' OR emergency_access) \
+         FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to look up user");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if privileged == Some(true) {
+        let kind = GrantKind::Reactivate;
+        let filed = match admin_grants::file(&mut tx, &state, &claims, id, kind, recent).await {
+            Ok(f) => f,
+            Err(refusal) => return Ok(refusal.into_response()),
+        };
+        let actor = audit::Actor::from_ctx(&ctx, &claims);
+        if let Err(refusal) =
+            admin_grants::audit_filed(&mut tx, &actor, &client, id, kind, &filed).await
+        {
+            return Ok(refusal.into_response());
+        }
+        tx.commit().await.map_err(|e| {
+            error!(error = %e, "Failed to commit the reactivation request");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        return Ok(match filed {
+            Filed::Requested(_) => (
+                StatusCode::ACCEPTED,
+                Json(json!({ "disabled": true, "admin_grant_request": filed.request_json(kind) })),
+            )
+                .into_response(),
+            Filed::Bootstrapped(_) => Json(json!({ "disabled": false })).into_response(),
+        });
+    }
     // An ID token issued while the account was disabled never restores
     // external group memberships (M4).
     let result = sqlx::query(
@@ -636,7 +741,7 @@ pub async fn enable_user(
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
         return if exists {
-            Ok(Json(json!({ "disabled": false })))
+            Ok(Json(json!({ "disabled": false })).into_response())
         } else {
             Err(StatusCode::NOT_FOUND)
         };
@@ -663,7 +768,7 @@ pub async fn enable_user(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     info!(user_id = id, "User reactivated");
-    Ok(Json(json!({ "disabled": false })))
+    Ok(Json(json!({ "disabled": false })).into_response())
 }
 
 /// `GET /api/users/{id}/sessions`: an account's live sessions. Workspace

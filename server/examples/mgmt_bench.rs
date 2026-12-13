@@ -251,6 +251,8 @@ fn with_header(name: &str, value: &str) -> reqwest::Client {
 struct Seeded {
     session: reqwest::Client,
     pat: reqwest::Client,
+    /// A service-account token with the editor role (v0.3.0 M5 builds only).
+    service: Option<reqwest::Client>,
     sdk: reqwest::Client,
     project: String,
     env: String,
@@ -347,9 +349,11 @@ async fn seed(base: &str) -> Seeded {
         .as_str()
         .unwrap()
         .to_string();
+    let service = seed_service_account(base, &admin, &project).await;
     Seeded {
         session,
         pat: with_header("authorization", &format!("Bearer {token}")),
+        service,
         sdk: with_header(
             "authorization",
             &format!("Bearer {}", setup_key["key"].as_str().unwrap()),
@@ -357,6 +361,50 @@ async fn seed(base: &str) -> Seeded {
         project,
         env,
     }
+}
+
+/// A service account with the Editor role and a `read_only` token, when the
+/// build has service accounts (`None` for older builds).
+async fn seed_service_account(
+    base: &str,
+    admin: &reqwest::Client,
+    project: &str,
+) -> Option<reqwest::Client> {
+    let post = |path: String, body: Value, method: reqwest::Method| {
+        admin
+            .request(method, format!("{base}{path}"))
+            .header("X-Checkgate-Request", "true")
+            .json(&body)
+            .send()
+    };
+    let r = post(
+        "/api/service-accounts".into(),
+        json!({ "name": "bench" }),
+        reqwest::Method::POST,
+    )
+    .await
+    .ok()?;
+    if r.status().as_u16() != 201 {
+        return None;
+    }
+    let id = r.json::<Value>().await.ok()?["id"].as_i64()?;
+    let r = post(
+        format!("/api/service-accounts/{id}/projects/{project}"),
+        json!({ "role": "editor" }),
+        reqwest::Method::PUT,
+    )
+    .await
+    .ok()?;
+    assert!(r.status().is_success(), "service-account role");
+    let r = post(
+        format!("/api/service-accounts/{id}/tokens"),
+        json!({ "name": "bench", "scope": "read_only", "expires_in_days": 1 }),
+        reqwest::Method::POST,
+    )
+    .await
+    .ok()?;
+    let token = r.json::<Value>().await.ok()?["token"].as_str()?.to_string();
+    Some(with_header("authorization", &format!("Bearer {token}")))
 }
 
 struct Scenario {
@@ -370,7 +418,7 @@ struct Scenario {
 fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
     let env = &s.env;
     let project = &s.project;
-    vec![
+    let mut list = vec![
         Scenario {
             name: "session GET /api/projects",
             method: "GET",
@@ -420,7 +468,17 @@ fn scenarios(base: &str, s: &Seeded) -> Vec<Scenario> {
             client: s.sdk.clone(),
             body: None,
         },
-    ]
+    ];
+    if let Some(service) = &s.service {
+        list.push(Scenario {
+            name: "service token GET /api/environments/{env}/flags",
+            method: "GET",
+            url: format!("{base}/api/environments/{env}/flags"),
+            client: service.clone(),
+            body: None,
+        });
+    }
+    list
 }
 
 fn percentile(sorted: &[u64], p: f64) -> f64 {

@@ -401,12 +401,7 @@ async fn rollback_and_reupgrade_with_v0_2_1() {
     let Some(env) = test_env() else {
         return;
     };
-    let Ok(old_bin) = std::env::var("CHECKGATE_BASELINE_SERVER_BIN") else {
-        assert!(
-            std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
-            "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
-        );
-        eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+    let Some(old_bin) = baseline_server_bin() else {
         return;
     };
     let old = [(SERVER_BIN, Some(old_bin.as_str()))];

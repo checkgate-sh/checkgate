@@ -5,7 +5,7 @@ import { ssoApi, userApi, type ApiUser, type SessionInfo } from '../api'
 import { CopyButton, useConfirmed } from './SsoAdmin'
 import type { UserRole } from '../types'
 import { describeDevice, timeAgo } from './Account'
-import { RecoveryRequests, UserAccessModal } from '../components/UserAccess'
+import { AdminGrantRequests, RecoveryRequests, UserAccessModal } from '../components/UserAccess'
 
 const inputClass =
   'w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium'
@@ -317,7 +317,16 @@ export default function Users() {
   const [awaiting, setAwaiting] = useState<{ user: ApiUser; url: string; expires_at: string } | null>(null)
   const [accessOf, setAccessOf] = useState<ApiUser | null>(null)
   const [recoveryKey, setRecoveryKey] = useState(0)
+  const [grantKey, setGrantKey] = useState(0)
+  const [pendingNotice, setPendingNotice] = useState('')
   const { run, prompt } = useConfirmed()
+
+  /** A change that another administrator must approve (M5): say so, refresh the list. */
+  function awaitApproval(what: string, request: unknown) {
+    if (!request) return
+    setPendingNotice(`${what}: waiting for another administrator to approve. It applies once approved.`)
+    setGrantKey(k => k + 1)
+  }
 
   const isAdmin = session?.user.role === 'admin'
 
@@ -332,7 +341,8 @@ export default function Users() {
     setError('')
     try {
       await run(async () => {
-        await userApi.setRole(user.id, role)
+        const r = await userApi.setRole(user.id, role)
+        awaitApproval(`Make ${user.name} an administrator`, r.admin_grant_request)
         await load()
       })
     } catch (err) {
@@ -349,7 +359,8 @@ export default function Users() {
     setError('')
     try {
       await run(async () => {
-        await ssoApi.setEmergencyAccess(user.id, enable)
+        const r = await ssoApi.setEmergencyAccess(user.id, enable)
+        awaitApproval(`Emergency access for ${user.name}`, r.admin_grant_request)
         await load()
       })
     } catch (err) {
@@ -363,7 +374,9 @@ export default function Users() {
       await run(async () => {
         const r = await ssoApi.createInvite(user.id)
         if (r.status === 'approval_required') {
-          // An administrator: another administrator approves, and gets the link.
+          // An administrator: the requester (this administrator) holds the
+          // link; it works only after another administrator approves, and the
+          // approver never sees it (M4 maker–checker).
           setInvite(null)
           setAwaiting({ user, url: r.url, expires_at: r.expires_at })
           setRecoveryKey(k => k + 1)
@@ -392,6 +405,7 @@ export default function Users() {
 
   async function handleAdd(name: string, email: string, role: UserRole, password: string) {
     const created = await userApi.create({ name, email, role, password })
+    awaitApproval(`${created.name} was added as a member. Administrator access`, created.admin_grant_request)
     setUsers(prev => [...prev, created])
   }
 
@@ -425,7 +439,8 @@ export default function Users() {
   async function handleEnable(user: ApiUser) {
     if (!confirm(`Reactivate ${user.name}? They can sign in again, and their personal access tokens work again.`)) return
     try {
-      await userApi.enable(user.id)
+      const r = await userApi.enable(user.id)
+      awaitApproval(`Reactivate ${user.name}`, r.admin_grant_request)
       await load()
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Could not reactivate this account.')
@@ -463,6 +478,15 @@ export default function Users() {
       {prompt}
       {accessOf && <UserAccessModal user={accessOf} onClose={() => setAccessOf(null)} />}
       {isAdmin && <RecoveryRequests refreshKey={recoveryKey} />}
+      {pendingNotice && (
+        <div role="status" className="p-3 rounded-xl border border-brand-100 bg-brand-50/40 flex items-start justify-between gap-3">
+          <p className="text-sm text-gray-800">{pendingNotice}</p>
+          <button onClick={() => setPendingNotice('')} className="text-xs font-semibold text-gray-500 hover:text-gray-800">Close</button>
+        </div>
+      )}
+      {isAdmin && (
+        <AdminGrantRequests refreshKey={grantKey} myId={users.find(u => u.email === session?.user.email)?.id} />
+      )}
       {awaiting && (
         <div role="status" className="p-4 rounded-xl border border-amber-100 bg-amber-50/40">
           <div className="flex items-start justify-between gap-3">

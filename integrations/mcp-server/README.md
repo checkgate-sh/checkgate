@@ -35,8 +35,11 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
 
 ## Minimal example
 
-1. Create a personal access token with scope **`propose`**: in the dashboard under
-   **Settings → Access Tokens**, or with `POST /api/tokens` and `{"name": "agent", "scope": "propose", "expires_in_days": 30}`.
+1. Create a token with scope **`propose`**. With Checkgate 0.3.0 or later, prefer a
+   **service-account token** (`cgs_…`, Workspace → Service accounts): the agent then
+   acts as its own identity, never as you. A personal access token also works: in
+   the dashboard under **Settings → Access Tokens**, or with `POST /api/tokens` and
+   `{"name": "agent", "scope": "propose", "expires_in_days": 30}`.
 2. Add the server to your MCP client. Claude Code:
 
    ```bash

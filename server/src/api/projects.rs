@@ -289,7 +289,11 @@ async fn list_projects(
         } else {
             let builtin: Option<String> = r.get("builtin_key");
             let stored: Option<Vec<String>> = r.get("permissions");
-            authz::role_permissions(builtin.as_deref(), &stored.unwrap_or_default())
+            // A service account's role is capped (M5): report what it may use.
+            authz::for_principal(
+                authz::role_permissions(builtin.as_deref(), &stored.unwrap_or_default()),
+                claims.is_service(),
+            )
         };
         let id: String = r.get("id");
         if let Some((last, held)) = projects.last_mut()

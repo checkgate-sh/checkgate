@@ -5,10 +5,13 @@
 //! (reads plus proposing changes someone else must approve; see
 //! `crate::auth::propose_route_allowed`).
 //!
-//! Tokens are strictly self-service: a user can only list/create/revoke their
-//! own tokens. There is no admin override — revoking access to a compromised
-//! or departing account's automation is done by disabling the account (which
-//! suspends its tokens) or deleting it (which deletes them).
+//! Tokens are self-service: a person lists, creates and revokes their own.
+//! Since 0.3.0 M5 a workspace administrator can also list another person's
+//! tokens (never their values) and revoke them permanently, one (with every
+//! token it created) or all (`GET`/`DELETE /api/users/{id}/tokens[/{token_id}]`).
+//! Disabling the account suspends its tokens; deleting it deletes them.
+//! Service accounts have no personal access tokens (`auth::require_person`);
+//! their own tokens are managed in `api::service_accounts`.
 //!
 //! **Token families (S-14, decision D-09).** A token may create another
 //! (automation that rotates its own credential), never one with a higher
@@ -35,7 +38,7 @@ use axum::{
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 fn format_rfc3339(dt: time::OffsetDateTime) -> String {
     dt.format(&time::format_description::well_known::Rfc3339)
@@ -117,6 +120,13 @@ pub async fn list_tokens(
     State(state): State<AppState>,
     ctx: AuthContext,
 ) -> Result<Json<Vec<TokenInfo>>, StatusCode> {
+    // A service account has no personal access tokens (M5): it sees only the
+    // token it called with, so automation that learns its own scope here
+    // (the MCP server) works with either kind of token. Its other tokens are
+    // listed to administrators only.
+    if let Some((crate::auth::Principal::Service, token_id)) = crate::auth::token(&ctx) {
+        return own_service_token(&state, token_id).await.map(Json);
+    }
     let user_id = current_user_id(&ctx)?;
 
     let rows = sqlx::query(
@@ -163,6 +173,8 @@ pub async fn create_token(
     headers: HeaderMap,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<NewTokenResponse>, StatusCode> {
+    // Defence in depth: the route is for people only (`require_person`).
+    crate::auth::refuse_service(&ctx)?;
     let claims = get_session_claims(&ctx).ok_or(StatusCode::UNAUTHORIZED)?;
     let user_id = claims.user_id;
     let client = ClientInfo::from_parts(Some(ip), &headers);
@@ -410,13 +422,224 @@ pub async fn revoke_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The calling service-account token, in the shape of the personal token
+/// list (one entry).
+async fn own_service_token(state: &AppState, token_id: i64) -> Result<Vec<TokenInfo>, StatusCode> {
+    let row = sqlx::query(
+        "SELECT id, name, prefix, scope, created_at, last_used_at, expires_at \
+         FROM service_account_tokens WHERE id = $1",
+    )
+    .bind(token_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read the service-account token");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(row
+        .iter()
+        .map(|row| TokenInfo {
+            id: row.get("id"),
+            parent_token_id: None,
+            name: row.get("name"),
+            prefix: row.get("prefix"),
+            scope: row.get("scope"),
+            created_at: format_rfc3339(row.get("created_at")),
+            last_used_at: row
+                .get::<Option<time::OffsetDateTime>, _>("last_used_at")
+                .map(format_rfc3339),
+            expires_at: Some(format_rfc3339(row.get("expires_at"))),
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Administrator inventory and revocation (M5)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/users/{id}/tokens`: a person's tokens (never their values).
+/// Workspace admins only; a read, so an admin's read-only token may too.
+pub async fn admin_list_tokens(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    Path(user_id): Path<i64>,
+) -> Result<Json<Vec<TokenInfo>>, StatusCode> {
+    let claims = get_session_claims(&ctx).ok_or(StatusCode::FORBIDDEN)?;
+    if !crate::authz::is_workspace_admin(&claims) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to look up the account");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !exists {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let rows = sqlx::query(
+        "SELECT id, parent_token_id, name, prefix, scope, created_at, last_used_at, expires_at \
+         FROM personal_access_tokens WHERE user_id = $1 ORDER BY created_at ASC",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to list personal access tokens");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(
+        rows.iter()
+            .map(|row| TokenInfo {
+                id: row.get("id"),
+                parent_token_id: row.get("parent_token_id"),
+                name: row.get("name"),
+                prefix: row.get("prefix"),
+                scope: row.get("scope"),
+                created_at: format_rfc3339(row.get("created_at")),
+                last_used_at: row
+                    .get::<Option<time::OffsetDateTime>, _>("last_used_at")
+                    .map(format_rfc3339),
+                expires_at: row
+                    .get::<Option<time::OffsetDateTime>, _>("expires_at")
+                    .map(format_rfc3339),
+            })
+            .collect(),
+    ))
+}
+
+/// `DELETE /api/users/{id}/tokens/{token_id}`: revokes one of a person's
+/// tokens and every token it created (the family cascade, D-09).
+pub async fn admin_revoke_token(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path((user_id, token_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    admin_revoke(&state, &ctx, ip, &headers, user_id, Some(token_id)).await
+}
+
+/// `DELETE /api/users/{id}/tokens`: revokes all of a person's tokens.
+pub async fn admin_revoke_all(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(user_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    admin_revoke(&state, &ctx, ip, &headers, user_id, None).await
+}
+
+/// Behind `require_admin` (workspace admin; a session or `read_write`
+/// token). Permanent: the rows are deleted, so neither reactivation, a
+/// policy change, nor a rollback and re-upgrade brings them back.
+async fn admin_revoke(
+    state: &AppState,
+    ctx: &AuthContext,
+    ip: std::net::IpAddr,
+    headers: &HeaderMap,
+    user_id: i64,
+    token_id: Option<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let claims = get_session_claims(ctx).ok_or(StatusCode::FORBIDDEN)?;
+    if !crate::authz::is_workspace_admin(&claims) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let client = ClientInfo::from_parts(Some(ip), headers);
+    let db_err = |what: &'static str| {
+        move |e: sqlx::Error| {
+            error!(error = %e, "{what}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(db_err("Failed to begin transaction"))?;
+    // Every token of the family, counted before the cascade (for the audit
+    // event; the cascade is what guarantees none survives).
+    let family: i64 = sqlx::query_scalar(
+        "WITH RECURSIVE family AS ( \
+             SELECT id FROM personal_access_tokens \
+              WHERE user_id = $1 AND ($2::bigint IS NULL OR id = $2) \
+             UNION \
+             SELECT t.id FROM personal_access_tokens t JOIN family f ON t.parent_token_id = f.id \
+         ) SELECT count(*) FROM family",
+    )
+    .bind(user_id)
+    .bind(token_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err("Failed to count the token family"))?;
+    let deleted = sqlx::query(
+        "DELETE FROM personal_access_tokens WHERE user_id = $1 AND ($2::bigint IS NULL OR id = $2)",
+    )
+    .bind(user_id)
+    .bind(token_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err("Failed to revoke personal access tokens"))?
+    .rows_affected();
+    if token_id.is_some() && deleted == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let deleted = i64::try_from(deleted).unwrap_or(i64::MAX);
+    audit::record(
+        &mut tx,
+        audit::Event {
+            action: Action::AdminTokenRevoke,
+            outcome: Outcome::Success,
+            actor: &audit::Actor::from_ctx(ctx, &claims),
+            client: &client,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            details: Some(serde_json::json!({
+                "token_id": token_id,
+                "all": token_id.is_none(),
+                "revoked": family,
+                "descendants_revoked": family.saturating_sub(deleted).max(0),
+            })),
+        },
+    )
+    .await
+    .map_err(db_err("Failed to audit token revocation"))?;
+    tx.commit()
+        .await
+        .map_err(db_err("Failed to commit token revocation"))?;
+    warn!(
+        user_id,
+        by = claims.user_id,
+        token_id = ?token_id,
+        revoked = family,
+        "Personal access token(s) revoked by an administrator"
+    );
+    if family > 0 {
+        super::account::signal_recheck(state, user_id).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------------------------------------------------------------------------
 // Routers
 // ---------------------------------------------------------------------------
 
-/// Read-only — any authenticated user (self-scoped inside the handler).
+/// Read-only — any authenticated user (self-scoped inside the handler;
+/// another person's tokens for workspace admins only).
 pub fn read_router() -> Router<AppState> {
-    Router::new().route("/tokens", get(list_tokens))
+    Router::new()
+        .route("/tokens", get(list_tokens))
+        .route("/users/{id}/tokens", get(admin_list_tokens))
+}
+
+/// Administrator revocation — behind `require_admin`.
+pub fn admin_write_router() -> Router<AppState> {
+    Router::new()
+        .route("/users/{id}/tokens", delete(admin_revoke_all))
+        .route("/users/{id}/tokens/{token_id}", delete(admin_revoke_token))
 }
 
 /// Create/revoke — self-service, no elevated role required (self-scoped

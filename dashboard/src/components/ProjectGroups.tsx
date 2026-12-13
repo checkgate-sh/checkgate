@@ -166,7 +166,7 @@ export function ProjectAccess({ projectId }: { projectId: string }) {
           <tbody>
             {rows.map(r => (
               <tr key={r.user_id} className="align-top border-t border-gray-50">
-                <td className="py-1.5 text-gray-800">{r.name}{r.disabled && ' (disabled)'}<span className="block text-gray-400">{r.email}</span></td>
+                <td className="py-1.5 text-gray-800">{r.name}{r.disabled && ' (disabled)'}<span className="block text-gray-400">{r.service ? 'Service account' : r.email}</span></td>
                 <td className="text-gray-700">{r.direct?.role_name ?? '—'}</td>
                 <td className="text-gray-700">{r.groups.length === 0 ? '—' : r.groups.map(g => `${g.group_name}: ${g.role_name}`).join(', ')}</td>
                 <td className="text-gray-500" title={r.permissions.join(', ')}>{r.permissions.length} permission{r.permissions.length === 1 ? '' : 's'}</td>
