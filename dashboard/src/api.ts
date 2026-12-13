@@ -1445,3 +1445,139 @@ export const adminGrantsApi = {
     return request(`/api/admin-grant-requests/${id}/reject`, { method: 'POST' })
   },
 }
+
+// ---------------------------------------------------------------------------
+// Enterprise audit log (v0.3.0 M6)
+// ---------------------------------------------------------------------------
+
+export type AuditOutcome = 'success' | 'failure' | 'denied'
+export type AuditActorType = 'user' | 'service' | 'sdk_key' | 'system' | 'anonymous'
+
+/** One audit event as the server shows it to the caller. */
+export interface AuditEvent {
+  id: number
+  occurred_at: string
+  category: string
+  action: string
+  outcome: AuditOutcome
+  actor: {
+    type: AuditActorType
+    id: number | null
+    /** The name or address recorded with the event. */
+    display: string | null
+    /** The account's name or address now (null when gone or the same kind of actor has none). */
+    current: string | null
+    deleted: boolean
+    auth_method: string | null
+    credential_id: number | null
+  }
+  /** Withheld (null) for other people's events in a project view. */
+  client: { ip: string | null; user_agent: string | null } | null
+  target: { type: string | null; id: string | null }
+  project: { id: string; name: string | null } | null
+  environment: { id: string; name: string | null } | null
+  has_details: boolean
+  /** Only on the single-event route. */
+  details?: Record<string, unknown> | null
+}
+
+export interface AuditPage {
+  events: AuditEvent[]
+  next_cursor: string | null
+  scope: 'workspace' | 'project'
+}
+
+export interface AuditCategory {
+  id: string
+  actions: string[]
+}
+
+export interface AuditSettings {
+  /** Days events are kept; null = forever. */
+  retention_days: number | null
+  source: 'operator' | 'workspace' | 'default'
+  editable: boolean
+  min_days: number
+  max_days: number
+  last_purge_at: string | null
+  /** Whether the caller may read workspace-wide events (administrators). */
+  workspace_access: boolean
+  page_limit: number
+  export_max_days: number
+  export_max_rows: number
+  categories: AuditCategory[]
+}
+
+export interface AuditFilters {
+  /** Omitted: the whole workspace (administrators only). */
+  projectId?: string
+  environmentId?: string
+  category?: string
+  action?: string
+  outcome?: string
+  actorType?: string
+  actorId?: number
+  q?: string
+  /** ISO 8601 date and time. */
+  from?: string
+  to?: string
+}
+
+/** The query string of `filters` (empty values left out). */
+export function auditQuery(filters: AuditFilters, extra: Record<string, string> = {}): string {
+  const params = new URLSearchParams()
+  const set = (k: string, v: string | number | undefined) => {
+    if (v !== undefined && v !== '') params.set(k, String(v))
+  }
+  set('project_id', filters.projectId)
+  set('environment_id', filters.environmentId)
+  set('category', filters.category)
+  set('action', filters.action)
+  set('outcome', filters.outcome)
+  set('actor_type', filters.actorType)
+  set('actor_id', filters.actorId)
+  set('q', filters.q?.trim())
+  set('from', filters.from)
+  set('to', filters.to)
+  for (const [k, v] of Object.entries(extra)) set(k, v)
+  const s = params.toString()
+  return s ? `?${s}` : ''
+}
+
+export const auditLogApi = {
+  search(filters: AuditFilters, cursor?: string, limit = 50): Promise<AuditPage> {
+    const extra: Record<string, string> = { limit: String(limit) }
+    if (cursor) extra.cursor = cursor
+    return request(`/api/audit/events${auditQuery(filters, extra)}`)
+  },
+  get(id: number, projectId?: string): Promise<AuditEvent> {
+    return request(`/api/audit/events/${id}${auditQuery({ projectId })}`)
+  },
+  settings(): Promise<AuditSettings> {
+    return request('/api/audit/settings')
+  },
+  /** Days, or null to keep events forever (recent sign-in). */
+  setRetention(days: number | null): Promise<AuditSettings> {
+    return request('/api/audit/settings', { method: 'PUT', body: JSON.stringify({ retention_days: days }) })
+  },
+  /** Downloads an export; resolves with the file name and contents. */
+  async export(filters: AuditFilters, format: 'csv' | 'ndjson'): Promise<{ name: string; blob: Blob }> {
+    const res = await fetch(`${baseUrl()}/api/audit/export${auditQuery(filters, { format })}`, {
+      credentials: 'same-origin',
+      headers: { 'X-Checkgate-Request': 'true' },
+    })
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      try {
+        const json = JSON.parse(text) as { error?: string; code?: string }
+        if (json.error) throw new ApiError(json.error, res.status, json.code)
+      } catch (e) {
+        if (e instanceof SyntaxError === false) throw e
+      }
+      throw new ApiError(text || res.statusText || `Error ${res.status}`, res.status)
+    }
+    const disposition = res.headers.get('content-disposition') ?? ''
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `checkgate-audit.${format}`
+    return { name, blob: await res.blob() }
+  },
+}

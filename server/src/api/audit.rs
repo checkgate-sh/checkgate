@@ -1,4 +1,4 @@
-use crate::auth::{Actor, AuthContext};
+use crate::auth::AuthContext;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use tracing::error;
 
 use super::flags::check_env_access;
@@ -115,42 +115,4 @@ async fn list_audit(
         .collect();
 
     Ok(Json(entries))
-}
-
-/// Appends a row to `flag_audit_log`. Errors are logged but never propagated
-/// — the audit write must not cause the primary operation to fail.
-///
-/// The actor is recorded by user id (`actor_user_id`, which survives the
-/// account's deletion and never names anyone else) plus an email snapshot
-/// (`actor_email`, what the audit API shows). `None` is a system actor, such
-/// as the scheduled-change executor.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn log_audit_event(
-    db: &PgPool,
-    env_id: &str,
-    flag_key: &str,
-    actor: Option<Actor<'_>>,
-    action: &str,
-    before_data: Option<&Value>,
-    after_data: Option<&Value>,
-    metadata: Option<&Value>,
-) {
-    if let Err(e) = sqlx::query(
-        "INSERT INTO flag_audit_log \
-         (environment_id, flag_key, actor_email, actor_user_id, action, before_data, after_data, metadata) \
-         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8)",
-    )
-    .bind(env_id)
-    .bind(flag_key)
-    .bind(actor.map(|a| a.email))
-    .bind(actor.map(|a| a.user_id))
-    .bind(action)
-    .bind(before_data)
-    .bind(after_data)
-    .bind(metadata)
-    .execute(db)
-    .await
-    {
-        error!(error = %e, "Failed to write audit log entry");
-    }
 }

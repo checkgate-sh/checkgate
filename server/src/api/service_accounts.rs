@@ -321,6 +321,96 @@ async fn audit_account(
     .map_err(internal("Failed to audit the service-account change"))
 }
 
+/// Incident response (M6): what a disabled or deleted service account left
+/// waiting is withdrawn in the same transaction, so nobody approves a change
+/// that automation filed before it was stopped, and no schedule it set runs
+/// if it is reactivated. Its pending change requests become `rejected`
+/// (reviewer: the administrator who disabled it, with a reason), its pending
+/// scheduled changes are deleted; each is audited. Returns the counts.
+/// Reactivating restores none of them.
+async fn withdraw_pending(
+    conn: &mut sqlx::PgConnection,
+    (ctx, claims, client): (&AuthContext, &SessionClaims, &ClientInfo),
+    account_id: i64,
+    reason: &str,
+) -> Result<(usize, usize), ApiError> {
+    let requests = sqlx::query(
+        "UPDATE change_requests SET status = 'rejected', reviewed_by = $2, \
+                reviewed_by_user_id = $3, reviewed_at = NOW(), reason = $4 \
+         WHERE requested_by_user_id = $1 AND requester_id_verified AND status = 'pending' \
+         RETURNING id, environment_id::text AS environment_id, flag_key, action",
+    )
+    .bind(account_id)
+    .bind(&claims.email)
+    .bind(claims.user_id)
+    .bind(format!("Withdrawn: the service account was {reason}."))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal(
+        "Failed to withdraw the service account's change requests",
+    ))?;
+    let schedules = sqlx::query(
+        "DELETE FROM scheduled_changes \
+         WHERE created_by_user_id = $1 AND executed_at IS NULL \
+         RETURNING id::text AS id, environment_id::text AS environment_id, flag_key, \
+                   scheduled_at::text AS scheduled_at",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal(
+        "Failed to cancel the service account's scheduled changes",
+    ))?;
+    let actor = audit::Actor::from_ctx(ctx, claims);
+    for r in &requests {
+        let env: String = r.get("environment_id");
+        audit::record_at(
+            conn,
+            audit::Event {
+                action: Action::ChangeRequestReject,
+                outcome: Outcome::Success,
+                actor: &actor,
+                client,
+                target_type: Some("change_request"),
+                target_id: Some(r.get::<i64, _>("id").to_string()),
+                details: Some(json!({
+                    "flag_key": r.get::<String, _>("flag_key"),
+                    "kind": r.get::<String, _>("action"),
+                    "requested_by_service_account": account_id,
+                    "reason": format!("service_account_{reason}"),
+                })),
+            },
+            audit::Place::environment(&env),
+        )
+        .await
+        .map_err(internal("Failed to audit a withdrawn change request"))?;
+    }
+    for r in &schedules {
+        let env: String = r.get("environment_id");
+        audit::record_at(
+            conn,
+            audit::Event {
+                action: Action::ScheduleDelete,
+                outcome: Outcome::Success,
+                actor: &actor,
+                client,
+                target_type: Some("scheduled_change"),
+                target_id: Some(r.get::<String, _>("id")),
+                details: Some(json!({
+                    "flag_key": r.get::<String, _>("flag_key"),
+                    "scheduled_at": r.get::<String, _>("scheduled_at"),
+                    "scheduled_by_user_id": account_id,
+                    "reason": format!("service_account_{reason}"),
+                })),
+            },
+            audit::Place::environment(&env),
+        )
+        .await
+        .map_err(internal("Failed to audit a cancelled scheduled change"))?;
+    }
+    Ok((requests.len(), schedules.len()))
+}
+
 const SUMMARY_COLUMNS: &str = "sa.id, sa.name, sa.description, sa.created_at, sa.updated_at, \
      sa.disabled_at, cu.name AS created_by_name, \
      (SELECT count(*) FROM service_account_project_roles s WHERE s.service_account_id = sa.id) AS projects, \
@@ -663,7 +753,9 @@ async fn disable(
         .await
         .map_err(internal("Failed to disable the service account"))?;
     }
-    if !already || revoked > 0 {
+    let (requests, schedules) =
+        withdraw_pending(&mut tx, (&ctx, &claims, &client), id, "disabled").await?;
+    if !already || revoked > 0 || requests > 0 || schedules > 0 {
         audit_account(
             &mut tx,
             &ctx,
@@ -672,7 +764,11 @@ async fn disable(
             (
                 Action::ServiceAccountDisable,
                 id,
-                json!({ "tokens_revoked": revoked }),
+                json!({
+                    "tokens_revoked": revoked,
+                    "change_requests_withdrawn": requests,
+                    "scheduled_changes_cancelled": schedules,
+                }),
             ),
             None,
         )
@@ -687,9 +783,12 @@ async fn disable(
         "Service account disabled"
     );
     signal_recheck(&state, id).await;
-    Ok(Json(
-        json!({ "status": "disabled", "tokens_revoked": revoked }),
-    ))
+    Ok(Json(json!({
+        "status": "disabled",
+        "tokens_revoked": revoked,
+        "change_requests_withdrawn": requests,
+        "scheduled_changes_cancelled": schedules,
+    })))
 }
 
 /// Reactivates the account: its project roles apply again; it has no token
@@ -760,6 +859,8 @@ async fn delete_account(
     .fetch_one(&mut *tx)
     .await
     .map_err(internal("Failed to read the service account"))?;
+    let (requests, schedules) =
+        withdraw_pending(&mut tx, (&ctx, &claims, &client), id, "deleted").await?;
     sqlx::query("DELETE FROM service_accounts WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -776,7 +877,13 @@ async fn delete_account(
         (
             Action::ServiceAccountDelete,
             id,
-            json!({ "name": name, "tokens_revoked": tokens, "grants_removed": projects }),
+            json!({
+                "name": name,
+                "tokens_revoked": tokens,
+                "grants_removed": projects,
+                "change_requests_withdrawn": requests,
+                "scheduled_changes_cancelled": schedules,
+            }),
         ),
         None,
     )

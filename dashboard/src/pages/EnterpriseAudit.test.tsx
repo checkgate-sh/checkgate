@@ -1,0 +1,193 @@
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
+import EnterpriseAudit, { actionLabel, actorText, auditErrorText, changedFields, CATEGORY_LABELS } from './EnterpriseAudit'
+import { ApiError, auditLogApi, auditQuery, type AuditEvent, type AuditSettings } from '../api'
+
+vi.mock('../api', async () => {
+  const actual = await vi.importActual<typeof import('../api')>('../api')
+  return {
+    ...actual,
+    auditLogApi: {
+      search: vi.fn(),
+      get: vi.fn(),
+      settings: vi.fn(),
+      setRetention: vi.fn(),
+      export: vi.fn(),
+    },
+  }
+})
+
+const auth = { session: { user: { name: 'Admin', role: 'admin' } } }
+vi.mock('../context/AuthContext', () => ({ useAuth: () => auth }))
+
+const project = { id: 'p1', name: 'Web', permissions: [] as string[] }
+vi.mock('../context/ProjectContext', () => ({ useProject: () => ({ activeProject: project }) }))
+
+const SETTINGS: AuditSettings = {
+  retention_days: null,
+  source: 'default',
+  editable: true,
+  min_days: 30,
+  max_days: 3650,
+  last_purge_at: null,
+  workspace_access: true,
+  page_limit: 200,
+  export_max_days: 31,
+  export_max_rows: 1_000_000,
+  categories: [{ id: 'flags', actions: ['flag.update'] }, { id: 'authentication', actions: ['auth.login'] }],
+}
+
+function event(over: Partial<AuditEvent> = {}): AuditEvent {
+  return {
+    id: 7,
+    occurred_at: '2026-12-13T10:00:00Z',
+    category: 'flags',
+    action: 'flag.update',
+    outcome: 'success',
+    actor: { type: 'user', id: 3, display: 'ed@acme.test', current: 'edward@acme.test', deleted: false, auth_method: 'session', credential_id: 9 },
+    client: { ip: '10.0.0.1', user_agent: 'Firefox' },
+    target: { type: 'flag', id: 'checkout' },
+    project: { id: 'p1', name: 'Web' },
+    environment: { id: 'e1', name: 'Production' },
+    has_details: true,
+    ...over,
+  }
+}
+
+function renderPage() {
+  return render(<MemoryRouter><EnterpriseAudit /></MemoryRouter>)
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  auth.session.user.role = 'admin'
+  project.permissions = []
+  vi.mocked(auditLogApi.settings).mockResolvedValue(SETTINGS)
+  vi.mocked(auditLogApi.search).mockResolvedValue({ events: [event()], next_cursor: null, scope: 'workspace' })
+})
+
+describe('labels', () => {
+  it('describes every action in plain words, never the raw code', () => {
+    const codes = [
+      'auth.login', 'admin.service_account.token.create', 'project.group_grant.remove', 'flag.update',
+      'change_request.approve', 'admin.idp.group_mapping.delete', 'audit.retention.purge', 'env.policy.update',
+    ]
+    for (const c of codes) {
+      const label = actionLabel(c)
+      expect(label).not.toContain('.')
+      expect(label).not.toContain('_')
+      expect(label.length).toBeGreaterThan(5)
+    }
+    expect(actionLabel('admin.service_account.token.create')).toBe('Service account token created')
+    expect(actionLabel('flag.update')).toBe('Flag changed')
+    expect(Object.keys(CATEGORY_LABELS)).toContain('credentials')
+  })
+
+  it('keeps attribution after renaming and deletion', () => {
+    expect(actorText(event())).toBe('ed@acme.test (now edward@acme.test)')
+    expect(actorText(event({ actor: { ...event().actor, deleted: true, current: null } }))).toBe('ed@acme.test (deleted)')
+    expect(actorText(event({ actor: { ...event().actor, type: 'system', display: 'scheduler', id: null } }))).toBe('Checkgate (scheduler)')
+  })
+
+  it('lists changed fields', () => {
+    expect(changedFields({ a: 1, b: [1] }, { a: 1, b: [2], c: true })).toEqual(['b', 'c'])
+    expect(changedFields(null, { a: 1 })).toEqual([])
+  })
+
+  it('explains permission errors', () => {
+    expect(auditErrorText(new ApiError('x', 403, 'project_required'))).toMatch(/Choose a project/)
+    expect(auditErrorText(new ApiError('x', 403, 'forbidden'))).toMatch(/permission/)
+    expect(auditErrorText(new ApiError('x', 503, 'query_timeout'))).toMatch(/shorter date range/)
+  })
+
+  it('builds queries without empty values', () => {
+    expect(auditQuery({ projectId: 'p1', q: '  ', category: '' }, { limit: '50' })).toBe('?project_id=p1&limit=50')
+    expect(auditQuery({})).toBe('')
+  })
+})
+
+describe('Audit log page', () => {
+  it('shows workspace events to administrators, with details on click', async () => {
+    vi.mocked(auditLogApi.get).mockResolvedValue({
+      ...event(),
+      details: { before: { enabled: false }, after: { enabled: true }, flag_audit_id: 5 },
+    })
+    renderPage()
+    expect(await screen.findByText('Flag changed')).toBeInTheDocument()
+    expect(auditLogApi.search).toHaveBeenCalledWith(expect.objectContaining({ projectId: undefined }), undefined)
+    await userEvent.click(screen.getByText('Flag changed'))
+    expect(await screen.findByLabelText('Before and after')).toBeInTheDocument()
+    expect(screen.getByLabelText('Changed fields')).toHaveTextContent('enabled')
+    expect(screen.getByText(/10.0.0.1/)).toBeInTheDocument()
+  })
+
+  it('switches to the project and applies filters', async () => {
+    renderPage()
+    await screen.findByText('Flag changed')
+    await userEvent.click(screen.getByRole('radio', { name: /Project: Web/ }))
+    await waitFor(() => expect(auditLogApi.search).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p1' }), undefined))
+    await userEvent.type(screen.getByLabelText('Search'), 'checkout')
+    await userEvent.selectOptions(screen.getByLabelText('Result'), 'denied')
+    await userEvent.click(screen.getByRole('button', { name: /Apply/ }))
+    await waitFor(() => expect(auditLogApi.search).toHaveBeenLastCalledWith(
+      expect.objectContaining({ projectId: 'p1', q: 'checkout', outcome: 'denied' }), undefined))
+  })
+
+  it('pages with the cursor', async () => {
+    vi.mocked(auditLogApi.search).mockResolvedValueOnce({ events: [event()], next_cursor: 'c2', scope: 'workspace' })
+    renderPage()
+    await screen.findByText('Flag changed')
+    await userEvent.click(screen.getByRole('button', { name: 'Older' }))
+    await waitFor(() => expect(auditLogApi.search).toHaveBeenLastCalledWith(expect.anything(), 'c2'))
+    expect(screen.getByText('Page 2')).toBeInTheDocument()
+  })
+
+  it('tells a member without audit permission so, without calling the API', async () => {
+    auth.session.user.role = 'viewer'
+    project.permissions = ['project.read']
+    renderPage()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/don't have permission/)
+    expect(auditLogApi.search).not.toHaveBeenCalled()
+  })
+
+  it('shows members their project only, without the client of others', async () => {
+    auth.session.user.role = 'viewer'
+    project.permissions = ['project.read', 'audit.read']
+    vi.mocked(auditLogApi.search).mockResolvedValue({ events: [event({ client: null, has_details: false })], next_cursor: null, scope: 'project' })
+    renderPage()
+    await screen.findByText('Flag changed')
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Retention')).not.toBeInTheDocument()
+    expect(auditLogApi.search).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1' }), undefined)
+    await userEvent.click(screen.getByText('Flag changed'))
+    expect(await screen.findByText(/Only workspace administrators see where/)).toBeInTheDocument()
+  })
+
+  it('saves the retention period', async () => {
+    vi.mocked(auditLogApi.setRetention).mockResolvedValue({ ...SETTINGS, retention_days: 90, source: 'workspace' })
+    renderPage()
+    await screen.findByText('Flag changed')
+    await userEvent.selectOptions(screen.getByLabelText('Keep events'), '90')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(auditLogApi.setRetention).toHaveBeenCalledWith(90))
+    expect(await screen.findByText('Events are kept for 90 days.')).toBeInTheDocument()
+  })
+
+  it('shows an operator-set period as read-only', async () => {
+    vi.mocked(auditLogApi.settings).mockResolvedValue({ ...SETTINGS, retention_days: 400, source: 'operator', editable: false })
+    renderPage()
+    expect(await screen.findByText(/server operator sets this/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Keep events')).not.toBeInTheDocument()
+  })
+
+  it('explains a refused export', async () => {
+    vi.mocked(auditLogApi.export).mockRejectedValue(new ApiError('too big', 422, 'export_too_large'))
+    renderPage()
+    await screen.findByText('Flag changed')
+    await userEvent.click(screen.getByRole('button', { name: /Export/ }))
+    expect(await screen.findByText(/export is too large/)).toBeInTheDocument()
+    expect(auditLogApi.export).toHaveBeenCalledWith(expect.objectContaining({ from: expect.any(String) }), 'csv')
+  })
+})

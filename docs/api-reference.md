@@ -2273,9 +2273,100 @@ GET /api/environments/{env_id}/integrations/{id}/deliveries
 
 ## Audit Log
 
-An append-only record of flag changes per environment. Each entry captures the actor, action, and before/after flag state.
+Two APIs: the **workspace audit log** <Since v="0.3.0" /> (every security and governance action, with search, export and retention; see the [Audit log guide](/guide/audit-log)), and each environment's **flag history** (unchanged since 0.2).
 
-### List Audit Log
+### Who may read
+
+| Request | Allowed |
+|---|---|
+| Without `project_id` | Workspace administrators (session or token): every event |
+| With `project_id` | Workspace administrators, and anyone holding `audit.read` in that project (role, group, or a service account's role). The `client` object and `actor.credential_id` of other people's events are `null` |
+
+An event outside the caller's access is `404`. `403` codes: `project_required` (a non-administrator without `project_id`), `forbidden`. Search, details and export share these rules.
+
+### Search events
+
+```http
+GET /api/audit/events?project_id=…&category=credentials&outcome=denied&from=2026-12-01T00:00:00Z&limit=50
+```
+
+| Param | Description |
+|---|---|
+| `project_id` | One project (see above). Omit for the whole workspace |
+| `environment_id` | One environment |
+| `category` | `authentication`, `administrators`, `identity`, `access`, `credentials`, `projects`, `flags`, `integrations`, `audit` |
+| `action` | One action, e.g. `flag.update` (the catalog: `GET /api/audit/settings`) |
+| `outcome` | `success`, `failure`, `denied` |
+| `actor_type` | `user`, `service`, `sdk_key`, `system`, `anonymous` |
+| `actor_id` | An account or service-account id |
+| `target_type`, `target_id` | What was affected |
+| `q` | Free text (≤ 100 characters): part of the action, the target id or the actor's recorded name. Not indexed: combine with a date range |
+| `from`, `to` | RFC 3339; `from` inclusive, `to` exclusive |
+| `limit` | 1–200, default 50 |
+| `cursor` | `next_cursor` of the previous page |
+
+Newest first, ordered by time then id. `422` with a `code` (`invalid_filter`, `invalid_date`, `invalid_cursor`) for a bad value; `503 query_timeout` if the query takes longer than 5 s; `429 audit_busy` when eight searches already run on the server.
+
+**Response** `200 OK`
+
+```json
+{
+  "events": [
+    {
+      "id": 4182,
+      "occurred_at": "2026-12-13T10:04:11.204Z",
+      "category": "flags",
+      "action": "flag.update",
+      "outcome": "success",
+      "actor": {
+        "type": "service", "id": 17, "display": "svc-17@service.checkgate.invalid",
+        "current": "deployer", "deleted": false,
+        "auth_method": "service_token", "credential_id": 9
+      },
+      "client": { "ip": "10.0.4.2", "user_agent": "terraform-provider-checkgate/0.3.0" },
+      "target": { "type": "flag", "id": "checkout" },
+      "project": { "id": "550e8400-…", "name": "Web" },
+      "environment": { "id": "660e8400-…", "name": "Production" },
+      "has_details": true
+    }
+  ],
+  "next_cursor": "MTc2NTYyMDI1MTIwNDAwMDo0MTgy",
+  "scope": "workspace"
+}
+```
+
+`actor.display` is the name or address recorded at the time; `actor.current` the account's now (`null` when it has none or is gone, then `actor.deleted` is `true`). Lists omit `details`.
+
+### Get an event
+
+```http
+GET /api/audit/events/{id}?project_id=…
+```
+
+The event as above, plus `details` (before/after values where they apply; never a secret).
+
+### Export
+
+```http
+GET /api/audit/export?format=ndjson&from=2026-12-01T00:00:00Z&to=2026-12-08T00:00:00Z&category=credentials
+```
+
+The search filters (except `cursor` and `limit`), plus `format`: `csv` (default) or `ndjson` (JSON Lines). `from` is required. `to` is at most one minute before now (default: that), so every event of the window has committed; the response header `X-Checkgate-Export-To` gives the end used, the `from` of the next incremental export. At most 31 days (`422 range_too_long`) and 1,000,000 events (`422 export_too_large`). Oldest first, streamed. At most two exports at a time per server (`429 export_busy`). CSV cells that a spreadsheet would evaluate as a formula are prefixed with `'`. Each export is recorded as `audit.export`.
+
+### Retention settings
+
+```http
+GET /api/audit/settings
+PUT /api/audit/settings   { "retention_days": 90 }    // or null: keep forever
+```
+
+`GET` (any signed-in principal) returns `retention_days`, `source` (`operator`, `workspace` or `default`), `editable`, `min_days` (30), `max_days`, `last_purge_at`, `workspace_access`, the export limits and `categories` (each with its `actions`). `PUT` needs a workspace administrator's dashboard session with a recent sign-in (`403 session_required` with a token); `409 operator_managed` when `CHECKGATE_AUDIT_RETENTION_DAYS` is set; `422 invalid_retention` outside 30–3650. Audited as `audit.retention.update`.
+
+### Flag history
+
+An append-only record of flag changes per environment. Each entry captures the actor, action, and before/after flag state. Since 0.3.0 each entry is written in the same transaction as the change, together with its workspace audit event (`details.flag_audit_id` links them).
+
+### List flag history
 
 ```http
 GET /api/environments/{env_id}/audit?flag_key=checkout_v2&limit=50&offset=0

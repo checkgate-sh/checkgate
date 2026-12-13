@@ -1,4 +1,6 @@
+use crate::audit_events::{self as audit, Action};
 use crate::auth::AuthContext;
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -330,6 +332,7 @@ async fn recheck_segment_write(
 async fn create_segment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(body): Json<CreateSegmentBody>,
 ) -> Result<Json<Segment>, StatusCode> {
@@ -375,6 +378,17 @@ async fn create_segment(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     let rebroadcast = rerevision_referencing_flags(&mut tx, &env_id, &body.key).await?;
+    audit_segment(
+        &mut tx,
+        (&jar, &client),
+        Action::SegmentCreate,
+        (&env_id, &body.key),
+        serde_json::json!({
+            "after": { "name": body.name, "description": body.description, "rules": rules_val },
+            "flags_rerevisioned": rebroadcast.len(),
+        }),
+    )
+    .await?;
 
     tx.commit()
         .await
@@ -403,6 +417,7 @@ async fn create_segment(
 async fn patch_segment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<PatchSegmentBody>,
 ) -> Result<Json<Segment>, StatusCode> {
@@ -434,6 +449,18 @@ async fn patch_segment(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
+    let before: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('name', name, 'description', description, 'rules', rules) \
+         FROM segments WHERE environment_id = $1::uuid AND key = $2 FOR UPDATE",
+    )
+    .bind(&env_id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read segment");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let row = sqlx::query(
         "UPDATE segments SET \
          name        = COALESCE($1, name), \
@@ -456,6 +483,25 @@ async fn patch_segment(
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
     let rebroadcast = rerevision_referencing_flags(&mut tx, &env_id, &key).await?;
+    let rules_after: Value = row
+        .try_get("rules")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    audit_segment(
+        &mut tx,
+        (&jar, &client),
+        Action::SegmentUpdate,
+        (&env_id, &key),
+        serde_json::json!({
+            "before": before,
+            "after": {
+                "name": row.get::<String, _>("name"),
+                "description": row.get::<Option<String>, _>("description"),
+                "rules": rules_after,
+            },
+            "flags_rerevisioned": rebroadcast.len(),
+        }),
+    )
+    .await?;
 
     tx.commit()
         .await
@@ -486,6 +532,7 @@ async fn patch_segment(
 async fn delete_segment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, key)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
     segment_write_access(&state.db, &jar, &env_id).await?;
@@ -500,20 +547,28 @@ async fn delete_segment(
         return Err(StatusCode::CONFLICT);
     }
 
-    let result = sqlx::query("DELETE FROM segments WHERE environment_id = $1::uuid AND key = $2")
-        .bind(&env_id)
-        .bind(&key)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to delete segment");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    if result.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let before: Value = sqlx::query_scalar(
+        "DELETE FROM segments WHERE environment_id = $1::uuid AND key = $2 \
+         RETURNING jsonb_build_object('name', name, 'description', description, 'rules', rules)",
+    )
+    .bind(&env_id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to delete segment");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
     let rebroadcast = rerevision_referencing_flags(&mut tx, &env_id, &key).await?;
+    audit_segment(
+        &mut tx,
+        (&jar, &client),
+        Action::SegmentDelete,
+        (&env_id, &key),
+        serde_json::json!({ "before": before, "flags_rerevisioned": rebroadcast.len() }),
+    )
+    .await?;
 
     tx.commit()
         .await
@@ -528,6 +583,30 @@ async fn delete_segment(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The segment change's audit event (M6), in its transaction.
+async fn audit_segment(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (jar, client): (&AuthContext, &ClientInfo),
+    action: Action,
+    (env_id, key): (&str, &str),
+    details: Value,
+) -> Result<(), StatusCode> {
+    audit::record_env_change(
+        tx,
+        jar,
+        client,
+        action,
+        ("segment", key.to_string()),
+        details,
+        env_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the segment audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
 
 /// A flag re-expanded after a segment change, with its new revision.
 struct Rebroadcast {

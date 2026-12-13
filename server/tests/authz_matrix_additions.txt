@@ -1,5 +1,5 @@
 # Authorization matrix: routes added after v0.2.1 (HTTP status per route and principal).
-# Recorded by server/tests/authz_matrix.rs against v0.3.0 M5 (M1a, M1b, M2, M3, M4 and M5 rows), then reviewed row by row.
+# Recorded by server/tests/authz_matrix.rs against v0.3.0 M6 (M1a, M1b, M2, M3, M4, M5 and M6 rows), then reviewed row by row.
 # "-" = the row does not apply to the principal. v0.2.1 rows live in authz_matrix_v0.2.1.txt.
 # row                                                              anon sdk_env sdk_other sdk_foreign sdk_legacy viewer outsider ws_editor editor p_admin admin ed_ro ed_prop ed_rw ad_ro ad_prop ad_rw vw_rw out_rw pa_rw
 POST /api/users/{id}/disable                                      401     403       403         403        403    403      403       403    403     403   200   403     403   403   403     403   200   403    403   403
@@ -80,6 +80,14 @@ DELETE /api/users/{id}/tokens/{token_id}                          401     403   
 GET /api/admin-grant-requests                                     401     403       403         403        403    403      403       403    403     403 200#0   403     403   403 200#0   200#0 200#0   403    403   403
 POST /api/admin-grant-requests/{id}/approve                       401     403       403         403        403    403      403       403    403     403   404   403     403   403   403     403   403   403    403   403
 POST /api/admin-grant-requests/{id}/reject                        401     403       403         403        403    403      403       403    403     403   404   403     403   403   403     403   404   403    403   403
+GET /api/audit/events                                             401     403       403         403        403    200      403       403    200     200   200   200     200   200   200     200   200   200    403   200
+GET /api/audit/events [workspace]                                 401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+GET /api/audit/events/{id}                                        401     403       403         403        403    200      403       403    200     200   200   200     200   200   200     200   200   200    403   200
+GET /api/audit/events/{id} [workspace]                            401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+GET /api/audit/export                                             401     403       403         403        403    200      403       403    200     200   200   200     200   200   200     200   200   200    403   200
+GET /api/audit/export [workspace]                                 401     403       403         403        403    403      403       403    403     403   200   403     403   403   200     200   200   403    403   403
+GET /api/audit/settings                                           401     403       403         403        403    200      200       200    200     200   200   200     200   200   200     200   200   200    200   200
+PUT /api/audit/settings                                           401     403       403         403        403    403      403       403    403     403   200   403     403   403   403     403   403   403    403   403
 POST /api/projects/{project_id}/environments/{env_id}/protected   401     403       403         403        403    403      403       403    403     200   200   403     403   403   403     403   200   403    403   200
 POST /api/account/password                                        401     403       403         403        403    200      200       200    200     200   200   403     403   403   403     403   403   403    403   403
 POST /api/account/sessions/revoke-all                             401     403       403         403        403    200      200       200    200     200   200   403     403   403   403     403   403   403    403   403

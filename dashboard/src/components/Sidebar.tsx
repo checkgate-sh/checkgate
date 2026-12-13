@@ -1,6 +1,7 @@
 import { NavLink, useNavigate, useLocation } from 'react-router-dom'
 import {
   LayoutDashboard,
+  ShieldCheck,
   ToggleLeft,
   Users,
   Settings,
@@ -78,7 +79,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/exposure', icon: PieChart, label: 'Exposure' },
       { to: '/impressions', icon: Activity, label: 'Impressions' },
       { to: '/playground', icon: FlaskRound, label: 'Playground' },
-      { to: '/audit', icon: History, label: 'Audit Log' },
+      { to: '/audit', icon: History, label: 'Flag history' },
       { to: '/webhooks', icon: Webhook, label: 'Webhooks', adminOnly: true },
       { to: '/integrations', icon: MessageSquare, label: 'Chat Alerts', adminOnly: true },
     ],
@@ -105,6 +106,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/groups', icon: UsersRound, label: 'Groups', adminOnly: true },
       { to: '/service-accounts', icon: Bot, label: 'Service accounts', adminOnly: true },
       { to: '/roles', icon: KeyRound, label: 'Roles', adminOnly: true },
+      { to: '/audit-log', icon: ShieldCheck, label: 'Audit log', anyPermission: [P.auditRead] },
       { to: '/sdk-health', icon: Wifi, label: 'SDK Health' },
       { to: '/settings', icon: Settings, label: 'Settings', adminOnly: true },
     ],

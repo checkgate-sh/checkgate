@@ -1,0 +1,84 @@
+# Audit log
+
+<Since v="0.3.0" />
+
+The audit log records who did what in the workspace, and when. It covers:
+- sign-ins and sessions;
+- accounts, administrator grants, emergency access and sign-in recovery;
+- single sign-on providers, provisioning and group synchronization;
+- roles, project members and group access;
+- personal access tokens, service accounts and their tokens, and SDK keys;
+- projects and environments, including approval and protection;
+- flags, segments, experiments, scheduled changes and change requests;
+- webhooks and chat alerts;
+- audit exports and retention.
+
+Open it from **Workspace → Audit log** in the dashboard. Each flag's own history stays under **Environment → Flag history**, unchanged.
+
+## What an event contains
+
+| Field | Meaning |
+|---|---|
+| When | The database clock at the start of the change's transaction (a change and its events share one time) |
+| What happened | A stable action name (`flag.update`, `admin.service_account.token.create`, …) and its category |
+| Result | `success`, `failure` (wrong password, a test that could not reach its target) or `denied` (refused: locked out, disabled, not allowed) |
+| Who | The kind of actor (a person, a service account, an SDK key, or Checkgate itself, such as the scheduler or retention), its id, and its name or address *at the time*. The id never changes and is never reused, so renaming or deleting the account changes no event: the dashboard shows "(now …)" or "(deleted)" next to the recorded name |
+| How | A dashboard session, a personal access token or a service token, and the id of that session or token (never the secret) |
+| From | Client address and user agent |
+| Affected | What changed (a flag key, an account id, a token id, …), its project and environment |
+| Details | Before and after values where they matter: roles, policies, flags, segments, settings |
+
+A successful change and its event are written in **one database transaction**: an event is never lost while its change stands, and never recorded for a change that was rolled back. If the event cannot be written, the change fails. Failed and refused attempts change nothing and are recorded on their own.
+
+## What is never recorded
+
+Passwords, tokens of any kind, SDK key values, client secrets, webhook signing secrets, the path and query of webhook and chat-alert URLs (only the host), sign-in invite and recovery codes, and identity-provider claims beyond the mapped values. Every event's details pass through a filter on the server that also replaces any value shaped like a Checkgate credential, so a mistake in one handler cannot leak one. A failed sign-in does not record the address that was typed. Details larger than 16 KiB keep only their small fields; the full flag values stay in the flag's history.
+
+## Who can see what
+
+| | Workspace administrators | Others |
+|---|---|---|
+| Events of the whole workspace (sign-ins, accounts, single sign-on, tokens) | Yes | No |
+| Events of a project | Yes | With a role that includes **View the flag audit log** (`audit.read`) in that project, through their own membership, a group or, for a service account, its project role |
+| Where other people acted from (address, user agent, session or token id) | Yes | Only their own |
+| Change the retention period | From the dashboard, after a recent sign-in | No |
+
+The same rule applies to search, event details and exports. An event outside your access answers "not found", so its existence is not disclosed.
+
+## Search and filters
+
+Filter by category, result, kind of actor, date range and free text (part of the action, the affected id, or the actor's recorded name). Results are newest first, 50 per page, with **Older** and **Newer** to move through them. The order is fixed (time, then event id): paging repeats no event, and newer events never shift the pages you are reading.
+
+Free-text search is not indexed: on a large log, choose a date range first. Every query has a time limit; if it is reached, Checkgate asks you to narrow the search.
+
+## Export
+
+**Export** downloads the events that match the current filters:
+
+- **CSV**, for spreadsheets. Every cell is quoted. A cell that a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a carriage return) is prefixed with `'`, so it stays text.
+- **JSON Lines** (`.ndjson`, one event per line), for SIEM and log pipelines.
+
+An export covers at most **31 days** and **1,000,000 events**; export a longer period in parts. Events come oldest first. An export always ends at least **one minute before now** (the response header `X-Checkgate-Export-To` says where): an event carries the time its transaction started and appears when it commits, so the last minute is not settled yet. For a continuous feed, start each export at the previous one's `X-Checkgate-Export-To`; nothing is skipped or repeated. The download is streamed in batches, so a large export uses little memory on the server. At most two exports run at once per server; an export whose client reads nothing for a minute, or that runs for more than 15 minutes, is ended. Searches are limited to eight at a time per server, so the audit log never takes the connections flag changes and SDK streams need. Each export is itself an audit event (`audit.export`, with its filters).
+
+To feed a SIEM, run the export on a schedule with a token (see the [API reference](/api-reference#audit-log)). A workspace administrator's read-only personal access token can export everything. A service account's token can export a project's events.
+
+## Retention
+
+By default events are **kept forever**, as before 0.3.0. To delete old events:
+
+- **In the dashboard:** a workspace administrator chooses a period of at least 30 days (**Audit log → How long events are kept**). The change is audited.
+- **As the operator:** set `CHECKGATE_AUDIT_RETENTION_DAYS` (`0` keeps events forever, otherwise 1 to 3650 days). It overrides the dashboard, which then shows the period read-only.
+
+About once an hour, one server deletes events older than the period, in small batches, while the others wait. A pass that deleted events records one `audit.retention.purge` event by Checkgate itself. Deleted events are gone for good; nothing is rewritten or summarized.
+
+Deleting old events changes no access decision. Administrator tenure, revoked tokens and sessions, pending approvals and pending administrator grants are stored elsewhere. Each flag's history (Flag history) is not affected by audit retention.
+
+**Backups.** Retention deletes events from the database only. If you must keep them longer than the period (a legal hold, an investigation), export them or keep database backups for that time, before the period ends.
+
+## Limits of an ordinary database table
+
+The audit log is an ordinary PostgreSQL table. The dashboard and the API cannot change or delete an event, but anyone with write access to the database can: the operator, a database administrator, or a compromised database account. The log is **not tamper-proof**. If you need evidence that cannot be altered afterwards, export it continuously to a system that the Checkgate operator cannot change (a SIEM or write-once storage).
+
+The address of a request is the one resolved through `TRUSTED_PROXIES` (see [Self-hosting](/self-hosting)); behind an untrusted proxy it is the proxy's.
+
+While a rollback to 0.2.1 runs, 0.2.1 records flag changes in each flag's history only: nothing else is audited until 0.3.0 runs again, and that gap is not filled afterwards.
