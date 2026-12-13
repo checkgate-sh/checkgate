@@ -108,6 +108,21 @@ describe('administrators viewing a project (/projects/:id)', () => {
     expect(secret.closest('[aria-live],[role="status"]')).toBeNull()
   })
 
+  it('creates an SDK key in a dialog, like every other create flow, and gives focus back on cancel', async () => {
+    const user = userEvent.setup()
+    renderAdminView('/projects/p2?tab=keys')
+    await screen.findByText('Android')
+    const opener = screen.getByRole('button', { name: 'New SDK key' })
+    await user.click(opener)
+    const dialog = screen.getByRole('dialog', { name: 'New SDK key' })
+    expect(dialog).toHaveAttribute('aria-modal', 'true')
+    expect(within(dialog).getByLabelText('Key name')).toHaveFocus()
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(keysApi.create).not.toHaveBeenCalled()
+  })
+
   it('shows why an SDK key could not be created', async () => {
     const user = userEvent.setup()
     vi.mocked(keysApi.create).mockRejectedValue(new Error('Environment not found.'))

@@ -15,12 +15,12 @@ import {
   IconButton,
   Loading,
   codeClass,
-  formatDateTime,
   inputClass,
   selectClass,
   textareaClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from './ui'
 
 /** What a group synchronization outcome means, for administrators. */
@@ -290,7 +290,7 @@ export function ProviderProvisioning({ providerId }: { providerId: number }) {
           <ul className="mt-2 space-y-1 text-sm text-gray-800">
             {data.recent.map((e, i) => (
               <li key={`${e.at}-${i}`}>
-                <span className="text-gray-600">{formatDateTime(e.at)}</span>{' '}
+                <Timestamp className="text-gray-600" value={e.at} />{' '}
                 {e.action === 'auth.sso.provision'
                   ? (e.outcome === 'success' ? 'New account created' : provisionReasonText(e.reason))
                   : `${syncStatusText(e.status ?? '')}${e.added || e.removed ? ` (${e.added} added, ${e.removed} removed)` : ''}`}

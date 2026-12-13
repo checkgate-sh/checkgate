@@ -46,7 +46,7 @@ function link(name: string) {
   return screen.queryByRole('link', { name })
 }
 
-const ADMIN_ONLY = ['Webhooks', 'Chat alerts', 'Users', 'Groups', 'Roles', 'Service accounts', 'Single sign-on', 'Approvals', 'Projects', 'Settings']
+const ADMIN_ONLY = ['Webhooks', 'Chat alerts', 'Users', 'Groups', 'Roles', 'Service accounts', 'Single sign-on', 'Approvals', 'Projects', 'Workspace settings']
 const PERMISSION_BASED = ['Environments', 'Members', 'SDK keys', 'General', 'Audit log', 'Flag history']
 
 beforeEach(() => {

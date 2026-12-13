@@ -27,7 +27,7 @@ import {
   TabPanel,
   Td,
   Th,
-  formatDateTime,
+  Timestamp,
   inputClass,
   labelClass,
   selectClass,
@@ -95,7 +95,7 @@ const SPECIAL: Record<string, string> = {
 const VERBS: Record<string, string> = {
   create: 'created', update: 'changed', delete: 'deleted', revoke: 'revoked', rotate: 'rotated',
   add: 'added', remove: 'removed', set: 'given', disable: 'disabled', enable: 'reactivated',
-  approve: 'approved', reject: 'rejected', cancel: 'cancelled', request: 'requested',
+  approve: 'approved', reject: 'rejected', cancel: 'canceled', request: 'requested',
   promote: 'promoted', archive: 'archived', unarchive: 'restored', rename: 'renamed',
 }
 
@@ -211,11 +211,6 @@ export function auditErrorText(err: unknown): string {
   }
 }
 
-function formatTime(iso: string): string {
-  const d = new Date(iso)
-  return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })
-}
-
 /** `datetime-local` value ↔ ISO 8601. */
 function toIso(local: string): string | undefined {
   if (!local) return undefined
@@ -274,7 +269,7 @@ export function EventDetails({ event }: { event: AuditEvent }) {
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-sm sm:p-6">
       <DescriptionList
         items={[
-          { term: 'When', detail: formatTime(event.occurred_at) },
+          { term: 'When', detail: <Timestamp value={event.occurred_at} seconds /> },
           { term: 'Result', detail: outcome ? <Badge tone={outcome.tone}>{outcome.label}</Badge> : event.outcome },
           {
             term: 'Who',
@@ -385,7 +380,7 @@ function Retention({ settings, onSaved }: { settings: AuditSettings; onSaved: (s
       description={
         <>
           {retentionSummary(settings)}
-          {settings.last_purge_at ? ` Old events were last deleted ${formatTime(settings.last_purge_at)}.` : ''}
+          {settings.last_purge_at ? <> Old events were last deleted <Timestamp value={settings.last_purge_at} />.</> : ''}
         </>
       }
     >
@@ -397,7 +392,7 @@ function Retention({ settings, onSaved }: { settings: AuditSettings; onSaved: (s
           title={`Waiting for approval: keep events for ${periodText(pending.retention_days)}`}
           action={<Link to="/approvals" className="text-sm font-semibold underline underline-offset-2">Open Approvals</Link>}
         >
-          Asked by {pending.requested_by_name ?? 'a former administrator'}; expires {formatDateTime(pending.expires_at)}. Nothing changes until another administrator approves it. Choosing another period replaces this request.
+          Asked by {pending.requested_by_name ?? 'a former administrator'}; expires <Timestamp value={pending.expires_at} />. Nothing changes until another administrator approves it. Choosing another period replaces this request.
         </Notice>
       )}
       {settings.editable ? (
@@ -436,15 +431,35 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function ExportControls({ filters, from, maxDays }: { filters: AuditFilters; from: string; maxDays: number }) {
+/**
+ * The export, shown next to Apply: it exports what the applied filters show.
+ * The File System Access API streams the file to disk where available; other
+ * browsers download it natively (see `auditLogApi.exportToFile`). Cancel
+ * aborts the stream. The Export button stays mounted while it runs (busy, not
+ * removed), and focus that was on Cancel returns to it when the export ends,
+ * so focus is never dropped; a failure is announced (`role="alert"`).
+ */
+function useAuditExport(filters: AuditFilters, from: string) {
   const [format, setFormat] = useState<'csv' | 'ndjson'>('csv')
   const [bytes, setBytes] = useState<number | null>(null)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
   const abortRef = useRef<AbortController | null>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
   const running = bytes !== null
 
   useEffect(() => () => abortRef.current?.abort(), [])
+
+  // Cancel disappears when the export ends: if it had focus, the Export
+  // button (still in place) takes it back.
+  const wasRunning = useRef(false)
+  useEffect(() => {
+    const ended = wasRunning.current && !running
+    wasRunning.current = running
+    if (!ended) return
+    const active = document.activeElement
+    if (!active || active === document.body) buttonRef.current?.focus({ preventScroll: true })
+  }, [running])
 
   async function start() {
     setError('')
@@ -461,7 +476,7 @@ function ExportControls({ filters, from, maxDays }: { filters: AuditFilters; fro
       })
       if (result.mode === 'stream') setNote(`Export saved (${formatBytes(result.bytes)}).`)
       if (result.mode === 'native') setNote('Your browser is downloading the export. If the download fails, narrow the date range or filters.')
-      if (result.mode === 'cancelled' && result.bytes > 0) setNote('Export cancelled; the partial file was discarded.')
+      if (result.mode === 'cancelled' && result.bytes > 0) setNote('Export canceled; the partial file was discarded.')
     } catch (err) {
       setError(auditErrorText(err))
     } finally {
@@ -470,38 +485,39 @@ function ExportControls({ filters, from, maxDays }: { filters: AuditFilters; fro
     }
   }
 
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-end gap-2">
-        <div>
-          <label htmlFor="export-format" className={labelClass}>Export format</label>
-          <select id="export-format" value={format} onChange={e => setFormat(e.target.value as 'csv' | 'ndjson')} className={`${selectClass} mt-1.5 w-52`} disabled={running}>
-            <option value="csv">CSV (spreadsheet)</option>
-            <option value="ndjson">JSON Lines (SIEM)</option>
-          </select>
-        </div>
-        {running ? (
-          <>
-            <Button loading>Exporting… {bytes ? formatBytes(bytes) : ''}</Button>
-            <Button variant="ghost" icon={<X className="h-4 w-4" aria-hidden="true" />} onClick={() => abortRef.current?.abort()}>
-              Cancel export
-            </Button>
-          </>
-        ) : (
-          <Button icon={<Download className="h-4 w-4" aria-hidden="true" />} onClick={() => void start()}>
-            Export
-          </Button>
-        )}
+  const controls = (
+    <div role="group" aria-label="Export" className="flex flex-wrap items-end gap-2">
+      <div>
+        <label htmlFor="export-format" className={labelClass}>Export format</label>
+        <select id="export-format" value={format} onChange={e => setFormat(e.target.value as 'csv' | 'ndjson')} className={`${selectClass} mt-1.5 w-52`} disabled={running}>
+          <option value="csv">CSV (spreadsheet)</option>
+          <option value="ndjson">JSON Lines (SIEM)</option>
+        </select>
       </div>
-      <p className="text-sm text-gray-600">
-        Uses these filters and covers at most {maxDays} days (the last 7 days if no start is chosen). The file is written to disk as it arrives, so large exports do not fill the browser's memory.
-      </p>
-      <div aria-live="polite">
-        {note && <p role="status" className="text-sm text-gray-800">{note}</p>}
-        {error && <p role="alert" className="text-sm font-medium text-red-700">{error}</p>}
-      </div>
+      <Button
+        ref={buttonRef}
+        loading={running}
+        icon={<Download className="h-4 w-4" aria-hidden="true" />}
+        onClick={() => void start()}
+      >
+        {running ? `Exporting… ${bytes ? formatBytes(bytes) : ''}`.trim() : 'Export'}
+      </Button>
+      {running && (
+        <Button variant="ghost" icon={<X className="h-4 w-4" aria-hidden="true" />} onClick={() => abortRef.current?.abort()}>
+          Cancel export
+        </Button>
+      )}
     </div>
   )
+
+  const status = (
+    <div aria-live="polite" className="space-y-1">
+      {note && <p role="status" className="text-sm text-gray-800">{note}</p>}
+      {error && <ErrorBanner message={`The export did not finish. ${error}`} />}
+    </div>
+  )
+
+  return { controls, status }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +612,7 @@ export default function EnterpriseAudit() {
   const page = cursors.length
   const categories = settings?.categories ?? []
   const exportFrom = toIso(applied.from) ?? new Date(Date.now() - 7 * 86_400_000).toISOString()
+  const exporter = useAuditExport(filters, exportFrom)
 
   const header = (
     <PageHeader
@@ -629,7 +646,7 @@ export default function EnterpriseAudit() {
       )}
       <form
         aria-label="Filters"
-        className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-6"
+        className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-5"
         onSubmit={e => { e.preventDefault(); setApplied(draft) }}
       >
         <div className="lg:col-span-2">
@@ -659,10 +676,6 @@ export default function EnterpriseAudit() {
             {Object.entries(ACTOR_KIND).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </div>
-        <div className="flex gap-2">
-          <Button type="submit" variant="primary" className="flex-1" icon={<Filter className="h-4 w-4" aria-hidden="true" />}>Apply</Button>
-          <IconButton label="Clear filters" icon={<RotateCcw />} onClick={() => { setDraft(EMPTY); setApplied(EMPTY) }} className="h-9 w-9 border border-gray-300" />
-        </div>
         <div>
           <label htmlFor="audit-from" className={labelClass}>From</label>
           <input id="audit-from" type="datetime-local" className={`${inputClass} mt-1.5`} value={draft.from} onChange={e => setDraft({ ...draft, from: e.target.value })} />
@@ -671,9 +684,23 @@ export default function EnterpriseAudit() {
           <label htmlFor="audit-to" className={labelClass}>To</label>
           <input id="audit-to" type="datetime-local" className={`${inputClass} mt-1.5`} value={draft.to} onChange={e => setDraft({ ...draft, to: e.target.value })} />
         </div>
-        <div className="flex flex-wrap items-center gap-3 lg:col-span-4">
+        <div className="flex flex-wrap items-center gap-3 sm:col-span-2 lg:col-span-3">
           <Button variant="link" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 86_400_000)), to: '' })}>Last 24 hours</Button>
           <Button variant="link" onClick={() => setDraft({ ...draft, from: localInput(new Date(Date.now() - 7 * 86_400_000)), to: '' })}>Last 7 days</Button>
+        </div>
+        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 border-t border-gray-200 pt-3 sm:col-span-2 lg:col-span-5">
+          <div className="flex gap-2">
+            <Button type="submit" variant="primary" icon={<Filter className="h-4 w-4" aria-hidden="true" />}>Apply</Button>
+            <IconButton label="Clear filters" icon={<RotateCcw />} onClick={() => { setDraft(EMPTY); setApplied(EMPTY) }} className="h-9 w-9 border border-gray-300" />
+          </div>
+          {exporter.controls}
+        </div>
+        <div className="space-y-2 sm:col-span-2 lg:col-span-5">
+          <p className="text-sm text-gray-600">
+            Export saves the events that match the applied filters, for a spreadsheet or a SIEM: at most {settings?.export_max_days ?? 31} days (the
+            last 7 days if no start is chosen). The file is written to disk as it arrives, so large exports do not fill the browser&apos;s memory.
+          </p>
+          {exporter.status}
         </div>
       </form>
       {draft.q.trim() && !draft.from && (
@@ -702,7 +729,7 @@ export default function EnterpriseAudit() {
           >
             {events.map(e => (
               <tr key={e.id} className="hover:bg-gray-50" aria-busy={loading || undefined}>
-                <Td className="whitespace-nowrap text-gray-700">{formatTime(e.occurred_at)}</Td>
+                <Td className="whitespace-nowrap text-gray-700"><Timestamp value={e.occurred_at} seconds /></Td>
                 <Td>
                   <button type="button" className="text-left font-medium text-gray-900 underline-offset-2 hover:underline" onClick={() => void openEvent(e)}>
                     {actionLabel(e.action)}
@@ -732,10 +759,6 @@ export default function EnterpriseAudit() {
           </Button>
         </nav>
       </div>
-
-      <SectionCard icon={Download} title="Export" description="Download the events that match the current filters, for a spreadsheet or a SIEM.">
-        <ExportControls filters={filters} from={exportFrom} maxDays={settings?.export_max_days ?? 31} />
-      </SectionCard>
     </div>
   )
 
@@ -764,7 +787,7 @@ export default function EnterpriseAudit() {
         </>
       )}
 
-      <Drawer open={open !== null} title={open ? actionLabel(open.action) : ''} subtitle={open ? formatTime(open.occurred_at) : undefined} onClose={() => setOpen(null)}>
+      <Drawer open={open !== null} title={open ? actionLabel(open.action) : ''} subtitle={open ? <Timestamp value={open.occurred_at} seconds /> : undefined} onClose={() => setOpen(null)}>
         {open && <EventDetails event={open} />}
       </Drawer>
     </div>

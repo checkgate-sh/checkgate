@@ -127,7 +127,7 @@ export const NAV: readonly NavSection[] = [
     items: [
       { to: '/projects', label: 'Projects', icon: FolderKanban, scope: 'workspace', adminOnly: true },
       { to: '/audit-log', label: 'Audit log', icon: ScrollText, scope: 'workspace', anyPermission: [P.auditRead] },
-      { to: '/settings', label: 'Settings', icon: Settings, scope: 'workspace', adminOnly: true, end: true },
+      { to: '/settings', label: 'Workspace settings', icon: Settings, scope: 'workspace', adminOnly: true, end: true },
     ],
   },
 ]

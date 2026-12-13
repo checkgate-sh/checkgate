@@ -1,27 +1,51 @@
-/** Dates and durations in the reader's locale (v0.3.0 M7: one helper for every page). */
+/**
+ * Dates and durations in the reader's locale (v0.3.0 M7: one helper for every
+ * page). Month names are spelled out and times use a 24-hour clock, so a
+ * date never reads two ways ("Dec 13, 2026, 14:05" — not "12/13/26" vs
+ * "13/12/26"). In JSX use {@link Timestamp}: it adds the exact ISO time as
+ * `<time dateTime>` and a tooltip.
+ */
 
-/** "13 Dec 2026, 14:05" (or "—" when absent / invalid). */
-export function formatDateTime(value: string | number | Date | null | undefined): string {
-  if (value == null || value === '') return '—'
+type DateInput = string | number | Date | null | undefined
+
+function toDate(value: DateInput): Date | null {
+  if (value == null || value === '') return null
   const d = value instanceof Date ? value : new Date(value)
-  if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  return Number.isNaN(d.getTime()) ? null : d
 }
 
-/** "13 Dec 2026". */
-export function formatDate(value: string | number | Date | null | undefined): string {
-  if (value == null || value === '') return '—'
-  const d = value instanceof Date ? value : new Date(value)
-  if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString(undefined, { dateStyle: 'medium' })
+/** The exact instant as ISO 8601 UTC ("2026-12-13T14:05:00.000Z"), or undefined. */
+export function isoTime(value: DateInput): string | undefined {
+  return toDate(value)?.toISOString()
+}
+
+/** "Dec 13, 2026, 14:05" (with `seconds`, "Dec 13, 2026, 14:05:09"); "—" when absent or invalid. */
+export function formatDateTime(value: DateInput, { seconds = false }: { readonly seconds?: boolean } = {}): string {
+  const d = toDate(value)
+  if (!d) return '—'
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: seconds ? '2-digit' : undefined,
+    hourCycle: 'h23',
+  })
+}
+
+/** "Dec 13, 2026". */
+export function formatDate(value: DateInput): string {
+  const d = toDate(value)
+  if (!d) return '—'
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
 /** "5 minutes ago", "in 3 days"; falls back to the date beyond 30 days. */
-export function relativeTime(value: string | number | Date | null | undefined, now: number = Date.now()): string {
-  if (value == null || value === '') return '—'
-  const d = value instanceof Date ? value : new Date(value)
+export function relativeTime(value: DateInput, now: number = Date.now()): string {
+  const d = toDate(value)
+  if (!d) return '—'
   const t = d.getTime()
-  if (Number.isNaN(t)) return '—'
   const diff = t - now
   const abs = Math.abs(diff)
   const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })

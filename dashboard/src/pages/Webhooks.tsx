@@ -19,10 +19,10 @@ import {
   Th,
   Toggle,
   codeClass,
-  formatDateTime,
   inputClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 // ---------------------------------------------------------------------------
@@ -104,7 +104,7 @@ function DeliveryLog({ envId, webhook, onClose }: { envId: string; webhook: Webh
         >
           {rows.map(d => (
             <tr key={d.id}>
-              <Td className="whitespace-nowrap text-gray-600">{formatDateTime(Number(d.delivered_at) * 1000)}</Td>
+              <Td className="whitespace-nowrap text-gray-600"><Timestamp value={Number(d.delivered_at) * 1000} /></Td>
               <Td><span title={d.event}>{eventName(d.event)}</span></Td>
               <Td><DeliveryStatus code={d.status_code} error={d.error} /></Td>
               <Td className="max-w-xs truncate text-gray-700">{d.error ?? d.response_body ?? '—'}</Td>
@@ -220,7 +220,7 @@ function WebhookDialog({
                 icon={showSecret ? <EyeOff /> : <Eye />}
                 aria-pressed={showSecret}
                 onClick={() => setShowSecret(s => !s)}
-                className="h-[38px] w-[38px] border border-gray-300"
+                className="!h-auto min-h-9 !w-9 self-stretch border border-gray-300"
               />
             </div>
           )}

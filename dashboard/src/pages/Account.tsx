@@ -167,7 +167,7 @@ export function SessionsSection() {
     <SectionCard
       icon={Laptop}
       title="Where you're signed in"
-      description="Every browser signed in to your account. Sign out any you don't recognise; it ends at once on every server."
+      description="Every browser signed in to your account. Sign out any you don't recognize; it ends at once on every server."
       actions={
         <Button
           variant="secondary"
