@@ -63,10 +63,31 @@ OPERATOR_TOKEN="$(api POST /api/tokens '{"name":"operator","scope":"read_write"}
 # operator's even though the server records the same requester.
 OPERATOR_TOKEN_2="$(api POST /api/tokens '{"name":"same-account","scope":"read_write"}' "$WORK/op.jar" | json "['token']")"
 
+# v0.3.0: the operator as a service account (an automation identity, not a
+# person): an editor role in the project and two of its tokens. Its
+# permissions are capped (it never approves); the reviewer is a person.
+SA_ID="$(api POST /api/service-accounts '{"name":"k8s-operator","description":"operator e2e"}' | json "['id']")"
+api PUT "/api/service-accounts/$SA_ID/projects/$PROJECT" '{"role":"editor"}' >/dev/null
+SA_TOKEN="$(api POST "/api/service-accounts/$SA_ID/tokens" '{"name":"op","scope":"read_write","expires_in_days":1}' | json "['token']")"
+SA_TOKEN_2="$(api POST "/api/service-accounts/$SA_ID/tokens" '{"name":"op-2","scope":"read_write","expires_in_days":1}' | json "['token']")"
+
 cd "$HERE/../.."
-CHECKGATE_E2E_URL="$BASE" CHECKGATE_E2E_ENV="$ENV_ID" \
-  CHECKGATE_E2E_OPERATOR_TOKEN="$OPERATOR_TOKEN" CHECKGATE_E2E_OPERATOR_TOKEN_2="$OPERATOR_TOKEN_2" \
-  CHECKGATE_E2E_REVIEWER_TOKEN="$REVIEWER_TOKEN" \
-  go test -count=1 -run TestRealServerApproval -v ./internal/controller/ || {
-    echo "=== server log ==="; cat "$WORK/server.log"; exit 1;
-  }
+# run_as LABEL OPERATOR_TOKEN OPERATOR_TOKEN_2
+run_as() {
+  echo "=== TestRealServerApproval: operator as $1 ==="
+  CHECKGATE_E2E_URL="$BASE" CHECKGATE_E2E_ENV="$ENV_ID" \
+    CHECKGATE_E2E_OPERATOR_TOKEN="$2" CHECKGATE_E2E_OPERATOR_TOKEN_2="$3" \
+    CHECKGATE_E2E_REVIEWER_TOKEN="$REVIEWER_TOKEN" \
+    go test -count=1 -run TestRealServerApproval -v ./internal/controller/ || {
+      echo "=== server log ==="; cat "$WORK/server.log"; exit 1;
+    }
+}
+run_as "a person's personal access tokens" "$OPERATOR_TOKEN" "$OPERATOR_TOKEN_2"
+run_as "a service account's tokens" "$SA_TOKEN" "$SA_TOKEN_2"
+
+# The service account never approves, even through the API directly.
+PENDING="$(curl -sf "$BASE/api/environments/$ENV_ID/change-requests?status=pending" -H "Authorization: Bearer $REVIEWER_TOKEN" | json "")"
+STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/environments/$ENV_ID/change-requests/999999/approve" \
+  -H "Authorization: Bearer $SA_TOKEN" -H 'Content-Type: application/json' --data '{}')"
+[ "$STATUS" = 403 ] || { echo "service token approve: HTTP $STATUS (want 403)"; exit 1; }
+echo "service account cannot approve (403); pending after both runs: $PENDING"
