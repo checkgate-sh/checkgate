@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- **Kubernetes operator: only labelled token Secrets (#111). Action required:**
+  the operator now uses only Secrets labelled `checkgate.sh/operator-token: "true"`
+  and caches no other Secret; label your token Secrets before upgrading (operator
+  README, "Upgrading to 0.3.0"). `--require-token-label=false` keeps the old
+  behaviour for a transition. New `--allowed-server-urls` restricts which servers a
+  `FeatureFlag` may send its token to.
+- **Kubernetes operator: an object that cannot write a flag no longer holds it
+  (#112).** Conflict arbitration (oldest wins) now only compares objects whose
+  Secret and server the operator accepts and whose token Checkgate has not
+  rejected (new reason `CredentialRejected`); before, an older object with a
+  refused or missing Secret left the flag unmanaged. The ClusterRole no longer
+  grants `create`/`delete` on `featureflags`.
+- **Go client (`checkgate-go`, used by the operator and the Terraform provider)**
+  never follows redirects and refuses successful responses over 8 MiB.
 - **A shorter audit retention period needs a second administrator.** In the
   dashboard (`PUT /api/audit/settings`), shortening how long audit events
   are kept is a request (`202`, `retention_request`) that another
