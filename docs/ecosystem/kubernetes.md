@@ -137,7 +137,8 @@ spec:
   either. `--require-token-label=false` restores the 0.2.x behaviour for one transition.
 - **Allowed servers** <Since v="0.3.0" />: `--allowed-server-urls=https://flags.example.com`
   (comma-separated `scheme://host[:port]`) refuses any other `spec.server.url` (reason
-  `ServerNotAllowed`) before the Secret is read. Empty (the default) allows any server.
+  `ServerNotAllowed`) before the Secret is read. Empty (the default) allows any server and logs a
+  warning at startup; set it in shared clusters.
 - **Conflicts only between objects that can write** <Since v="0.3.0" />: an older `FeatureFlag`
   whose Secret is refused, unlabelled, missing or empty, whose server is not allowed, or whose
   token Checkgate rejected (reason `CredentialRejected`) no longer holds the flag. Tenants must

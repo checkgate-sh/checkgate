@@ -249,12 +249,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(max_connections = max_conns, "Connecting to PostgreSQL");
 
+    // Checkgate's connections carry an application name (`checkgate`, unless
+    // DATABASE_URL names one): the audit export window counts only their
+    // open transactions (M8 review M3).
+    let mut connect_options: sqlx::postgres::PgConnectOptions = db_url.parse().map_err(|e| {
+        error!(error = %e, "DATABASE_URL is not a valid PostgreSQL URL");
+        e
+    })?;
+    if !db_url.contains("application_name") {
+        connect_options = connect_options.application_name("checkgate");
+    }
     let db = PgPoolOptions::new()
         .max_connections(max_conns)
         // Fail a request that cannot get a connection, rather than holding it
         // for sqlx's default 30 s while the pool is exhausted.
         .acquire_timeout(Duration::from_secs(10))
-        .connect(&db_url)
+        .connect_with(connect_options)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to connect to PostgreSQL");
@@ -631,6 +641,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler = tokio::spawn(scheduler::run(app_state.clone(), shutdown.clone()));
     // Expired session cleanup (hourly, one instance at a time cluster-wide).
     let session_cleanup = tokio::spawn(sessions::run_cleanup(db.clone(), shutdown.clone()));
+    // This instance's CHECKGATE_AUDIT_RETENTION_DAYS, for the others to
+    // compare (recorded now, refreshed hourly, removed at shutdown).
+    if let Err(e) = audit_retention::record_pin(&db, audit_retention_config).await {
+        warn!(error = %e, "Could not record this instance's audit retention setting");
+    }
+    let retention_pin = tokio::spawn(audit_retention::run_pin_heartbeat(
+        db.clone(),
+        audit_retention_config,
+        shutdown.clone(),
+    ));
     // Analytics retention (multi-instance safe: one pass at a time cluster-wide).
     let retention = tokio::spawn(analytics_retention::run(
         db.clone(),
@@ -830,6 +850,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("scheduler", scheduler),
         ("analytics retention", retention),
         ("session cleanup", session_cleanup),
+        ("audit retention setting", retention_pin),
     ] {
         // Each was cancelled above and stops at its next await point.
         if tokio::time::timeout(Duration::from_secs(2), task)
