@@ -434,6 +434,21 @@ pub async fn sse_handler(
             .await
             .map_err(|_| internal())?
     };
+    // The middleware read the credential before `rx` existed, and this
+    // handler may then have waited up to SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS for
+    // a permit: a session or token revoked meanwhile published its
+    // RECHECK_ACCESS before this stream could hear it. Check once now; any
+    // later revocation reaches `rx` (review M8, B1).
+    if let Some(s) = &scope {
+        match s.still_authorized(&state.db).await {
+            Ok(true) => {}
+            Ok(false) => {
+                metrics.reject(RejectReason::forbidden);
+                return Err(forbidden());
+            }
+            Err(()) => return Err(internal()),
+        }
+    }
     let allowed_envs: HashSet<String> = env_ids.iter().cloned().collect();
     // Read bootstrap before opening the stream. A query failure must not signal an empty, ready store.
     let mut bootstrap = Vec::new();
