@@ -50,8 +50,9 @@ spec:
 # 1. Install the CRD.
 kubectl apply -f config/crd/bases/flags.checkgate.io_featureflags.yaml
 
-# 2. Create the token Secret (never commit it).
+# 2. Create the token Secret (never commit it) and label it for the operator.
 kubectl create secret generic checkgate-token --from-literal=token=pat_xxx
+kubectl label secret checkgate-token checkgate.sh/operator-token=true
 
 # 3. Run the controller. No prebuilt image or Deployment manifest is published
 #    yet; run it against your kubeconfig (from integrations/kubernetes-operator):
@@ -70,6 +71,7 @@ Reference a `read_write` token stored in a Secret, then declare one or more flag
 
 ```bash
 kubectl create secret generic checkgate-token --from-literal=token=pat_xxx
+kubectl label secret checkgate-token checkgate.sh/operator-token=true
 ```
 
 ```yaml
@@ -129,6 +131,22 @@ spec:
   another namespace is refused (`Ready=False`, reason `SecretNotAllowed`) unless the operator runs
   with `--allow-cross-namespace-secrets` — otherwise anyone who may create a FeatureFlag could have
   the operator send any Secret to a server URL of their choosing.
+- **Only labelled token Secrets** <Since v="0.3.0" />: the operator reads and sends only Secrets
+  labelled `checkgate.sh/operator-token: "true"`; an unlabelled one is refused (`Ready=False`,
+  reason `SecretNotLabelled`) and its value is never read. Unlabelled Secrets are not cached
+  either. `--require-token-label=false` restores the 0.2.x behaviour for one transition.
+- **Allowed servers** <Since v="0.3.0" />: `--allowed-server-urls=https://flags.example.com`
+  (comma-separated `scheme://host[:port]`) refuses any other `spec.server.url` (reason
+  `ServerNotAllowed`) before the Secret is read. Empty (the default) allows any server.
+- **Conflicts only between objects that can write** <Since v="0.3.0" />: an older `FeatureFlag`
+  whose Secret is refused, unlabelled, missing or empty, whose server is not allowed, or whose
+  token Checkgate rejected (reason `CredentialRejected`) no longer holds the flag. Tenants must
+  not be able to write `featureflags/status`.
+- **Upgrading to 0.3.0 — action required:** label every Secret a `FeatureFlag` references before
+  starting the 0.3.0 operator, in the Secret's own namespace (the FeatureFlag's, or
+  `tokenSecretRef.namespace` with `--allow-cross-namespace-secrets`). The
+  [operator README](https://github.com/checkgate-sh/checkgate/tree/main/integrations/kubernetes-operator#upgrading-to-030)
+  has a one-line command.
 - **Upgrading the operator:** re-apply the CRD (`kubectl apply -f config/crd/bases/`) before
   starting a newer operator; older CRDs drop the status fields newer operators record.
 - Run one replica, or several with `--leader-elect`. Full behaviour is described in the

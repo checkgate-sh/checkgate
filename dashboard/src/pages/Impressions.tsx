@@ -23,6 +23,8 @@ import {
   inputClass,
   labelClass,
   selectClass,
+  formatDateTime,
+  Timestamp,
 } from '../components/ui'
 
 const PAGE_SIZE = 50
@@ -64,13 +66,10 @@ function ValueBadge({ value }: { value: string }) {
   return <Badge tone={value === 'true' ? 'brand' : value === 'false' ? 'neutral' : 'info'}>{value}</Badge>
 }
 
-function formatTime(iso: string) {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
-  })
-}
+const formatTime = (iso: string) => formatDateTime(iso, { seconds: true })
 
-function relativeTime(iso: string) {
+/** The live stream's own second-level "12s ago" (the shared helper starts at minutes). */
+function streamAgo(iso: string) {
   const diff = Date.now() - new Date(iso).getTime()
   if (diff < 5000) return 'just now'
   if (diff < 60000) return `${Math.floor(diff / 1000)}s ago`
@@ -131,7 +130,7 @@ function StatsTable({ stats }: { stats: ImpressionStats[] }) {
               </div>
             </Td>
             <Td className="tabular-nums">{s.unique_users.toLocaleString()}</Td>
-            <Td className="whitespace-nowrap text-xs text-gray-600">{s.last_seen ? formatTime(s.last_seen) : '—'}</Td>
+            <Td className="whitespace-nowrap text-xs text-gray-600"><Timestamp value={s.last_seen} seconds /></Td>
           </tr>
         )
       })}
@@ -163,7 +162,7 @@ function RecentTable({ items, total, offset, onPage, filtered }: { items: Impres
       >
         {items.map(imp => (
           <tr key={imp.id}>
-            <Td className="whitespace-nowrap text-xs tabular-nums text-gray-600">{formatTime(imp.evaluated_at)}</Td>
+            <Td className="whitespace-nowrap text-xs tabular-nums text-gray-600"><Timestamp value={imp.evaluated_at} seconds /></Td>
             <Td>
               <span className="font-mono text-xs font-semibold text-brand-700">{imp.flag_key}</span>
             </Td>
@@ -421,8 +420,8 @@ function EvaluationStream() {
                     )}
                   </Td>
                   <Td className="whitespace-nowrap text-xs tabular-nums text-gray-600">
-                    <time dateTime={imp.evaluated_at} title={when}>
-                      {relativeTime(imp.evaluated_at)}
+                    <time dateTime={imp.evaluated_at} title={`${when} (${imp.evaluated_at})`}>
+                      {streamAgo(imp.evaluated_at)}
                     </time>
                   </Td>
                   <Td>

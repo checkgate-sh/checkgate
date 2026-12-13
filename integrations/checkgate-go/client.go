@@ -23,6 +23,17 @@ import (
 // HTTP client of their own.
 const DefaultTimeout = 30 * time.Second
 
+// MaxResponseBytes caps the body of a successful response. A larger body is
+// refused with ErrResponseTooLarge rather than read into memory: the server
+// URL may come from configuration a less trusted party writes (a Kubernetes
+// FeatureFlag), and an unbounded body would let such a server exhaust the
+// caller's memory.
+const MaxResponseBytes = 8 << 20
+
+// ErrResponseTooLarge is returned when a successful response body exceeds
+// MaxResponseBytes.
+var ErrResponseTooLarge = errors.New("checkgate: response body too large")
+
 // Client talks to a Checkgate server. Construct it with NewClient.
 type Client struct {
 	baseURL    string
@@ -35,6 +46,8 @@ type Client struct {
 type Option func(*Client)
 
 // WithHTTPClient supplies a custom *http.Client (timeouts, transport, proxies).
+// The Client uses a copy of it that never follows redirects (see NewClient);
+// hc itself is not modified.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) { c.httpClient = hc }
 }
@@ -46,6 +59,11 @@ func WithUserAgent(ua string) Option {
 
 // NewClient returns a Client for baseURL (e.g. "https://flags.example.com")
 // authenticating with token (a personal access token or SDK key).
+//
+// Redirects are never followed: the management API does not redirect, and
+// following one could resend the token (Go keeps it on a same-host redirect,
+// including https to http) and replay a write elsewhere. A 3xx answer is
+// returned as an *APIError.
 func NewClient(baseURL, token string, opts ...Option) (*Client, error) {
 	if baseURL == "" {
 		return nil, errors.New("checkgate: baseURL is required")
@@ -61,10 +79,18 @@ func NewClient(baseURL, token string, opts ...Option) (*Client, error) {
 	for _, o := range opts {
 		o(c)
 	}
-	if c.httpClient == nil {
-		c.httpClient = &http.Client{Timeout: DefaultTimeout}
+	hc := http.Client{Timeout: DefaultTimeout}
+	if c.httpClient != nil {
+		hc = *c.httpClient
 	}
+	hc.CheckRedirect = noRedirects
+	c.httpClient = &hc
 	return c, nil
+}
+
+// noRedirects makes the HTTP client return a redirect response as it is.
+func noRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // APIError is returned for any non-2xx response. It carries the HTTP status so
@@ -134,7 +160,14 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) (in
 	}
 
 	if out != nil && resp.StatusCode != http.StatusNoContent {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		b, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+		if err != nil {
+			return resp.StatusCode, fmt.Errorf("checkgate: reading response: %w", err)
+		}
+		if len(b) > MaxResponseBytes {
+			return resp.StatusCode, fmt.Errorf("%w: %s %s sent more than %d bytes", ErrResponseTooLarge, method, path, MaxResponseBytes)
+		}
+		if err := json.Unmarshal(b, out); err != nil {
 			return resp.StatusCode, fmt.Errorf("checkgate: decoding response: %w", err)
 		}
 	}

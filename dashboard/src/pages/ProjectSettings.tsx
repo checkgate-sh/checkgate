@@ -20,6 +20,7 @@ import { ProjectAccess, ProjectGroups } from '../components/ProjectGroups'
 import {
   Button,
   CredentialKinds,
+  Dialog,
   EmptyState,
   ErrorBanner,
   Field,
@@ -37,12 +38,12 @@ import {
   Th,
   buttonClass,
   codeClass,
-  formatDate,
   inputClass,
   pageOf,
   selectClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 type Section = 'members' | 'keys' | 'settings'
@@ -175,10 +176,45 @@ function SdkKeysPanel({ projectId, projectName }: { projectId: string; projectNa
   const list = keys ?? []
   const page = pageOf(list, offset, PAGE_SIZE)
   const noEnvironments = environments !== null && environments.length === 0
+  const closeCreate = () => { setShowCreate(false); setNewKeyName(''); setCreateError('') }
 
   return (
     <div className="space-y-6">
       <CredentialKinds highlight="sdk" />
+
+      <Dialog
+        open={showCreate}
+        onClose={closeCreate}
+        dismissible={!creating}
+        title="New SDK key"
+        description={`The key reads flag values from one environment of ${projectName}. It is shown once.`}
+        footer={
+          <>
+            <Button onClick={closeCreate} disabled={creating}>Cancel</Button>
+            <Button type="submit" form="new-sdk-key-form" variant="primary" loading={creating} disabled={!newKeyName.trim() || !newKeyEnvId}>
+              Create SDK key
+            </Button>
+          </>
+        }
+      >
+        <form id="new-sdk-key-form" onSubmit={e => void handleCreate(e)} className="space-y-4">
+          {createError && <ErrorBanner message={createError} />}
+          <Field label="Key name" hint="For example: iOS app, production">
+            {props => (
+              <input {...props} data-autofocus type="text" value={newKeyName} onChange={e => setNewKeyName(e.target.value)} className={inputClass} />
+            )}
+          </Field>
+          <Field label="Environment">
+            {props => (
+              <select {...props} value={newKeyEnvId} onChange={e => setNewKeyEnvId(e.target.value)} disabled={!environments} className={selectClass}>
+                {(environments ?? []).map(env => (
+                  <option key={env.id} value={env.id}>{env.name}</option>
+                ))}
+              </select>
+            )}
+          </Field>
+        </form>
+      </Dialog>
 
       {revealedKey && (
         <SecretReveal
@@ -195,57 +231,14 @@ function SdkKeysPanel({ projectId, projectName }: { projectId: string; projectNa
         description={`Each key belongs to one environment of ${projectName}. Applications use it to read flag values.`}
         bodyClassName=""
         actions={
-          !showCreate && (
-            <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setShowCreate(true)} disabled={noEnvironments}>
-              New SDK key
-            </Button>
-          )
+          <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setShowCreate(true)} disabled={noEnvironments}>
+            New SDK key
+          </Button>
         }
       >
         {envError && <ErrorBanner className="m-5" message={envError} />}
         {noEnvironments && !envError && (
           <Notice className="m-5" tone="info">This project has no environments yet. Add one before creating an SDK key.</Notice>
-        )}
-
-        {showCreate && (
-          <form onSubmit={e => void handleCreate(e)} className="space-y-4 border-b border-gray-200 bg-gray-50 p-5">
-            {createError && <ErrorBanner message={createError} />}
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Key name" hint="For example: iOS app, production">
-                {props => (
-                  <input
-                    {...props}
-                    autoFocus
-                    type="text"
-                    value={newKeyName}
-                    onChange={e => setNewKeyName(e.target.value)}
-                    className={inputClass}
-                  />
-                )}
-              </Field>
-              <Field label="Environment">
-                {props => (
-                  <select
-                    {...props}
-                    value={newKeyEnvId}
-                    onChange={e => setNewKeyEnvId(e.target.value)}
-                    disabled={!environments}
-                    className={selectClass}
-                  >
-                    {(environments ?? []).map(env => (
-                      <option key={env.id} value={env.id}>{env.name}</option>
-                    ))}
-                  </select>
-                )}
-              </Field>
-            </div>
-            <div className="flex gap-2">
-              <Button type="submit" variant="primary" loading={creating} disabled={!newKeyName.trim() || !newKeyEnvId}>
-                Create SDK key
-              </Button>
-              <Button onClick={() => { setShowCreate(false); setNewKeyName(''); setCreateError('') }}>Cancel</Button>
-            </div>
-          </form>
         )}
 
         {loadError ? (
@@ -279,7 +272,7 @@ function SdkKeysPanel({ projectId, projectName }: { projectId: string; projectNa
                     <Td className="font-medium text-gray-900">{k.name}</Td>
                     <Td>{k.environment_name}</Td>
                     <Td><code className={codeClass}>{k.prefix.endsWith('…') ? k.prefix : `${k.prefix}…`}</code></Td>
-                    <Td className="whitespace-nowrap text-gray-600">{formatDate(k.created_at)}</Td>
+                    <Td className="whitespace-nowrap text-gray-600"><Timestamp value={k.created_at} format="date" /></Td>
                     <Td className="text-right">
                       <IconButton
                         label={`Revoke SDK key ${k.name}`}
@@ -319,6 +312,7 @@ function MembersPanel({ projectId, projectName, canManage }: { projectId: string
   const [addUserId, setAddUserId] = useState<number | ''>('')
   const [addRole, setAddRole] = useState<number | ''>('')
   const [adding, setAdding] = useState(false)
+  const [addError, setAddError] = useState('')
   const [updatingId, setUpdatingId] = useState<number | null>(null)
   const [removingId, setRemovingId] = useState<number | null>(null)
 
@@ -351,14 +345,16 @@ function MembersPanel({ projectId, projectName, canManage }: { projectId: string
     e.preventDefault()
     if (addUserId === '' || addRole === '') return
     setAdding(true)
-    setActionError('')
+    setAddError('')
     try {
       await projectsApi.addMember(projectId, addUserId, addRole)
+      const name = availableUsers.find(u => u.id === addUserId)?.name ?? 'The person'
       setShowAddForm(false)
       setAddUserId('')
+      toast.success(`${name} added to ${projectName}.`)
       await load()
     } catch (err) {
-      setActionError(messageOf(err))
+      setAddError(messageOf(err))
     } finally {
       setAdding(false)
     }
@@ -398,6 +394,12 @@ function MembersPanel({ projectId, projectName, canManage }: { projectId: string
     }
   }
 
+  function closeAdd() {
+    setShowAddForm(false)
+    setAddUserId('')
+    setAddError('')
+  }
+
   const roleOptions = roles.map(r => (
     <option key={r.id} value={r.id}>{r.name}{r.builtin ? '' : ' (custom)'}</option>
   ))
@@ -414,7 +416,7 @@ function MembersPanel({ projectId, projectName, canManage }: { projectId: string
         }
         bodyClassName=""
         actions={
-          canManage && !showAddForm && (
+          canManage && (
             <Button
               variant="primary"
               size="sm"
@@ -430,33 +432,40 @@ function MembersPanel({ projectId, projectName, canManage }: { projectId: string
       >
         {actionError && <ErrorBanner className="m-5" message={actionError} />}
 
-        {canManage && showAddForm && (
-          <form onSubmit={e => void handleAdd(e)} className="space-y-4 border-b border-gray-200 bg-gray-50 p-5">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Person">
-                {props => (
-                  <select {...props} value={addUserId} onChange={e => setAddUserId(e.target.value === '' ? '' : Number(e.target.value))} className={selectClass}>
-                    <option value="">Choose a person…</option>
-                    {availableUsers.map(u => (
-                      <option key={u.id} value={u.id}>{u.name} ({u.email})</option>
-                    ))}
-                  </select>
-                )}
-              </Field>
-              <Field label="Role">
-                {props => (
-                  <select {...props} value={addRole} onChange={e => setAddRole(Number(e.target.value))} className={selectClass}>
-                    {roleOptions}
-                  </select>
-                )}
-              </Field>
-            </div>
-            <div className="flex gap-2">
-              <Button type="submit" variant="primary" loading={adding} disabled={addUserId === '' || addRole === ''}>Add member</Button>
-              <Button onClick={() => { setShowAddForm(false); setAddUserId('') }}>Cancel</Button>
-            </div>
+        <Dialog
+          open={canManage && showAddForm}
+          onClose={closeAdd}
+          dismissible={!adding}
+          title="Add member"
+          description={`Gives a person a direct role in ${projectName}.`}
+          footer={
+            <>
+              <Button onClick={closeAdd} disabled={adding}>Cancel</Button>
+              <Button type="submit" form="add-member-form" variant="primary" loading={adding} disabled={addUserId === '' || addRole === ''}>Add member</Button>
+            </>
+          }
+        >
+          <form id="add-member-form" onSubmit={e => void handleAdd(e)} className="space-y-4">
+            {addError && <ErrorBanner message={addError} />}
+            <Field label="Person">
+              {props => (
+                <select {...props} value={addUserId} onChange={e => setAddUserId(e.target.value === '' ? '' : Number(e.target.value))} className={selectClass}>
+                  <option value="">Choose a person…</option>
+                  {availableUsers.map(u => (
+                    <option key={u.id} value={u.id}>{u.name} ({u.email})</option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <Field label="Role">
+              {props => (
+                <select {...props} value={addRole} onChange={e => setAddRole(Number(e.target.value))} className={selectClass}>
+                  {roleOptions}
+                </select>
+              )}
+            </Field>
           </form>
-        )}
+        </Dialog>
 
         {loadError ? (
           <ErrorBanner className="m-5" message={loadError} onRetry={() => void load()} />

@@ -19,11 +19,11 @@ import {
   Td,
   Th,
   codeClass,
-  formatDate,
   inputClass,
   pageOf,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 const PAGE_SIZE = 50
@@ -191,7 +191,7 @@ export default function Projects() {
                   </Td>
                   <Td>{p.environment_count ?? '—'}</Td>
                   <Td>{p.member_count ?? '—'}</Td>
-                  <Td className="whitespace-nowrap text-gray-600">{formatDate(p.created_at)}</Td>
+                  <Td className="whitespace-nowrap text-gray-600"><Timestamp value={p.created_at} format="date" /></Td>
                   <Td>
                     <div className="flex items-center justify-end gap-1">
                       <Link

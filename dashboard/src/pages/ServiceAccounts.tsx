@@ -38,6 +38,7 @@ import {
   selectClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 const LIFETIMES = [7, 30, 90, 180, 365]
@@ -134,7 +135,7 @@ function OneTimeToken({ token, onDone }: { readonly token: NewServiceToken; read
     >
       <p className="text-sm text-amber-950">
         It acts as this service account, with {scopeText(token.scope).toLowerCase()} access, and stops working{' '}
-        {formatDateTime(token.expires_at)}. Store it in your CI or secret manager.
+        <Timestamp value={token.expires_at} />. Store it in your CI or secret manager.
       </p>
       <div className="mt-3 rounded-lg border border-amber-200 bg-white px-3 pb-3">
         <Tabs label="How to use it" value={tab} onChange={setTab} tabs={examples.map(e => ({ id: e.id, label: e.label }))} idPrefix={idPrefix} />
@@ -667,7 +668,7 @@ export default function ServiceAccounts() {
                           <span className="mt-1 block text-xs text-gray-600">
                             {a.projects} project{a.projects === 1 ? '' : 's'} · {a.tokens} live token{a.tokens === 1 ? '' : 's'}
                             {' · '}{lastUsed(a.last_used_at)}
-                            {a.next_expiry && ` · next token expires ${formatDateTime(a.next_expiry)}`}
+                            {a.next_expiry && <> · next token expires <Timestamp value={a.next_expiry} /></>}
                           </span>
                         </span>
                       </button>

@@ -19,6 +19,7 @@ import {
   formatDateTime,
   useConfirm,
   useToast,
+  Timestamp,
 } from '../components/ui'
 
 function StatusBadge({ sc }: { readonly sc: ScheduledChange }) {
@@ -75,9 +76,9 @@ export default function Scheduled() {
     try {
       await scheduledApi.delete(envId, sc.id)
       setChanges(c => c.filter(x => x.id !== sc.id))
-      toast.success(`Scheduled change to ${sc.flag_key} cancelled.`)
+      toast.success(`Scheduled change to ${sc.flag_key} canceled.`)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'The scheduled change could not be cancelled.')
+      toast.error(err instanceof Error ? err.message : 'The scheduled change could not be canceled.')
     } finally {
       setDeleting(null)
     }
@@ -132,7 +133,7 @@ export default function Scheduled() {
                         <StatusBadge sc={sc} />
                       </div>
                       <p className="text-xs text-gray-600">
-                        Applies <strong className="text-gray-800">{formatDateTime(sc.scheduled_at)}</strong>
+                        Applies <strong className="text-gray-800"><Timestamp value={sc.scheduled_at} /></strong>
                       </p>
                       <PatchSummary patch={sc.patch} />
                     </div>
@@ -165,7 +166,7 @@ export default function Scheduled() {
                       <StatusBadge sc={sc} />
                     </div>
                     <p className="text-xs text-gray-600">
-                      Applied {formatDateTime(sc.executed_at)} · scheduled for {formatDateTime(sc.scheduled_at)}
+                      Applied <Timestamp value={sc.executed_at} /> · scheduled for <Timestamp value={sc.scheduled_at} />
                     </p>
                     <PatchSummary patch={sc.patch} />
                   </li>

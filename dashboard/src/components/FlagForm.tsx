@@ -25,6 +25,7 @@ import {
   textareaClass,
   useConfirm,
   useToast,
+  Timestamp,
 } from './ui'
 
 const EMPTY_FLAG: Flag = {
@@ -500,7 +501,7 @@ export default function FlagForm({
     try {
       await scheduledApi.delete(activeEnv.id, sc.id)
       setScheduledChanges(prev => prev.filter(c => c.id !== sc.id))
-      toast.success('Scheduled change cancelled.')
+      toast.success('Scheduled change canceled.')
     } catch (err) {
       toast.error(errorText(err))
     }
@@ -833,7 +834,7 @@ export default function FlagForm({
                         <span>
                           <strong className="font-semibold">{patchSummaryText(sc.patch)}</strong>
                           {' on '}
-                          {formatDateTime(sc.scheduled_at)}
+                          <Timestamp value={sc.scheduled_at} />
                         </span>
                         {canWrite && (
                           <IconButton
