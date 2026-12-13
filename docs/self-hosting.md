@@ -242,7 +242,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `RATE_LIMIT_INGEST_PER_MINUTE` | `600` | Per-client impression/event budget; `0` disables |
 | `RATE_LIMIT_INGEST_KEY_PER_MINUTE` | `20000` | Ingest requests per SDK key (or user), shared by all instances; `0` disables (see [Per-key ingest quota](#per-key-ingest-quota)) |
 | `RATE_LIMIT_INGEST_ROWS_PER_MINUTE` | `60000` | Impression and event rows per SDK key (or user), shared by all instances; `0` disables, otherwise at least `500` |
-| `CHECKGATE_AUDIT_RETENTION_DAYS` | _(unset)_ | Days audit log events are kept: `0` keeps them forever, 1–3650 deletes older ones. Set, it overrides the dashboard setting (which then shows it read-only). Unset, a workspace administrator chooses (at least 30 days) and the default is forever. See [Audit log retention](/guide/audit-log#retention) |
+| `CHECKGATE_AUDIT_RETENTION_DAYS` | _(unset)_ | Days audit log events are kept: `0` keeps them forever, 1–3650 deletes older ones. Set, it overrides the dashboard setting (which then shows it read-only). Unset, a workspace administrator chooses (at least 30 days) and the default is forever. **Give every server the same value** (or leave it unset everywhere): while running servers disagree, none deletes events. See [Audit log retention](/guide/audit-log#retention) |
 | `ANALYTICS_RETENTION_DAYS` | `90` | Days impressions and events are kept (0–3650); `0` keeps them forever (see [Analytics retention](#analytics-retention)) |
 | `ANALYTICS_RETENTION_INTERVAL_SECS` | `3600` | Minimum time between retention passes across all instances (1–604800) |
 | `ANALYTICS_RETENTION_BATCH_SIZE` | `5000` | Rows examined per retention batch (100–100000) |

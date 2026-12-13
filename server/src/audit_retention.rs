@@ -29,6 +29,7 @@
 //! its own short transaction with `statement_timeout` and `lock_timeout`;
 //! new events (always newer than the cutoff) never wait for it.
 
+use rand::RngExt as _;
 use sqlx::{PgPool, pool::PoolConnection, postgres::Postgres};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -91,11 +92,183 @@ impl AuditRetentionConfig {
 }
 
 static CONFIG: std::sync::OnceLock<AuditRetentionConfig> = std::sync::OnceLock::new();
+/// This process's key among the [`PIN_PREFIX`] rows.
+static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Records the operator's setting for the API (once, at startup).
 pub(crate) fn install(config: AuditRetentionConfig) {
     if CONFIG.set(config).is_err() {
         warn!("Audit retention configuration installed twice; keeping the first");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every instance's operator setting (review M8, F7)
+// ---------------------------------------------------------------------------
+//
+// `CHECKGATE_AUDIT_RETENTION_DAYS` is read by each process. Replicas started
+// with different values (one pinned, one not) would disagree: the unpinned
+// one lets an administrator change a period the pinned one ignores, and
+// whichever runs the next pass decides what is deleted. So each instance
+// records its setting in `settings` (one row per process, refreshed every
+// [`PIN_REFRESH`], deleted at graceful shutdown), and:
+//
+// - the workspace setting cannot be changed (`409 operator_managed`) while
+//   any live instance is pinned;
+// - a retention pass runs only while every live instance recorded the same
+//   setting as the one running it (otherwise nothing is deleted, and a
+//   warning says why).
+//
+// A row counts as live for [`PIN_FRESH`] after its last refresh (database
+// clock): 24 times the refresh period, so a database outage of up to a day
+// never makes a running pinned instance look gone (the unsafe direction),
+// while a crashed instance stops counting after a day (deletions and
+// changes wait until then: the safe direction).
+
+/// Prefix of the `settings` rows recording each instance's setting.
+const PIN_PREFIX: &str = "audit_retention_pin:";
+/// How often an instance refreshes its row.
+const PIN_REFRESH: Duration = Duration::from_secs(3600);
+/// How long a row counts after its last refresh.
+const PIN_FRESH: Duration = Duration::from_secs(24 * 3600);
+
+/// An instance's setting as recorded: `None` not pinned, `Some(None)` keep
+/// forever, `Some(Some(days))`.
+type Pin = Option<Option<u32>>;
+
+fn pin_text(pin: Pin) -> String {
+    match pin {
+        None => "none".to_string(),
+        Some(None) => "forever".to_string(),
+        Some(Some(days)) => days.to_string(),
+    }
+}
+
+/// `<pin>@<unix seconds>`; `None` for anything else (written by hand, or
+/// by a newer release): such a row is ignored.
+fn parse_pin_row(value: &str) -> Option<(Pin, i64)> {
+    let (pin, at) = value.split_once('@')?;
+    let at = at.parse::<i64>().ok()?;
+    let pin = match pin {
+        "none" => None,
+        "forever" => Some(None),
+        days => Some(Some(
+            days.parse::<u32>()
+                .ok()
+                .filter(|d| (1..=MAX_DAYS).contains(d))?,
+        )),
+    };
+    Some((pin, at))
+}
+
+/// This process's row key.
+fn instance_key() -> String {
+    let id = INSTANCE.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        rand::rng().fill(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    });
+    format!("{PIN_PREFIX}{id}")
+}
+
+/// Records (or refreshes) this instance's setting.
+pub(crate) async fn record_pin(
+    db: &PgPool,
+    config: AuditRetentionConfig,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO settings (key, value) \
+         VALUES ($1, $2 || '@' || extract(epoch FROM NOW())::bigint::text) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(instance_key())
+    .bind(pin_text(config.operator))
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The settings recorded by the other live instances. Rows past
+/// [`PIN_FRESH`] are skipped.
+pub(crate) async fn peer_pins(db: impl sqlx::PgExecutor<'_>) -> Result<Vec<Pin>, sqlx::Error> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT key, value, extract(epoch FROM NOW())::bigint FROM settings \
+         WHERE starts_with(key, $1) AND key <> $2",
+    )
+    .bind(PIN_PREFIX)
+    .bind(instance_key())
+    .fetch_all(db)
+    .await?;
+    let fresh = i64::try_from(PIN_FRESH.as_secs()).unwrap_or(i64::MAX);
+    Ok(rows
+        .iter()
+        .filter_map(|(_, value, now)| {
+            let (pin, at) = parse_pin_row(value)?;
+            (now.saturating_sub(at) <= fresh).then_some(pin)
+        })
+        .collect())
+}
+
+/// Whether the workspace setting is managed by an operator: this instance
+/// is pinned, or another live one is.
+pub(crate) fn operator_managed(own: Pin, peers: &[Pin]) -> bool {
+    own.is_some() || peers.iter().any(Option::is_some)
+}
+
+/// Whether a pass may run on an instance set up with `own`: every other
+/// live instance recorded the same setting.
+pub(crate) fn pins_agree(own: Pin, peers: &[Pin]) -> bool {
+    peers.iter().all(|p| *p == own)
+}
+
+/// [`operator_managed`] for this instance, read now.
+pub(crate) async fn is_operator_managed(
+    db: impl sqlx::PgExecutor<'_>,
+) -> Result<bool, sqlx::Error> {
+    let own = installed().operator;
+    if own.is_some() {
+        return Ok(true);
+    }
+    Ok(operator_managed(own, &peer_pins(db).await?))
+}
+
+/// Refreshes this instance's row every [`PIN_REFRESH`], removes rows past
+/// [`PIN_FRESH`], and deletes its own row when `cancel` fires.
+pub async fn run_pin_heartbeat(
+    db: PgPool,
+    config: AuditRetentionConfig,
+    cancel: CancellationToken,
+) {
+    loop {
+        if let Err(e) = record_pin(&db, config).await {
+            warn!(error = %e, "Could not record this instance's audit retention setting; retrying");
+        }
+        if let Err(e) = sqlx::query(
+            "DELETE FROM settings WHERE starts_with(key, $1) AND key <> $2 \
+             AND CASE WHEN value ~ '@[0-9]{1,12}$' \
+                      THEN substring(value FROM '@([0-9]{1,12})$')::bigint \
+                           < extract(epoch FROM NOW())::bigint - $3 \
+                      ELSE true END",
+        )
+        .bind(PIN_PREFIX)
+        .bind(instance_key())
+        .bind(i64::try_from(PIN_FRESH.as_secs()).unwrap_or(i64::MAX))
+        .execute(&db)
+        .await
+        {
+            warn!(error = %e, "Could not remove stale audit retention settings");
+        }
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(PIN_REFRESH) => {}
+        }
+    }
+    if let Err(e) = sqlx::query("DELETE FROM settings WHERE key = $1")
+        .bind(instance_key())
+        .execute(&db)
+        .await
+    {
+        warn!(error = %e, "Could not remove this instance's audit retention setting");
     }
 }
 
@@ -263,6 +436,15 @@ async fn locked_check(
     batch_size: u32,
     cancel: &CancellationToken,
 ) -> Result<Check, sqlx::Error> {
+    let peers = peer_pins(&mut **conn).await?;
+    if !pins_agree(config.operator, &peers) {
+        warn!(
+            this_instance = %pin_text(config.operator),
+            others = ?peers.iter().map(|p| pin_text(*p)).collect::<Vec<_>>(),
+            "Audit retention skipped: the running servers have different CHECKGATE_AUDIT_RETENTION_DAYS settings; give every server the same value"
+        );
+        return Ok(Check::NotDue);
+    }
     let (Some(days), _) = effective_days(&mut **conn, config).await? else {
         return Ok(Check::NotDue);
     };
@@ -402,6 +584,40 @@ pub(crate) async fn tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_are_recorded_and_compared_across_instances() {
+        for pin in [None, Some(None), Some(Some(1)), Some(Some(MAX_DAYS))] {
+            let row = format!("{}@1765000000", pin_text(pin));
+            assert_eq!(parse_pin_row(&row), Some((pin, 1_765_000_000)), "{row}");
+        }
+        for bad in [
+            "", "none", "90", "90@", "@1", "0@1", "3651@1", "x@1", "90@x",
+        ] {
+            assert_eq!(parse_pin_row(bad), None, "{bad}");
+        }
+        // Changes: refused while any live instance is pinned.
+        assert!(!operator_managed(None, &[]));
+        assert!(!operator_managed(None, &[None, None]));
+        assert!(operator_managed(None, &[None, Some(Some(90))]));
+        assert!(operator_managed(None, &[Some(None)]));
+        assert!(operator_managed(Some(Some(90)), &[]));
+        // Passes: only while every live instance agrees.
+        assert!(pins_agree(None, &[]));
+        assert!(pins_agree(None, &[None]));
+        assert!(
+            !pins_agree(None, &[Some(None)]),
+            "unpinned next to a pinned one"
+        );
+        assert!(!pins_agree(None, &[Some(Some(90))]));
+        assert!(pins_agree(Some(Some(90)), &[Some(Some(90))]));
+        assert!(!pins_agree(Some(Some(90)), &[Some(Some(30))]));
+        assert!(
+            !pins_agree(Some(Some(90)), &[None]),
+            "pinned next to an unpinned one"
+        );
+        assert!(!pins_agree(Some(Some(90)), &[Some(Some(90)), Some(None)]));
+    }
 
     #[test]
     fn only_a_shorter_period_is_a_reduction() {
