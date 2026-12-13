@@ -266,6 +266,236 @@ pub(crate) async fn apply(
     })
 }
 
+/// Longest accepted `CHECKGATE_ADMIN_BOOTSTRAP_REARM` value.
+pub(crate) const REARM_MAX_LEN: usize = 256;
+
+/// `(consumed_at, consumed_reason, rearm_token_hash)` of the marker row.
+type MarkerRow = (Option<OffsetDateTime>, Option<String>, Option<Vec<u8>>);
+
+/// What [`startup_bootstrap`] found or did, for the startup log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BootstrapAtStartup {
+    /// The one-time bootstrap is still available.
+    Available,
+    /// It is consumed (used, or two administrators were seen).
+    Consumed,
+    /// The operator's re-arm value was applied now: available again.
+    Rearmed,
+    /// The re-arm value was applied by an earlier start: nothing changed.
+    RearmAlreadyApplied,
+    /// Re-arm refused: two or more enabled administrators (audited).
+    RearmRefused,
+}
+
+/// At startup (M8): marks the one-time bootstrap consumed once two enabled
+/// administrators exist, and applies the operator's re-arm
+/// (`CHECKGATE_ADMIN_BOOTSTRAP_REARM`) once per distinct value, only while at
+/// most one administrator is enabled. A re-arm is audited (operator actor),
+/// a refused one too. Replicas starting together serialize on the marker
+/// row, so a value re-arms once.
+pub(crate) async fn startup_bootstrap(
+    db: &sqlx::PgPool,
+    rearm: Option<&str>,
+) -> Result<BootstrapAtStartup, sqlx::Error> {
+    use sha2::{Digest as _, Sha256};
+    let mut tx = db.begin().await?;
+    let row: Option<MarkerRow> = sqlx::query_as(
+        "SELECT consumed_at, consumed_reason, rearm_token_hash FROM admin_bootstrap \
+         WHERE id FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((consumed_at, consumed_reason, stored_hash)) = row else {
+        // Migration 042 always inserts the row; without it the bootstrap
+        // stays unavailable (lock_bootstrap fails closed).
+        return Ok(BootstrapAtStartup::Consumed);
+    };
+    let admins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if admins >= 2 {
+        consume_bootstrap(&mut tx, None, ConsumedBy::TwoAdministrators).await?;
+    }
+    let operator = audit::Actor {
+        user_id: None,
+        display: Some("operator".to_string()),
+        auth_method: None,
+        credential_id: None,
+    };
+    let client = ClientInfo {
+        ip: None,
+        user_agent: None,
+    };
+    let host = std::env::var("HOSTNAME").ok();
+    let outcome = match rearm {
+        None if consumed_at.is_none() && admins < 2 => BootstrapAtStartup::Available,
+        None => BootstrapAtStartup::Consumed,
+        Some(value) => {
+            let hash = Sha256::digest(value.as_bytes()).to_vec();
+            if stored_hash.as_deref() == Some(hash.as_slice()) {
+                BootstrapAtStartup::RearmAlreadyApplied
+            } else if admins >= 2 {
+                audit::record(
+                    &mut tx,
+                    audit::Event {
+                        action: Action::AdminBootstrapRearm,
+                        outcome: Outcome::Denied,
+                        actor: &operator,
+                        client: &client,
+                        target_type: Some("workspace"),
+                        target_id: None,
+                        details: Some(json!({
+                            "variable": "CHECKGATE_ADMIN_BOOTSTRAP_REARM",
+                            "code": "two_administrators",
+                            "enabled_administrators": admins,
+                            "host": host,
+                        })),
+                    },
+                )
+                .await?;
+                BootstrapAtStartup::RearmRefused
+            } else {
+                sqlx::query(
+                    "UPDATE admin_bootstrap SET consumed_at = NULL, consumed_by = NULL, \
+                            consumed_reason = NULL, rearmed_at = NOW(), rearm_token_hash = $1 \
+                     WHERE id",
+                )
+                .bind(&hash)
+                .execute(&mut *tx)
+                .await?;
+                audit::record(
+                    &mut tx,
+                    audit::Event {
+                        action: Action::AdminBootstrapRearm,
+                        outcome: Outcome::Success,
+                        actor: &operator,
+                        client: &client,
+                        target_type: Some("workspace"),
+                        target_id: None,
+                        details: Some(json!({
+                            "variable": "CHECKGATE_ADMIN_BOOTSTRAP_REARM",
+                            "previous_consumed_at": consumed_at.map(|t| t.unix_timestamp()),
+                            "previous_reason": consumed_reason,
+                            "enabled_administrators": admins,
+                            "host": host,
+                        })),
+                    },
+                )
+                .await?;
+                BootstrapAtStartup::Rearmed
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Counts of what [`withdraw_admin_work`] closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct AdminWorkWithdrawn {
+    pub admin_grant_requests_cancelled: u64,
+    pub sso_recovery_requests_cancelled: u64,
+    pub sso_invites_deleted: u64,
+}
+
+/// What an administrator who is disabled, deleted or demoted left in flight
+/// is closed in the caller's transaction (M8, review F1/F2/F5): their
+/// pending administrator-grant and retention requests and their pending SSO
+/// recovery requests are cancelled, and the unused link invites they issued
+/// are deleted, so none revives if they are reactivated. Rows another
+/// transaction holds (an approval or a redemption in progress) are skipped,
+/// never waited for: those re-check the requester or issuer themselves.
+pub(crate) async fn withdraw_admin_work(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+) -> Result<AdminWorkWithdrawn, sqlx::Error> {
+    let grants = sqlx::query(
+        "UPDATE admin_grant_requests SET outcome = 'cancelled', decided_at = NOW() \
+         WHERE id IN (SELECT id FROM admin_grant_requests \
+                       WHERE requested_by = $1 AND outcome IS NULL FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let recoveries = sqlx::query(
+        "UPDATE sso_recovery_requests SET outcome = 'cancelled', decided_at = NOW() \
+         WHERE id IN (SELECT id FROM sso_recovery_requests \
+                       WHERE requested_by = $1 AND outcome IS NULL FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let invites = sqlx::query(
+        "DELETE FROM sso_link_invites \
+         WHERE token_hash IN (SELECT token_hash FROM sso_link_invites \
+                               WHERE created_by = $1 AND used_at IS NULL FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(AdminWorkWithdrawn {
+        admin_grant_requests_cancelled: grants,
+        sso_recovery_requests_cancelled: recoveries,
+        sso_invites_deleted: invites,
+    })
+}
+
+/// Why the one-time bootstrap was consumed (`admin_bootstrap.consumed_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsumedBy {
+    /// The bootstrap path applied a grant.
+    Bootstrap,
+    /// Two enabled administrators were seen (a request filed with another
+    /// possible approver, or at startup).
+    TwoAdministrators,
+    /// A second administrator approved an administrator grant.
+    ApprovedGrant,
+}
+
+impl ConsumedBy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+            Self::TwoAdministrators => "two_administrators",
+            Self::ApprovedGrant => "approved_grant",
+        }
+    }
+}
+
+/// Locks the one-time bootstrap marker (migration 042) and returns whether
+/// the bootstrap is still available. A missing marker row counts as
+/// consumed (fail closed). Lock order: after the accounts a grant touches.
+async fn lock_bootstrap(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    let consumed: Option<Option<OffsetDateTime>> =
+        sqlx::query_scalar("SELECT consumed_at FROM admin_bootstrap WHERE id FOR UPDATE")
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(matches!(consumed, Some(None)))
+}
+
+/// Marks the one-time bootstrap as consumed, if it is not already. Cheap
+/// when it is (no row matches, no lock is taken).
+pub(crate) async fn consume_bootstrap(
+    conn: &mut sqlx::PgConnection,
+    by: Option<i64>,
+    reason: ConsumedBy,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE admin_bootstrap SET consumed_at = NOW(), consumed_by = $1, consumed_reason = $2 \
+         WHERE id AND consumed_at IS NULL",
+    )
+    .bind(by)
+    .bind(reason.as_str())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether `approver` has been privileged, without interruption, since at
 /// least [`APPROVER_TENURE_HOURS`] before `requested_at`. Reads
 /// `users.privileged_since` (maintained by a trigger), never the audit log.
@@ -311,6 +541,11 @@ pub(crate) async fn file(
     .await
     .map_err(internal("Failed to count administrators"))?;
     if approvers == 0 {
+        // The one-time marker (M8, migration 042), locked first: concurrent
+        // bootstrap attempts serialize here, and a used bootstrap stays used.
+        let available = lock_bootstrap(conn)
+            .await
+            .map_err(internal("Failed to read the bootstrap marker"))?;
         // The bootstrap path is for a workspace with exactly one enabled
         // administrator (the requester): never for a change to another
         // enabled administrator (review M1).
@@ -332,6 +567,18 @@ pub(crate) async fn file(
                 "approver_required",
             ));
         }
+        if !available {
+            warn!(
+                target_user = target,
+                kind = kind.as_str(),
+                "Administrator grant refused: the one-time bootstrap is already consumed"
+            );
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Another workspace administrator must approve this. The one-time bootstrap was already used (or this workspace has had two administrators), so CHECKGATE_ADMIN_BOOTSTRAP no longer applies. If no other administrator is left, the operator can re-arm it once with CHECKGATE_ADMIN_BOOTSTRAP_REARM.",
+                "bootstrap_consumed",
+            ));
+        }
         if !recent_session {
             return Err(fail(
                 StatusCode::FORBIDDEN,
@@ -342,6 +589,9 @@ pub(crate) async fn file(
         let applied = apply(conn, target, kind)
             .await
             .map_err(internal("Failed to apply the administrator grant"))?;
+        consume_bootstrap(conn, Some(requester.user_id), ConsumedBy::Bootstrap)
+            .await
+            .map_err(internal("Failed to record the bootstrap"))?;
         warn!(
             by = requester.user_id,
             target_user = target,
@@ -350,6 +600,11 @@ pub(crate) async fn file(
         );
         return Ok(Filed::Bootstrapped(applied));
     }
+    // Another enabled administrator exists besides the requester: the
+    // workspace has two, and the bootstrap is no longer needed (M8).
+    consume_bootstrap(conn, None, ConsumedBy::TwoAdministrators)
+        .await
+        .map_err(internal("Failed to record the bootstrap marker"))?;
     // A request that is still pending for the same change is reused; an
     // expired one is closed first.
     sqlx::query(
@@ -732,10 +987,40 @@ async fn lock_pending(conn: &mut sqlx::PgConnection, id: i64) -> Result<LockedRe
     })
 }
 
+/// The route of [`approve`]: a refused approval is itself audited (M8,
+/// outcome `denied` with the refusal's code).
+pub async fn approve_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let result = approve(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+    )
+    .await;
+    audit::audit_if_refused(
+        &state.db,
+        Action::AdminGrantApprove,
+        (&ctx, &client),
+        ("admin_grant_request", id.to_string()),
+        audit::Place::default(),
+        &result,
+    )
+    .await;
+    result
+}
+
 /// `POST /api/admin-grant-requests/{id}/approve`: another administrator (not
 /// the requester, not the account), tenured, from a recent dashboard
 /// session. Applies the change in the same transaction.
-pub async fn approve(
+pub(crate) async fn approve(
     State(state): State<AppState>,
     ctx: AuthContext,
     ClientIp(ip): ClientIp,
@@ -794,15 +1079,20 @@ pub async fn approve(
         ));
     }
     // The requester must still be an enabled administrator: a request from
-    // someone demoted or disabled since is void (review I3).
-    let requester_admin: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND role = 'admin' AND disabled_at IS NULL)",
-    )
-    .bind(request.requested_by)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal("Failed to check the requester"))?;
-    if !requester_admin {
+    // someone demoted or disabled since is void (review I3). Locked (M8), so
+    // a concurrent demotion or disable either commits first and is seen, or
+    // waits for this approval. Lock order: approver → requester → target.
+    let requester_role: Option<String> = match request.requested_by {
+        Some(requester) => sqlx::query_scalar(
+            "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+        )
+        .bind(requester)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("Failed to check the requester"))?,
+        None => None,
+    };
+    if requester_role.as_deref() != Some("admin") {
         return Err(fail(
             StatusCode::CONFLICT,
             "Whoever asked for this is no longer an administrator. Reject it, and ask again if it is still needed.",
@@ -838,6 +1128,10 @@ pub async fn approve(
             let applied = apply(&mut tx, target, kind)
                 .await
                 .map_err(internal("Failed to apply the administrator grant"))?;
+            // Two administrators decided this: the bootstrap is done (M8).
+            consume_bootstrap(&mut tx, Some(claims.user_id), ConsumedBy::ApprovedGrant)
+                .await
+                .map_err(internal("Failed to record the bootstrap marker"))?;
             if applied.identities_unlinked > 0 {
                 unlinked_target = Some(target);
             }

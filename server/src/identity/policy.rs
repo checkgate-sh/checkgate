@@ -58,6 +58,26 @@ const MAX_DAYS: i32 = 90;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
+/// SQL condition on an invite `i` (`sso_link_invites`): whoever vouched for
+/// it is still an enabled administrator — its issuer, and for a recovery
+/// invite also the request's requester and approver (M8, review F1/F2). An
+/// invite whose issuer was disabled, demoted or deleted (`created_by` NULL)
+/// is void, so a stopped administrator cannot redeem a code they hold.
+macro_rules! invite_vouched_sql {
+    () => {
+        "(EXISTS (SELECT 1 FROM users c WHERE c.id = i.created_by \
+                    AND c.role = 'admin' AND c.disabled_at IS NULL) \
+          AND (i.recovery_request_id IS NULL OR EXISTS ( \
+                SELECT 1 FROM sso_recovery_requests r \
+                  JOIN users rq ON rq.id = r.requested_by \
+                  JOIN users ap ON ap.id = r.decided_by \
+                 WHERE r.id = i.recovery_request_id \
+                   AND rq.role = 'admin' AND rq.disabled_at IS NULL \
+                   AND ap.role = 'admin' AND ap.disabled_at IS NULL)))"
+    };
+}
+pub(crate) use invite_vouched_sql;
+
 fn fail(status: StatusCode, msg: &str) -> ApiError {
     (status, Json(serde_json::json!({ "error": msg })))
 }
@@ -639,7 +659,41 @@ pub struct EmergencyInput {
 }
 
 /// `PUT /api/users/{id}/emergency-access`.
-pub async fn set_emergency(
+///
+/// A refusal (last emergency administrator, approver required,
+/// re-authentication required) is itself audited (M8, outcome `denied`).
+pub async fn set_emergency_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<EmergencyInput>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = set_emergency(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+        Json(input),
+    )
+    .await
+    .into_response();
+    audit::audit_refused_response(
+        &state.db,
+        Action::EmergencyAccess,
+        (&ctx, &client),
+        ("user", Some(id.to_string())),
+        response,
+    )
+    .await
+}
+
+/// The change behind [`set_emergency_route`].
+pub(crate) async fn set_emergency(
     State(state): State<AppState>,
     ctx: AuthContext,
     ClientIp(ip): ClientIp,
@@ -1072,7 +1126,38 @@ async fn recently_made_admin(
 /// (not the requester, not the account itself, an administrator for at
 /// least a day before the request), from a dashboard session with a recent
 /// sign-in. Makes the requester's link usable; the approver never sees it.
-pub async fn approve_recovery(
+///
+/// A refused approval is itself audited (M8, outcome `denied`).
+pub async fn approve_recovery_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let result = approve_recovery(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Path(id),
+    )
+    .await;
+    audit::audit_if_refused(
+        &state.db,
+        Action::RecoveryApprove,
+        (&ctx, &client),
+        ("sso_recovery_request", id.to_string()),
+        audit::Place::default(),
+        &result,
+    )
+    .await;
+    result
+}
+
+/// The approval behind [`approve_recovery_route`].
+pub(crate) async fn approve_recovery(
     State(state): State<AppState>,
     ctx: AuthContext,
     ClientIp(ip): ClientIp,
@@ -1117,6 +1202,31 @@ pub async fn approve_recovery(
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Only workspace administrators can approve this.",
+        ));
+    }
+    // The requester holds the recovery code: they must still be an enabled
+    // administrator (M8, review F1). Locked, so a concurrent disable or
+    // demotion is either seen or waits. Lock order: approver → requester.
+    let requester_role: Option<String> = match requested_by {
+        Some(requester) => sqlx::query_scalar(
+            "SELECT role FROM users WHERE id = $1 AND disabled_at IS NULL FOR SHARE",
+        )
+        .bind(requester)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("Failed to re-check the requester"))?,
+        None => None,
+    };
+    if requester_role.as_deref() != Some("admin") {
+        warn!(
+            request_id = id,
+            by = claims.user_id,
+            "Recovery approval refused: the requester is no longer an enabled administrator"
+        );
+        return Err(fail_code(
+            StatusCode::CONFLICT,
+            "Whoever asked for this recovery is no longer an enabled administrator. Reject it, and ask again if it is still needed.",
+            "requester_not_admin",
         ));
     }
     if recently_made_admin(&mut tx, claims.user_id, created_at)
@@ -1353,13 +1463,17 @@ pub async fn start_invite(
     }
     let hash = invite_hash(&input.code);
     let user_id: Option<i64> = sqlx::query_scalar(
-        "SELECT i.user_id FROM sso_link_invites i JOIN users u ON u.id = i.user_id \
-          WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.expires_at > NOW() \
-            AND u.disabled_at IS NULL \
-            AND CASE WHEN i.recovery_request_id IS NOT NULL \
-                     THEN EXISTS (SELECT 1 FROM sso_recovery_requests r \
-                                   WHERE r.id = i.recovery_request_id AND r.outcome = 'approved') \
-                     ELSE NOT (u.role = 'admin' OR u.emergency_access) END",
+        concat!(
+            "SELECT i.user_id FROM sso_link_invites i JOIN users u ON u.id = i.user_id \
+              WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.expires_at > NOW() \
+                AND u.disabled_at IS NULL \
+                AND CASE WHEN i.recovery_request_id IS NOT NULL \
+                         THEN EXISTS (SELECT 1 FROM sso_recovery_requests r \
+                                       WHERE r.id = i.recovery_request_id AND r.outcome = 'approved') \
+                         ELSE NOT (u.role = 'admin' OR u.emergency_access) END \
+                AND ",
+            invite_vouched_sql!()
+        ),
     )
     .bind(&hash)
     .fetch_optional(&state.db)

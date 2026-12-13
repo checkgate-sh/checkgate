@@ -240,7 +240,7 @@ pub fn admin_write_router() -> Router<AppState> {
         .route("/sso/policy", put(crate::identity::policy::put_policy))
         .route(
             "/users/{id}/emergency-access",
-            put(crate::identity::policy::set_emergency),
+            put(crate::identity::policy::set_emergency_route),
         )
         .route(
             "/users/{id}/sso-invites",
@@ -260,7 +260,7 @@ pub fn admin_write_router() -> Router<AppState> {
         )
         .route(
             "/sso-recovery-requests/{id}/approve",
-            post(crate::identity::policy::approve_recovery),
+            post(crate::identity::policy::approve_recovery_route),
         )
         .route(
             "/sso-recovery-requests/{id}/reject",
@@ -268,7 +268,7 @@ pub fn admin_write_router() -> Router<AppState> {
         )
         .route(
             "/admin-grant-requests/{id}/approve",
-            post(crate::identity::admin_grants::approve),
+            post(crate::identity::admin_grants::approve_route),
         )
         .route(
             "/admin-grant-requests/{id}/reject",

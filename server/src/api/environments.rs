@@ -326,6 +326,17 @@ async fn delete_environment(
             .execute(&mut *tx)
             .await
             .map_err(|e| {
+                // The cascade to scheduled changes can meet the scheduler
+                // holding one (it locks the job, then this environment):
+                // PostgreSQL breaks the cycle; the caller may simply retry
+                // (M8, review C-A1).
+                if e.as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "40P01")
+                {
+                    warn!(env_id = %env_id, "Environment delete: deadlock with the scheduler; answered 409");
+                    return StatusCode::CONFLICT;
+                }
                 error!(error = %e, "Failed to delete environment");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;

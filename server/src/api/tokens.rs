@@ -162,6 +162,37 @@ pub async fn list_tokens(
     Ok(Json(tokens))
 }
 
+/// The route of [`create_token`]: a refused token (a wider scope than the
+/// caller's, outliving the caller's token, over the single sign-on cap) is
+/// itself audited (M8).
+async fn create_token_route(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let client = ClientInfo::from_parts(Some(ip), &headers);
+    let response = create_token(
+        State(state.clone()),
+        ctx.clone(),
+        ClientIp(ip),
+        headers,
+        Json(req),
+    )
+    .await
+    .into_response();
+    crate::audit_events::audit_refused_response(
+        &state.db,
+        crate::audit_events::Action::TokenCreate,
+        (&ctx, &client),
+        ("token", None),
+        response,
+    )
+    .await
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "`days` is validated into 1..=365 by the match arm guard before it reaches the addition"
@@ -646,6 +677,6 @@ pub fn admin_write_router() -> Router<AppState> {
 /// inside the handler; a viewer can create their own read-only token).
 pub fn self_service_router() -> Router<AppState> {
     Router::new()
-        .route("/tokens", post(create_token))
+        .route("/tokens", post(create_token_route))
         .route("/tokens/{id}", delete(revoke_token))
 }

@@ -1546,23 +1546,30 @@ async fn redeem_invite(c: &Ctx<'_>) -> Result<Done, Failure> {
         Some(false) => return Err(Failure::new("account_disabled", "account_disabled")),
         None => return Err(Failure::new("invite_invalid", "account_deleted")),
     }
-    // (owner, usable, a recovery invite, its request approved)
-    let row: Option<(i64, bool, bool, bool)> = sqlx::query_as(
+    // (owner, usable, a recovery invite, its request approved, still vouched
+    // for by enabled administrators)
+    let row: Option<(i64, bool, bool, bool, bool)> = sqlx::query_as(concat!(
         "SELECT i.user_id, i.used_at IS NULL AND i.expires_at > NOW(), \
                 i.recovery_request_id IS NOT NULL, \
                 COALESCE((SELECT r.outcome = 'approved' FROM sso_recovery_requests r \
-                           WHERE r.id = i.recovery_request_id), false) \
-         FROM sso_link_invites i WHERE i.token_hash = $1 FOR UPDATE OF i",
-    )
+                           WHERE r.id = i.recovery_request_id), false), ",
+        super::policy::invite_vouched_sql!(),
+        " FROM sso_link_invites i WHERE i.token_hash = $1 FOR UPDATE OF i"
+    ))
     .bind(&invite)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| db_failure(&e))?;
-    let Some((owner, true, recovery, approved)) = row else {
+    let Some((owner, true, recovery, approved, vouched)) = row else {
         return Err(Failure::new("invite_invalid", "invite_used_or_expired"));
     };
     if owner != user_id {
         return Err(Failure::new("invite_invalid", "invite_used_or_expired"));
+    }
+    // The administrator who issued the invite (and, for a recovery, the
+    // requester and approver) must still be enabled administrators (M8).
+    if !vouched {
+        return Err(Failure::new("invite_invalid", "invite_issuer_not_admin"));
     }
     // An administrator's (or emergency administrator's) sign-in is only
     // recovered with a second administrator's approval (M4): a recovery

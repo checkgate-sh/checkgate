@@ -223,6 +223,16 @@ async fn delete_scheduled(
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Re-checked under the environment lock (M8, review C-A3), as creating a
+    // scheduled change is.
+    let env = super::flags::lock_environment_state(&mut tx, &env_id).await?;
+    crate::authz::require_locked(
+        &mut tx,
+        &jar,
+        &env_id,
+        &[crate::authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     // Either not found or already executed: 404.
     let row = sqlx::query(
         "DELETE FROM scheduled_changes \
