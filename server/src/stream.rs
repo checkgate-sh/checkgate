@@ -112,6 +112,12 @@ impl SseLimits {
         })
     }
 
+    /// How often a long-lived authenticated response re-checks its caller
+    /// (`SSE_SESSION_RECHECK_SECS`): streams, and audit exports.
+    pub(crate) fn session_recheck(&self) -> Duration {
+        self.session_recheck
+    }
+
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
@@ -268,9 +274,9 @@ impl StreamScope {
                        FROM service_account_project_roles s JOIN roles r ON r.id = s.role_id \
                       WHERE s.service_account_id = sa.id AND s.project_id::text = ANY($2) AND ",
                     crate::authz::role_reads_project_sql!(),
-                    "), EXISTS (SELECT 1 FROM service_account_tokens t \
-                       WHERE t.id = $3 AND t.service_account_id = sa.id AND t.expires_at > NOW()) \
-                     FROM service_accounts sa WHERE sa.id = $1 AND sa.disabled_at IS NULL"
+                    "), ",
+                    crate::auth::service_token_live_sql!("$3"),
+                    " FROM service_accounts sa WHERE sa.id = $1 AND sa.disabled_at IS NULL"
                 ))
                 .bind(self.user_id)
                 .bind(&projects)
@@ -292,19 +298,9 @@ impl StreamScope {
                 " g JOIN roles r ON r.id = g.role_id \
                    WHERE g.user_id = u.id AND g.project_id::text = ANY($2) AND ",
                 crate::authz::role_reads_project_sql!(),
-                "), \
-                 ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens pat \
-                   LEFT JOIN sso_policy p ON p.mode = 'required' \
-                   WHERE pat.id = $3 AND pat.user_id = u.id \
-                     AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) AND ",
-                crate::auth::pat_policy_ok_sql!(),
-                ")) \
-                 AND ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM user_sessions s \
-                   WHERE s.id = $4 AND s.user_id = u.id AND s.revoked_at IS NULL \
-                     AND s.expires_at > NOW() \
-                     AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
-                     AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after))) \
-                 FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL"
+                "), ",
+                crate::auth::user_credential_live_sql!("$3", "$4"),
+                " FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL"
             ))
             .bind(self.user_id)
             .bind(&projects)

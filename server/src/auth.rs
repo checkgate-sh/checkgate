@@ -224,6 +224,142 @@ macro_rules! pat_policy_ok_sql {
 }
 pub(crate) use pat_policy_ok_sql;
 
+/// Whether the credential a person authenticated with is still live, as one
+/// SQL condition over `u` (the account's `users` row): the personal access
+/// token `$token` (a bigint parameter; NULL for none) exists, has not
+/// expired and passes [`pat_policy_ok_sql`]; the dashboard session
+/// `$session` (NULL for none) is not revoked, has not expired (absolute or
+/// idle) and is not older than `u.sessions_valid_after`. The account's own
+/// state (`u.disabled_at`) is the caller's condition. Shared by every
+/// re-check of a long-lived request (streams, exports), so they agree on
+/// when a credential ended.
+macro_rules! user_credential_live_sql {
+    ($token:literal, $session:literal) => {
+        concat!(
+            "((",
+            $token,
+            "::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens pat \
+               LEFT JOIN sso_policy p ON p.mode = 'required' \
+               WHERE pat.id = ",
+            $token,
+            " AND pat.user_id = u.id \
+                 AND (pat.expires_at IS NULL OR pat.expires_at > NOW()) AND ",
+            $crate::auth::pat_policy_ok_sql!(),
+            ")) AND (",
+            $session,
+            "::bigint IS NULL OR EXISTS (SELECT 1 FROM user_sessions s \
+               WHERE s.id = ",
+            $session,
+            " AND s.user_id = u.id AND s.revoked_at IS NULL \
+                 AND s.expires_at > NOW() \
+                 AND (s.idle_expires_at IS NULL OR s.idle_expires_at > NOW()) \
+                 AND (u.sessions_valid_after IS NULL OR s.created_at >= u.sessions_valid_after))))"
+        )
+    };
+}
+pub(crate) use user_credential_live_sql;
+
+/// Whether a service account's token `$token` (a bigint parameter) is still
+/// live, as one SQL condition over `sa` (the `service_accounts` row). The
+/// account's own state (`sa.disabled_at`) is the caller's condition.
+macro_rules! service_token_live_sql {
+    ($token:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM service_account_tokens t \
+               WHERE t.id = ",
+            $token,
+            " AND t.service_account_id = sa.id AND t.expires_at > NOW())"
+        )
+    };
+}
+pub(crate) use service_token_live_sql;
+
+/// The credential behind a request, kept so that a long-running response
+/// (an audit export) can re-check it with [`current_claims`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Credential {
+    pub principal: Principal,
+    /// The account's or the service account's id.
+    pub user_id: i64,
+    /// The personal access token or service-account token, when a token
+    /// (not a session) authenticated the request.
+    pub token_id: Option<i64>,
+    /// The dashboard session, when a session authenticated the request.
+    pub session_id: Option<i64>,
+}
+
+/// The credential behind `ctx`; `None` for an SDK key (no identity).
+pub(crate) fn credential_of(ctx: &AuthContext) -> Option<Credential> {
+    let claims = ctx
+        .session
+        .as_ref()
+        .or_else(|| ctx.pat.as_ref().map(|p| &p.claims))?;
+    Some(Credential {
+        principal: claims.principal,
+        user_id: claims.user_id,
+        token_id: token(ctx).map(|(_, id)| id),
+        session_id: session(ctx).and_then(|c| c.session_id),
+    })
+}
+
+/// The caller's identity as it is now, read again from the database: the
+/// current workspace role, or `None` when the account (or service account)
+/// is gone or disabled, or `credential` has ended (revoked, expired, refused
+/// by the single sign-on policy). One query. A service account without a
+/// token id is never live (fail closed).
+pub(crate) async fn current_claims(
+    db: &sqlx::PgPool,
+    credential: &Credential,
+) -> Result<Option<SessionClaims>, sqlx::Error> {
+    match credential.principal {
+        Principal::Service => {
+            let row: Option<(String, bool)> = sqlx::query_as(concat!(
+                "SELECT sa.name, ",
+                service_token_live_sql!("$2"),
+                " FROM service_accounts sa WHERE sa.id = $1 AND sa.disabled_at IS NULL"
+            ))
+            .bind(credential.user_id)
+            .bind(credential.token_id)
+            .fetch_optional(db)
+            .await?;
+            Ok(row
+                .filter(|(_, live)| *live)
+                .map(|(name, _)| SessionClaims {
+                    user_id: credential.user_id,
+                    expires_at: i64::MAX,
+                    email: service_display(credential.user_id),
+                    name,
+                    role: SERVICE_ROLE.to_string(),
+                    session_id: None,
+                    principal: Principal::Service,
+                }))
+        }
+        Principal::User => {
+            let row: Option<(String, String, String, bool)> = sqlx::query_as(concat!(
+                "SELECT u.email, u.name, u.role, ",
+                user_credential_live_sql!("$2", "$3"),
+                " FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL"
+            ))
+            .bind(credential.user_id)
+            .bind(credential.token_id)
+            .bind(credential.session_id)
+            .fetch_optional(db)
+            .await?;
+            Ok(row
+                .filter(|(_, _, _, live)| *live)
+                .map(|(email, name, role, _)| SessionClaims {
+                    user_id: credential.user_id,
+                    expires_at: i64::MAX,
+                    email,
+                    name,
+                    role,
+                    session_id: credential.session_id,
+                    principal: Principal::User,
+                }))
+        }
+    }
+}
+
 /// Gives every live personal access token that fails
 /// [`pat_policy_ok_sql`] an expiry of now, so it stays refused whatever
 /// changes next. `$1` = one account's id, or NULL for every account. Run

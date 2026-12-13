@@ -332,8 +332,15 @@ actions! {
     /// `details.name`.
     ProjectCreate => "project.create", Projects;
     /// An audit export (M6). `details`: format, filters, rows (the most it
-    /// can contain).
+    /// can contain). Outcome `denied` for a refused export (`details`:
+    /// reason, project_id) or one ended because the caller's access ended
+    /// while it streamed; `failure` for one the server ended early
+    /// (`details`: reason, rows_sent).
     AuditExport => "audit.export", Audit;
+    /// A refused audit log search or event read (outcome `denied` only:
+    /// successful reads are not recorded). `details`: reason
+    /// (`forbidden`, `project_required`), project_id.
+    AuditSearch => "audit.search", Audit;
     /// The audit retention period changed. `details`: before, after (days;
     /// null = keep forever).
     AuditRetentionUpdate => "audit.retention.update", Audit;

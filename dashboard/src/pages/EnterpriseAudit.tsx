@@ -82,6 +82,7 @@ const SPECIAL: Record<string, string> = {
   'env.policy.update': 'Approval or protection setting changed',
   'env.default': 'Default environment changed',
   'audit.export': 'Exported the audit log',
+  'audit.search': 'Tried to read the audit log',
   'audit.retention.update': 'Changed how long audit events are kept',
   'audit.retention.purge': 'Old audit events deleted',
   'integration.test': 'Sent a test chat message',
