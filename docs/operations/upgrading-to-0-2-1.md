@@ -5,6 +5,8 @@ description: Upgrading a Checkgate server from 0.2.0 to 0.2.1 — no database mi
 
 # Upgrading to 0.2.1
 
+Upgrading further? See [Upgrading to 0.3.0](./upgrading-to-0-3-0.md).
+
 ## At a glance
 
 | | |

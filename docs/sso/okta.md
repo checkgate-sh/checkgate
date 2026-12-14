@@ -1,6 +1,6 @@
 # Okta
 
-**Status: not yet tested with a real tenant.** The preset follows Okta's
+**Status: implemented preset, real-tenant validation pending.** The preset follows Okta's
 documentation and is tested against a simulated provider (custom
 authorization server, `/userinfo`, groups). Run a test sign-in before relying
 on it.
@@ -20,7 +20,7 @@ Application**:
 
 ## 2. Add it in Checkgate
 
-Settings → Single sign-on → **Add a provider** → **Okta**:
+**Access → Single sign-on** → **Add a provider** → **Okta**:
 
 | Field | Value |
 |---|---|

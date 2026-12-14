@@ -14,7 +14,7 @@ What a person may do in a project is everything their own role there allows **pl
 
 ## Groups
 
-**Workspace → Groups** lists every group with where its members come from. Workspace administrators create, rename and delete groups and add or remove people. A workspace can have up to 500 groups.
+**Access → Groups** lists every group with where its members come from. Workspace administrators create, rename and delete groups and add or remove people. A workspace can have up to 500 groups.
 
 A group's role in a project is set on that project's **Members** page, under **Groups**. The same rules apply as for people:
 
@@ -38,7 +38,7 @@ curl -X PUT https://checkgate.example.com/api/projects/$PROJECT/groups/$GROUP \
 
 ## Groups from your identity provider
 
-Under **Settings → Single sign-on**, open a provider's **Groups and new accounts**. Map a value of the provider's **groups** or **roles** claim to a Checkgate group. Values must match exactly, including case.
+Under **Access → Single sign-on**, open a provider's **Groups and new accounts**. Map a value of the provider's **groups** or **roles** claim to a Checkgate group. Values must match exactly, including case.
 
 | Provider | What to map | Notes |
 |---|---|---|
@@ -49,7 +49,7 @@ Under **Settings → Single sign-on**, open a provider's **Groups and new accoun
 | Google Workspace | Nothing | Google does not send groups at sign-in. Add people to groups by hand. |
 | Other OpenID Connect | The configured groups or roles claim | |
 
-Kanidm and Keycloak are tested in Checkgate CI against the real providers. The Entra ID, Okta and Google Workspace presets have not yet been tested with real tenants.
+Kanidm and Keycloak: tested against real providers in CI. Entra ID, Okta and Google Workspace: implemented presets, real-tenant validation pending. Other providers: protocol-tested. See [Providers](/sso/#providers).
 
 **At every sign-in** through the provider, the person's memberships from it become exactly the mapped groups in that sign-in, and their other memberships from that provider are removed. Groups added by hand and their own project roles are never touched.
 
@@ -78,16 +78,16 @@ Checkgate never joins an existing account by email address. If an account with t
 
 ## Recovering an administrator's sign-in
 
-A sign-in invite (**Users → Single sign-on invite**) lets someone link a provider identity to an account and sign in. For a workspace administrator or an emergency administrator, the invite needs a **second administrator's approval**:
+A sign-in invite (Users → **More** → **Single sign-on invite**) lets someone link a provider identity to an account and sign in. For a workspace administrator or an emergency administrator, the invite needs a **second administrator's approval**:
 
 - The administrator who asks gets the single-use link at once, but it does not work yet.
-- The request appears on **Users** for the other administrators.
+- The request appears under **Access → Approvals** for the other administrators.
 - An administrator who is not the one who asked and not the account itself approves it. They must have been an administrator, unchanged, since at least a day before the request. Only then does the link work.
 - The approver never sees the link, so neither administrator can use it alone.
 
 An ordinary invite stops working if its account becomes an administrator before it is used. An identity that was linked through an ordinary invite is unlinked when the account becomes an administrator or gets emergency access, along with its sessions. The person links it again from **My account**, or through an approved recovery.
 
-If there is no other administrator who could approve, the server operator can set `CHECKGATE_SSO_RECOVERY=admin-password` (see [Single sign-on enforcement](/sso/enforcement)). The administrator then signs in with their password and links their identity from **My account**. Every such sign-in is recorded in the audit log.
+If there is no other administrator who could approve, follow [Recovering administrator access](/sso/enforcement#recovering-administrator-access).
 
 ## Audit
 
@@ -95,4 +95,4 @@ Every group, membership, group role, mapping and provisioning change is recorded
 
 ## Rolling back to 0.2.1
 
-0.2.1 reads direct project memberships only, so groups give nothing there. The rollback script (`scripts/rollback/v0.3.0-to-v0.2.1.sql`) moves every group's project role to `rollback_parked_group_grants` and deletes memberships from identity providers. It also parks pending scheduled changes whose author may change flags only through a group, because 0.2.1 would otherwise run them. If you start 0.3.0 again, groups and people added by hand are still there. Give the groups their project roles again from that table, and provider memberships return at the next sign-in. A grant someone lost while 0.2.1 ran is never brought back on its own.
+Groups give nothing in 0.2.1. See [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#rolling-back-to-0-2-1).

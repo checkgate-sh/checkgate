@@ -12,15 +12,16 @@ identified, and tenant or domain restrictions.
 
 | Provider | Preset | How Checkgate tested it |
 |---|---|---|
-| [Kanidm](./kanidm) | `kanidm` | **Tested** in CI against a real Kanidm 1.12.3: TLS with a private CA, ES256, PKCE, consent, password + TOTP |
-| [Keycloak](./keycloak) | `keycloak` | **Tested** in CI against a real Keycloak 26.8.2: realm issuer, RFC 9207, group and role claims, key rotation |
-| [Microsoft Entra ID](./entra-id) | `entra` | **Not yet tested with a real tenant.** Built from Microsoft's documentation and tested against a simulated provider |
-| [Okta](./okta) | `okta` | **Not yet tested with a real tenant.** Built from Okta's documentation and tested against a simulated provider |
-| [Google Workspace](./google-workspace) | `google` | **Not yet tested with a real tenant.** Built from Google's documentation and tested against a simulated provider |
-| [Other providers](./generic) | `generic` | Standard OpenID Connect. Authentik, ZITADEL, Rauthy and Auth0 should work; they are not tested |
+| [Kanidm](./kanidm) | `kanidm` | **Tested against a real provider in CI** (Kanidm 1.12.3): TLS with a private CA, ES256, PKCE, consent, password + TOTP |
+| [Keycloak](./keycloak) | `keycloak` | **Tested against a real provider in CI** (Keycloak 26.8.2): realm issuer, RFC 9207, group and role claims, key rotation |
+| [Microsoft Entra ID](./entra-id) | `entra` | **Implemented preset, real-tenant validation pending.** Built from Microsoft's documentation and tested against a simulated provider |
+| [Okta](./okta) | `okta` | **Implemented preset, real-tenant validation pending.** Built from Okta's documentation and tested against a simulated provider |
+| [Google Workspace](./google-workspace) | `google` | **Implemented preset, real-tenant validation pending.** Built from Google's documentation and tested against a simulated provider |
+| [Other providers](./generic) | `generic` | **Protocol-tested** (standard OpenID Connect). Specific vendors, such as Authentik, ZITADEL, Rauthy and Auth0, are not tested |
 
-The dashboard shows the same status on each provider. "Not yet tested" means
-exactly that: run a [test sign-in](#test-sign-in) before you rely on it.
+"Real-tenant validation pending" means Checkgate has not signed in to a real
+tenant of that provider. For any provider without a real-provider test, run a
+[test sign-in](#test-sign-in) before you rely on it.
 
 ## Before you start
 
@@ -38,7 +39,7 @@ Set these on every Checkgate server:
 
 ## Set up a provider
 
-In **Settings → Single sign-on** (workspace administrators):
+In **Access → Single sign-on** (workspace administrators):
 
 1. **Add a provider** and choose its card. The form asks only for what that
    provider needs and explains where to find it.
@@ -67,7 +68,7 @@ Checkgate never links accounts by email address.
 - **From My account → Single sign-on**: the person confirms it is them
   (a recent sign-in, their password, or their provider) and signs in at the
   provider, which is asked to authenticate them again.
-- **With an invite** (Users → invite icon): a single-use link, valid for 24
+- **With an invite** (Users → **More** → **Single sign-on invite**): a single-use link, valid for 24
   hours, shown once. Whoever opens it signs in at a provider and that identity
   is linked to the account. Send it through a channel you trust. Invites are
   how people get access when single sign-on is required and they have no
@@ -103,8 +104,12 @@ SSO sessions last `SSO_SESSION_MAX_AGE_MINUTES` (8 hours by default).
 
 ::: warning Deactivating someone at your provider is not immediate
 Providers do not tell Checkgate when they disable someone. Their open session
-lasts until it expires, and their personal access tokens keep working until
-they expire or go unused for the [inactivity limit](./enforcement#personal-access-tokens).
+lasts until it expires. If single sign-on is **not required**, their personal
+access tokens keep working until they expire, and a token created without an
+expiry never does. If it **is** required, tokens also stop after the
+inactivity and sign-in limits ([details](./enforcement#personal-access-tokens)).
+Their group access from the provider ends within the group grant period (24
+hours by default; see [Groups and provisioning](/guide/groups-and-provisioning#groups-from-your-identity-provider)).
 To remove access at once, **disable the account in Checkgate** (Users). This
 is not SCIM provisioning.
 :::
@@ -122,8 +127,10 @@ providers. Otherwise:
   metadata and keys are used through an outage, but never more than 48 hours
   after the last successful fetch (see [below](#outages)).
 - Every request goes to an `https` address that passes the same destination
-  checks as webhooks. Link-local and cloud metadata addresses are always
-  refused. Private networks are allowed for private issuers unless
+  checks as webhooks. Link-local addresses (`169.254.0.0/16`, `fe80::/10`,
+  including the common cloud metadata address `169.254.169.254`) and AWS's
+  `fd00:ec2::254` are always refused; other providers' metadata addresses on
+  private ranges (such as `100.100.100.200`) only when private issuers are. Private networks are allowed for private issuers unless
   `OIDC_ALLOW_PRIVATE_ISSUERS=false`.
 - A **public** issuer's token, key and user-info endpoints must also be
   public. A discovery document cannot send Checkgate into your private
@@ -149,7 +156,6 @@ longer outage must not stay trusted indefinitely. If an outage lasts longer,
 sign-in with that provider fails until it is reachable again; use an
 emergency administrator account meanwhile.
 
-## Rollback
+## Rolling back to 0.2.1
 
-0.2.1 has no single sign-on. See [Requiring single sign-on](./enforcement#rollback)
-for what the rollback script does when enforcement is on.
+0.2.1 has no single sign-on. See [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#rolling-back-to-0-2-1).

@@ -20,10 +20,15 @@ Authorization: Bearer sk_live_your_sdk_key
 ```
 
 ```http
+Authorization: Bearer cgs_your_service_account_token
+```
+
+```http
 Authorization: Bearer pat_your_personal_access_token
 ```
 
-or an active session cookie set by `POST /api/auth/login`.
+or an active session cookie set by `POST /api/auth/login` (or by a
+[single sign-on](/sso/) sign-in).
 
 An SDK key is for the SDKs themselves and ships inside browser and mobile
 apps, so treat it as public. It only reaches the SDK endpoints, and only for
@@ -34,9 +39,17 @@ the environment it is bound to: the [SSE stream](#sse-stream), the
 endpoint returns `403` for an SDK key.
 
 For CI/CD, Terraform, the Kubernetes operator, or any other automation, use a
-personal access token (see [Personal Access Tokens](#personal-access-tokens)):
-it acts *as its owning user* — same role, same project memberships — and can
-be capped to read-only.
+[service account](#service-accounts) token (`cgs_`): it has its own project
+roles and always expires. A personal access token (`pat_`, see
+[Personal Access Tokens](#personal-access-tokens)) acts *as its owning user*
+— same role, same project memberships — and can be capped to read-only; use
+it for your own scripts.
+
+A dashboard session is server-side and revocable: the cookie holds only a
+random session id. Some sensitive changes (roles, administrators, single
+sign-on settings, service-account tokens) need a dashboard session with a
+sign-in or re-authentication in the last 15 minutes, and refuse tokens
+(`403`, `session_required` or `reauthentication_required`).
 
 Dashboard mutation requests also require:
 
@@ -141,6 +154,20 @@ Public endpoint — no auth required. Returns the workspace name for the login p
 ```json
 { "workspace_name": "Acme Corp", "is_setup_complete": true }
 ```
+
+---
+
+### Single sign-on (browser) <Since v="0.3.0" />
+
+```http
+GET  /api/auth/providers                   enabled providers: [{ "slug", "name" }] (public)
+GET  /api/auth/oidc/{slug}/start           redirects to the provider
+GET  /api/auth/oidc/{slug}/callback        the provider redirects back here
+POST /api/auth/sso-invite/start            redeems a sign-in invite: { "code", "provider" }
+```
+
+Used by the dashboard's login page and invite links; not for scripts. See
+[Single sign-on](/sso/).
 
 ---
 
@@ -624,7 +651,7 @@ POST   /api/groups/{id}/members             { "user_id": 42 }
 DELETE /api/groups/{id}/members/{user_id}   [?provider={provider_id}]
 ```
 
-The list gives `id`, `name`, `description`, `manual_members`, `external_members` (from sign-in, not expired), `projects`, `mappings`. A group's detail adds `members` (`source` `manual` or `provider`, `provider`, `expires_at`, `expired`), `member_count`, `grants` (project roles) and `mapping_rules`. <Since v="0.3.0" /> `GET /api/groups/{id}?member_q=&member_limit=50&member_offset=0` returns one page of members (name or email filter; same bounds as the user list); `member_count` is the number matching. Without `member_limit` every member is listed. Names are 1–64 characters and unique; at most 500 groups (`409`, `group_limit`). Removing a membership with `?provider=` removes the one from that provider until the person's next sign-in. Adding or removing people in a group that holds a role managing members, environments, SDK keys or the project, or deleting such a group, needs a dashboard session with a recent sign-in.
+The list gives `id`, `name`, `description`, `manual_members`, `external_members` (from sign-in, not expired), `projects`, `mappings`. A group's detail adds `members` (`source` `manual` or `provider`, `provider`, `expires_at`, `expired`), `member_count`, `grants` (project roles) and `mapping_rules`. `GET /api/groups/{id}?member_q=&member_limit=50&member_offset=0` returns one page of members (name or email filter; same bounds as the user list); `member_count` is the number matching. Without `member_limit` every member is listed. Names are 1–64 characters and unique; at most 500 groups (`409`, `group_limit`). Removing a membership with `?provider=` removes the one from that provider until the person's next sign-in. Adding or removing people in a group that holds a role managing members, environments, SDK keys or the project, or deleting such a group, needs a dashboard session with a recent sign-in.
 
 ### Group roles in a project
 
@@ -672,6 +699,52 @@ For an account that is a workspace administrator or has emergency access, `POST 
 `approve` (`204 No Content`) needs a dashboard session with a recent sign-in. The approver must not be the requester or the account itself, and must have been an administrator, unchanged, since at least a day before the request (`403`, `independent_approver_required`). The approver never receives the link. `reject` records a rejection, or a cancellation for the requester's own request, and the link stops working.
 
 An ordinary invite stops working once its account is an administrator. Making an account an administrator (`PATCH /api/users/{id}`) or giving it emergency access unlinks identities that were linked through ordinary invites; the response's `identities_unlinked` says how many.
+
+When nobody can approve, see [Recovering administrator access](/sso/enforcement#recovering-administrator-access).
+
+## Single sign-on <Since v="0.3.0" />
+
+Identity providers and the sign-in policy, for workspace administrators. See
+[Single sign-on](/sso/) and [Requiring single sign-on](/sso/enforcement).
+
+```http
+GET    /api/identity-providers                     (workspace admin)
+GET    /api/identity-providers/presets             (workspace admin)
+POST   /api/identity-providers                     (recent sign-in)
+PATCH  /api/identity-providers/{id}                (recent sign-in)
+DELETE /api/identity-providers/{id}                (recent sign-in)
+POST   /api/identity-providers/{id}/test           (workspace admin)
+POST   /api/identity-providers/{id}/test-sign-in   (dashboard session)
+GET    /api/identity-providers/test-result         (dashboard session)
+GET    /api/sso/policy                             (workspace admin)
+PUT    /api/sso/policy                             (recent sign-in)
+PUT    /api/users/{id}/emergency-access            { "enabled": true }   (recent sign-in)
+```
+
+- "Recent sign-in" means a workspace administrator's dashboard session with
+  a sign-in or re-authentication in the last 15 minutes; tokens are refused.
+  "Dashboard session" means an administrator's session, not a token.
+- A provider has a `slug` (the short name in the callback URL), a
+  `display_name`, a `preset` (`generic`, `kanidm`, `keycloak`, `entra`,
+  `okta`, `google`), the `issuer`, `client_id` and `client_secret`, and
+  optional `scopes`, `signing_algs`, `groups_claim`, `roles_claim`,
+  `allowed_domains` (Google) and `enabled`. The client secret is write-only:
+  responses carry only `has_client_secret`. `presets` lists each preset's
+  defaults and compatibility.
+- `test` checks the callback URL, the client secret, the metadata and the
+  keys, and reports each check. `test-sign-in` returns `{ "authorize_url" }`;
+  after you sign in there, `test-result` returns the mapped claims once, and
+  the provider counts as verified.
+- `PUT /api/sso/policy` takes `mode` (`optional` or `required`),
+  `pat_max_days`, `pat_idle_days` and `sso_fresh_days` (each 1–90). Turning
+  enforcement on is refused until its conditions hold (see
+  [Before you turn it on](/sso/enforcement#before-you-turn-it-on)).
+- Giving emergency access needs a second administrator (see
+  [Administrator grants](#administrator-grants)).
+
+Provisioning, group mappings, invites and administrator recovery are under
+[Groups](#identity-provider-groups-and-provisioning-workspace-admin). Every
+change and test is audited.
 
 ---
 
@@ -1670,9 +1743,11 @@ A service-account token calls the API like a personal access token, as the servi
 ## Personal Access Tokens
 
 Personal access tokens are user-owned, not project-scoped — routes are flat
-under `/api/tokens` and always operate on the caller's own tokens. There is
-no admin override; revoking a departing or compromised user's automation
-access is done by deleting the user, which cascades to their tokens.
+under `/api/tokens` and always operate on the caller's own tokens. Workspace
+administrators can list and revoke a person's tokens
+([Personal access tokens of a user](#personal-access-tokens-of-a-user)) or
+disable the account, which stops all of its tokens and sessions at once. For
+automation, prefer a [service account](#service-accounts).
 
 ### Token scopes
 
@@ -1731,7 +1806,7 @@ Content-Type: application/json
 ```
 
 - `scope` is `"read_only"`, `"propose"` (since 0.2.0) or `"read_write"` — see [Token scopes](#token-scopes). A request authenticated by a token may only create tokens **at most as capable** as itself (`read_only` < `propose` < `read_write`): a leaked read-only or propose credential cannot mint itself a more privileged replacement.
-- `expires_in_days` is optional (1–365); omit for a token that never expires.
+- `expires_in_days` is optional (1–365); omit for a token that never expires. While single sign-on is required, the range is 1 to the policy maximum (90 days by default) and omitting it gives the maximum ([details](/sso/enforcement#personal-access-tokens)).
 
 **Response** `200 OK` — returns the token including the full value (shown once only).
 
@@ -1842,7 +1917,7 @@ Content-Type: application/json
 
 **Response** `200 OK` — `{ "id": 7, "role": "editor" }`
 
-**Response** `202 Accepted` <Since v="0.3.0" /> — a promotion to `admin` is a request another administrator approves: `{ "id": 7, "role": "viewer", "admin_grant_request": { "id": 12, "kind": "promote", "status": "pending" } }`. See [Administrator grants](#administrator-grants).
+**Response** `202 Accepted` — a promotion to `admin` is a request another administrator approves: `{ "id": 7, "role": "viewer", "admin_grant_request": { "id": 12, "kind": "promote", "status": "pending" } }`. See [Administrator grants](#administrator-grants).
 
 ### Administrator grants <Since v="0.3.0" />
 
@@ -1856,7 +1931,7 @@ Making an account a workspace administrator (`POST /api/users` with `admin`, `PA
 
 `approve` (`204 No Content`) applies the change. It needs a dashboard session with a recent sign-in (tokens: `403`, `session_required`). The approver must not be the requester or the account itself, and must have been an administrator, without interruption, since at least a day before the request (`403`, `independent_approver_required`); this is read from the account (`privileged_since`), not the audit log. The conditions are checked again (`409`, `grant_not_applicable`). `reject` records a rejection, or a cancellation for the requester's own request (`409`, `already_decided` or `expired` once decided). Audited: `admin.admin_grant.request`, `.approve`, `.reject`, plus the change itself (`admin.user.role.update`, `admin.user.emergency_access`, `admin.user.enable`).
 
-With no other enabled administrator who could approve, the request is refused (`409`, `approver_required`). The operator can start the server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`: while exactly one administrator is enabled, that administrator may then make the change directly from a dashboard session with a recent sign-in (`200`, `"bootstrap": true`, audited as `admin.admin_grant.bootstrap`). <Since v="0.3.0" /> This works **once**: the bootstrap is consumed by its first use, by an approved administrator grant, or when two administrators are enabled, and afterwards the request is refused (`409`, `bootstrap_consumed`) even if the workspace is back to one administrator. The operator re-arms it deliberately with `CHECKGATE_ADMIN_BOOTSTRAP_REARM` (see [Self-hosting](/self-hosting)). Remove the variables once a second administrator exists. An approval is refused (`409`, `requester_not_admin`) when whoever asked is no longer an enabled administrator; refused approvals and other refused account changes are audited with outcome `denied`. The database refuses any administrator grant that was not approved this way, whichever code path attempts it. This protects against the application, not against someone with direct database access (who could set the approval marker, `checkgate.admin_grant`, in their own session): keep database credentials to the operators. Tenure starts when the database first sees the account privileged: after upgrading from 0.2.x, or after a rollback and re-upgrade, administrators made without this control can approve only a day later.
+With no other enabled administrator who could approve, the request is refused (`409`, `approver_required`). The operator can start the server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`: while exactly one administrator is enabled, that administrator may then make the change directly from a dashboard session with a recent sign-in (`200`, `"bootstrap": true`, audited as `admin.admin_grant.bootstrap`). This works **once**: the bootstrap is consumed by its first use, by an approved administrator grant, or when two administrators are enabled, and afterwards the request is refused (`409`, `bootstrap_consumed`) even if the workspace is back to one administrator. The operator re-arms it deliberately with `CHECKGATE_ADMIN_BOOTSTRAP_REARM` (see [Recovering administrator access](/sso/enforcement#recovering-administrator-access)). Remove the variables once a second administrator exists. An approval is refused (`409`, `requester_not_admin`) when whoever asked is no longer an enabled administrator; refused approvals and other refused account changes are audited with outcome `denied`. The database refuses any administrator grant that was not approved this way, whichever code path attempts it. This protects against the application, not against someone with direct database access (who could set the approval marker, `checkgate.admin_grant`, in their own session): keep database credentials to the operators (see [What server operators can do](/self-hosting#what-server-operators-can-do)). Tenure starts when the database first sees the account privileged; for administrators from before the upgrade, see [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#roles-and-administrators).
 
 ### Personal access tokens of a user <Since v="0.3.0" />
 
@@ -1867,6 +1942,18 @@ DELETE /api/users/{id}/tokens
 ```
 
 Workspace administrators list a person's tokens (never their values; same fields as `GET /api/tokens`) and revoke them permanently: one token with every token it created (`descendants_revoked` in the audit event `admin.user.token.revoke`), or all. Revoked tokens never come back: not by reactivating the account, changing sign-in settings, or a rollback. `204 No Content`; `404` for a token the person does not own.
+
+### Disable, enable and end sessions <Since v="0.3.0" />
+
+```http
+POST   /api/users/{id}/disable
+POST   /api/users/{id}/enable
+GET    /api/users/{id}/sessions
+DELETE /api/users/{id}/sessions
+DELETE /api/users/{id}/sessions/{session_id}
+```
+
+Workspace admin. `disable` stops the account on every server: it can no longer sign in, its sessions end (and stay ended), its personal access tokens stop working until it is enabled again, and its open streams close. It is refused for your own account and for the last enabled administrator. `enable` reactivates it; reactivating an administrator needs a second administrator ([Administrator grants](#administrator-grants)). `GET …/sessions` lists live sessions (an administrator's read-only token may list them); `DELETE …/sessions` ends all of them (`{ "sessions_ended": n }`), `DELETE …/sessions/{session_id}` one (`204 No Content`). Every change is audited.
 
 ---
 
@@ -1879,6 +1966,36 @@ DELETE /api/users/{id}
 **Response** `204 No Content`
 
 **Response** `422 Unprocessable Entity` — cannot delete yourself or the last admin.
+
+---
+
+## Account <Since v="0.3.0" />
+
+The caller's own sessions, password and linked sign-in methods (**My account**
+in the dashboard). Every route needs a dashboard session: tokens, including
+service-account tokens, are refused (`403`), so a leaked token cannot sign its
+owner out or change the password.
+
+```http
+GET    /api/account/sessions                 live sessions; "current" marks this one
+DELETE /api/account/sessions/{id}            end one (the current one signs you out)
+POST   /api/account/sessions/revoke-all      sign out everywhere, this browser too
+POST   /api/account/password                 { "current_password", "new_password" }
+GET    /api/account/identities               linked single sign-on identities
+POST   /api/account/identities/link          { "provider", "password"? } → { "authorize_url" }
+DELETE /api/account/identities/{id}          unlink; ends the sessions it started
+POST   /api/account/reauthenticate           { "password" }
+POST   /api/account/reauthenticate/sso       { "provider" } → { "authorize_url" }
+```
+
+- Changing the password ends every other session and gives this browser a new
+  session; personal access tokens keep working. While single sign-on is
+  required, only emergency administrators can change their password.
+- Linking needs a password sign-in or re-authentication in the last five
+  minutes, or the account password in `password`. The provider is asked to
+  authenticate you again.
+- `reauthenticate` confirms a sensitive change (see
+  [Authentication](#authentication)) with your password or at your provider.
 
 ---
 
@@ -2353,7 +2470,7 @@ The event as above, plus `details` (before/after values where they apply; never 
 GET /api/audit/export?format=ndjson&from=2026-12-01T00:00:00Z&to=2026-12-08T00:00:00Z&category=credentials
 ```
 
-The search filters (except `cursor` and `limit`), plus `format`: `csv` (default) or `ndjson` (JSON Lines). `from` is required. `to` is at most one minute before now on the database's clock, and never after the start of a database transaction still open (default: that), so every event of the window has committed; the response header `X-Checkgate-Export-To` gives the end used, the `from` of the next incremental export (`422 invalid_date` when that is not after `from`). Chained this way, exports skip and repeat no event, provided every server connects to the database with the same role (otherwise overlap them and de-duplicate by `id`). At most 31 days (`422 range_too_long`) and 1,000,000 events (`422 export_too_large`). Oldest first, streamed. At most two exports at a time per server and one per caller (`429 export_busy`). The caller's access is checked again while the export streams (at least every `SSE_SESSION_RECHECK_SECS`, and at once when a change is announced on any server; at most the two batches already queued still arrive); when it has ended, or after 15 minutes, or when the client reads nothing for a minute, the body ends abnormally (an incomplete chunked transfer): a download that did not complete is incomplete. CSV cells that a spreadsheet would evaluate as a formula (starting with `=`, `+`, `-`, `@`, a tab, a carriage return or a line feed, also after leading whitespace, or with a fullwidth `＝ ＋ － ＠`) are prefixed with `'`. Each export is recorded as `audit.export`; one cut short records another (`denied` when access ended, `failure` otherwise, `details.reason` and `rows_sent`). A refused export (`403`) is recorded as `audit.export`, a refused search or event read as `audit.search`, outcome `denied`.
+The search filters (except `cursor` and `limit`), plus `format`: `csv` (default) or `ndjson` (JSON Lines). `from` is required. `to` is at most one minute before now on the database's clock, and never after the start of a Checkgate transaction (same database role and `application_name`) that is still open, by at most 15 minutes (default: that), so every event of the window has committed; a Checkgate transaction open longer than 15 minutes may have events missed by the next window (logged as a warning); the response header `X-Checkgate-Export-To` gives the end used, the `from` of the next incremental export (`422 invalid_date` when that is not after `from`). Chained this way, exports skip and repeat no event, provided every server connects to the database with the same role and does not override `application_name` (otherwise overlap them and de-duplicate by `id`). At most 31 days (`422 range_too_long`) and 1,000,000 events (`422 export_too_large`). Oldest first, streamed. At most two exports at a time per server and one per caller (`429 export_busy`). The caller's access is checked again while the export streams (at least every `SSE_SESSION_RECHECK_SECS`, and at once when a change is announced on any server; at most the two batches already queued still arrive); when it has ended, or after 15 minutes, or when the client reads nothing for a minute, the body ends abnormally (an incomplete chunked transfer): a download that did not complete is incomplete. Neither format has a trailer or end marker, so only a completed transfer proves an export is complete. Behaviour and limits: [Audit log export](/guide/audit-log#export). CSV cells that a spreadsheet would evaluate as a formula (starting with `=`, `+`, `-`, `@`, a tab, a carriage return or a line feed, also after leading whitespace, or with a fullwidth `＝ ＋ － ＠`) are prefixed with `'`. Each export is recorded as `audit.export`; one cut short records another (`denied` when access ended, `failure` otherwise, `details.reason` and `rows_sent`). A refused export (`403`) is recorded as `audit.export`, a refused search or event read as `audit.search`, outcome `denied`.
 
 ### Retention settings
 
@@ -2364,11 +2481,11 @@ PUT /api/audit/settings   { "retention_days": 90 }    // or null: keep forever
 
 `GET` (any signed-in principal) returns `retention_days`, `source` (`operator`, `workspace` or `default`), `editable`, `min_days` (30), `max_days`, `last_purge_at`, `workspace_access`, the export limits and `categories` (each with its `actions`). `PUT` needs a workspace administrator's dashboard session with a recent sign-in (`403 session_required` with a token); `409 operator_managed` when `CHECKGATE_AUDIT_RETENTION_DAYS` is set on this server or on any other running one; `422 invalid_retention` outside 30–3650. A longer period, or `null` (forever), applies at once (`200`), audited as `audit.retention.update`.
 
-A **shorter** period needs a second administrator <Since v="0.3.0" />: `PUT` answers `202 Accepted` with the unchanged settings plus `retention_request` (`{ "id", "kind": "audit_retention", "status": "pending", "retention_days" }`), audited as `admin.admin_grant.request`. Another administrator approves it through [Administrator grants](#administrator-grants) (same rules: not the requester, tenured, recent sign-in); the approval writes the period (audited as `admin.admin_grant.approve` and `audit.retention.update` with `request_id`), and is refused (`409 operator_managed`) while the operator pins the period on any running server. At most one is pending: asking for another period, or any direct change of the period, cancels it. With no other enabled administrator the request is refused (`409 approver_required`): a single administrator asks the operator to set `CHECKGATE_AUDIT_RETENTION_DAYS` (the bootstrap variable does not apply). `GET` gives administrators the pending request as `pending_reduction` and `reduction_needs_approval: true`.
+A **shorter** period needs a second administrator: `PUT` answers `202 Accepted` with the unchanged settings plus `retention_request` (`{ "id", "kind": "audit_retention", "status": "pending", "retention_days" }`), audited as `admin.admin_grant.request`. Another administrator approves it through [Administrator grants](#administrator-grants) (same rules: not the requester, tenured, recent sign-in); the approval writes the period (audited as `admin.admin_grant.approve` and `audit.retention.update` with `request_id`), and is refused (`409 operator_managed`) while the operator pins the period on any running server. At most one is pending: asking for another period, or any direct change of the period, cancels it. With no other enabled administrator the request is refused (`409 approver_required`): a single administrator asks the operator to set `CHECKGATE_AUDIT_RETENTION_DAYS` (the bootstrap variable does not apply). `GET` gives administrators the pending request as `pending_reduction` and `reduction_needs_approval: true`.
 
 ### Flag history
 
-An append-only record of flag changes per environment. Each entry captures the actor, action, and before/after flag state. Since 0.3.0 each entry is written in the same transaction as the change, together with its workspace audit event (`details.flag_audit_id` links them).
+A record of flag changes per environment that the API only adds to (not tamper-proof; see [Audit log limits](/guide/audit-log#limits-of-an-ordinary-database-table)). Each entry captures the actor, action, and before/after flag state. Since 0.3.0 each entry is written in the same transaction as the change, together with its workspace audit event (`details.flag_audit_id` links them).
 
 ### List flag history
 
@@ -2442,7 +2559,7 @@ stream stays silent while healthy; a client should treat a stream that sends not
 several intervals as dead (the SDKs use 3) and reconnect. `environment_id` is `null` for session-cookie
 (dashboard) connections, which aren't scoped to a single environment. SDK clients should start
 staging the bootstrap replay that follows (keeping their current flags live until `ready`), and
-use `environment_id` to route impression reporting (`POST /api/environments/{environment_id}/impressions`).
+use `environment_id` to route impression reporting (`POST /api/environments/{env_id}/impressions`).
 
 ### Event: `update`
 

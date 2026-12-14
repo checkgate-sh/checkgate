@@ -1,6 +1,6 @@
 # Kanidm
 
-**Status: tested.** Checkgate's CI runs every change against a real Kanidm
+**Status: tested against a real provider in CI.** Checkgate's CI runs every change against a real Kanidm
 1.12.3, configured with Kanidm's defaults: TLS with a private certificate
 authority, the client-specific issuer, ES256 signatures, PKCE required, the
 consent prompt on, strict redirect URLs, and accounts with a password and a
@@ -30,7 +30,7 @@ kanidm system oauth2 update-claim-map checkgate checkgate_roles release_managers
 
 ## 2. Add it in Checkgate
 
-Settings → Single sign-on → **Add a provider** → **Kanidm**:
+**Access → Single sign-on** → **Add a provider** → **Kanidm**:
 
 | Field | Value |
 |---|---|

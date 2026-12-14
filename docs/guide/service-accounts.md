@@ -3,7 +3,7 @@ title: Service accounts
 description: "Give CI/CD pipelines, Terraform, the Kubernetes operator, the MCP server and backend automation their own identity and expiring, scoped tokens, instead of a person's personal access token."
 ---
 
-# Service accounts
+# Service accounts <Since v="0.3.0" />
 
 A service account is an identity for automation: a CI/CD pipeline, Terraform,
 the Kubernetes operator, the MCP server, or one of your own backend jobs. It
@@ -11,7 +11,7 @@ is not a person. It has no email address or password, cannot sign in to the
 dashboard, is never in a group, and keeps working when the person who set it
 up leaves.
 
-Workspace administrators manage service accounts under **Workspace → Service
+Workspace administrators manage service accounts under **Access → Service
 accounts** (or `/api/service-accounts`).
 
 ## What a service account can do
@@ -83,7 +83,7 @@ again, rotate the new one.
   disable when a token may have leaked.
 - **Delete** removes the service account with its tokens and roles.
 
-**What it left waiting is withdrawn.** <Since v="0.3.0" /> Disabling or
+**What it left waiting is withdrawn.** Disabling or
 deleting a service account also rejects every change request it filed that
 is still pending (reason: "Withdrawn: the service account was disabled"),
 and cancels every scheduled change it set that has not run, in the same
@@ -158,8 +158,4 @@ refused for another project).
 
 ## When the server is rolled back
 
-If you roll a 0.3.0 database back to 0.2.1 with the rollback script, every
-service-account token is deleted (0.2.1 would refuse them anyway) and their
-project roles are moved to `rollback_parked_service_account_grants`. After
-upgrading again, give the roles back and create new tokens. A rollback never
-brings back a revoked token or an old role.
+A rollback to 0.2.1 deletes every service-account token. See [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#rolling-back-to-0-2-1).

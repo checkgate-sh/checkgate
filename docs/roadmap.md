@@ -7,7 +7,9 @@ This document outlines the vision and future development priorities for Checkgat
 ## 🟣 Enterprise Governance & Scale (In Progress)
 *Goal: Enable large teams to move fast without breaking things.*
 
-- [ ] **SSO / SAML / SCIM**: Enterprise identity provider integration for login and user provisioning. Parked for now — it needs a real IdP to integrate and verify against (Okta, Azure AD, etc.), unlike the governance features already shipped, which are self-contained and testable end-to-end against this repository alone.
+- [x] **Single sign-on (OpenID Connect)**, groups, built-in and custom roles, protected environments, service accounts and a workspace audit log *(0.3.0)*. See [Single sign-on](/sso/).
+- [ ] **SAML** and **SCIM** provisioning: not offered; single sign-on uses OpenID Connect only.
+- [ ] **Real-tenant validation** of the Microsoft Entra ID, Okta and Google Workspace presets (implemented and tested against a simulated provider; see [Providers](/sso/#providers)).
 - [ ] **VS Code Extension**: Inline flag status, targeting rules, and direct links to the dashboard from your editor.
 
 ---

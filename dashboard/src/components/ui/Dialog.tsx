@@ -45,7 +45,7 @@ export function Dialog({
   useScrollLock(open)
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4">
+    <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4 !m-0">
       <div
         aria-hidden="true"
         className="absolute inset-0 bg-gray-900/50"

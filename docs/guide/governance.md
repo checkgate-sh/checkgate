@@ -82,21 +82,25 @@ and ownership are ignored). Each difference offers a one-click sync, complementi
 
 ## Personal access tokens
 
-For CI/CD, Terraform, and scripts, mint a **personal access token**. SDK keys are public and can
-only reach the SDK endpoints (stream, snapshot, reading flags, impressions and events):
+For CI/CD, Terraform and other automation, use a [service account](/guide/service-accounts) token;
+a **personal access token** acts as you, for your own scripts. SDK keys are public and can only
+reach the SDK endpoints (stream, snapshot, reading flags, impressions and events):
 
 - A token acts as its owning user (same role, same project memberships) and can be capped to
   **`read_only`**, or to **`propose`**: reads, plus proposing flag changes that someone else must
   approve — every edit becomes a pending change request, and the token can never create a flag
   or approve, reject or apply anything. Use it for AI agents
   ([MCP server](/ecosystem/mcp)).
-- Tokens are **SHA-256 hashed at rest**, support optional expiry, and are strictly self-service —
-  you can only list, create, and revoke your own.
+- Tokens are **SHA-256 hashed at rest** and support optional expiry. You create your own;
+  workspace administrators can also list and revoke anyone's tokens (**Users**), and disabling an
+  account stops all of its tokens.
+- Without [single sign-on enforcement](/sso/enforcement#personal-access-tokens), a token can be
+  created without an expiry. Set `expires_in_days` and rotate tokens instead.
 - A token cannot mint a more-privileged replacement for itself (`read_only` < `propose` <
   `read_write`).
 
-Manage tokens under **Settings → Personal access tokens** (the Settings entry is in the sidebar for
-admins; other users open `/settings` directly), or via the
+Manage your tokens under **My account → Personal access tokens** (open **My account** from your
+name at the bottom of the sidebar), or via the
 [Personal Access Tokens API](/api-reference#personal-access-tokens).
 
 ## See also

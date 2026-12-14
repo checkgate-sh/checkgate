@@ -60,7 +60,19 @@ Once your Control Plane is accessible (e.g., at `https://flags.internal.com`), y
 2. **Admin account** — your name, work email, and a password (minimum 8 characters).
 3. **SDK key** — auto-generated on first boot for the default (Development) environment; copy it now for use in your applications.
 
-After completing the wizard you are logged in as the first admin. Additional users are created from the **Users** page, and SDK keys for other environments under **Project Settings → SDK Keys**.
+After completing the wizard you are logged in as the first admin. Additional users are created from the **Users** page, and SDK keys for other environments under **Project settings → SDK keys**.
+
+Then set up identity and automation:
+
+1. Set `CHECKGATE_PUBLIC_URL` and `CHECKGATE_SECRET_KEY` on every server (see
+   [Self-Hosting](./self-hosting.md#environment-variables)).
+2. Add a second workspace administrator. With only one, the server operator
+   starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow` once (see
+   [Recovering administrator access](/sso/enforcement#recovering-administrator-access)).
+3. Configure [single sign-on](/sso/) and give one or two administrators
+   emergency access before you [require it](/sso/enforcement).
+4. Create [service accounts](/guide/service-accounts) for CI/CD, Terraform and
+   the Kubernetes operator instead of personal access tokens.
 
 ---
 

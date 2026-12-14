@@ -1,8 +1,9 @@
 # Other OpenID Connect providers
 
-The **OpenID Connect** preset works with providers that follow OpenID Connect
-Core and Discovery: Authentik, ZITADEL, Rauthy, Auth0 and others. Checkgate
-has not tested these; run a test sign-in first.
+**Status: protocol-tested.** The **OpenID Connect** preset is for providers
+that follow OpenID Connect Core and Discovery. Checkgate tests that standard
+behaviour; specific vendors (Authentik, ZITADEL, Rauthy, Auth0 and others)
+are not tested. Run a test sign-in first.
 
 Requirements on the provider:
 

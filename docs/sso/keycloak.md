@@ -1,6 +1,6 @@
 # Keycloak
 
-**Status: tested.** Checkgate's CI runs every change against a real Keycloak
+**Status: tested against a real provider in CI.** Checkgate's CI runs every change against a real Keycloak
 26.8.2 over HTTPS with a private certificate authority: sign-in, linking, the
 RFC 9207 `iss` parameter, PKCE, group and realm-role claims in the test
 sign-in preview, key rotation, replayed callbacks, and failing closed without
@@ -27,7 +27,7 @@ Optional, for the claim preview:
 
 ## 2. Add it in Checkgate
 
-Settings → Single sign-on → **Add a provider** → **Keycloak**:
+**Access → Single sign-on** → **Add a provider** → **Keycloak**:
 
 | Field | Value |
 |---|---|

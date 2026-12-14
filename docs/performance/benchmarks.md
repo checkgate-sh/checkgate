@@ -5,6 +5,8 @@ description: Evaluation latency, server throughput per CPU and RAM, and flag-upd
 
 # Public benchmarks (v0.1.31)
 
+0.3.0 has not been re-measured on a qualified benchmark host; these figures are for v0.1.31.
+
 Three measurements, each from a harness in this repository that you can rerun:
 
 1. **Evaluation latency**: how long a flag decision takes in-process, in the Rust
@@ -55,7 +57,7 @@ capacity guarantee: re-measure on your own hardware.
 | Propagation, deliveries missed | 0 of 1,921,200 | 0 of 1,921,200 | |
 
 Evaluation and throughput are the median of 3 runs (range in brackets);
-propagation ran 6 times per version (why 6: [below](#3-flag-update-propagation)).
+propagation ran 6 times per version (why 6: [below](#_3-flag-update-propagation)).
 How results are combined was fixed before the runs
 ([below](#how-results-are-combined)).
 
@@ -107,7 +109,7 @@ two idle containers from the integration test suites (a PostgreSQL and a
 Redis, CPU p90 under 5 %) shared the Docker VM. `raw/runs.jsonl` records the
 host load average and swap before and after every run. The first propagation
 repetitions started while the host was still busy from the build (15-minute
-load average 15.8 at the start of v0.1.31's first run, 3–4.7 for runs 3–6); see [Propagation](#3-flag-update-propagation).
+load average 15.8 at the start of v0.1.31's first run, 3–4.7 for runs 3–6); see [Propagation](#_3-flag-update-propagation).
 
 **Rate limits.** Checkgate's per-client rate limits are keyed by source IP. All
 simulated clients here share one IP, so the limits are switched off
