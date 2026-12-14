@@ -63,13 +63,23 @@ function pageForPath(path: string) {
 // project and environment requests (not after them).
 if (typeof window !== 'undefined') void pageForPath(window.location.pathname)?.preload().catch(() => undefined)
 
-/** Once the first page is up, fetch the other pages' code when the browser is idle. */
-function usePreloadPagesWhenIdle() {
+/**
+ * Once someone is signed in and the first page is up, fetch the other pages'
+ * code when the browser is idle. Not before sign-in (a visitor of the sign-in
+ * page may never use them), and not on a data-saving or 2G connection (M8).
+ */
+function usePreloadPagesWhenIdle(signedIn: boolean) {
   useEffect(() => {
+    if (!signedIn || slowOrMetered()) return
     whenIdle(() => {
       for (const page of ALL_PAGES) void page.preload().catch(() => undefined)
     }, 2000)
-  }, [])
+  }, [signedIn])
+}
+
+function slowOrMetered(): boolean {
+  const c = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+  return Boolean(c?.saveData) || c?.effectiveType === '2g' || c?.effectiveType === 'slow-2g'
 }
 
 /**
@@ -114,7 +124,8 @@ function SetupOnly({ children }: { readonly children: React.ReactNode }) {
 }
 
 export default function App() {
-  usePreloadPagesWhenIdle()
+  const { session } = useAuth()
+  usePreloadPagesWhenIdle(Boolean(session))
   return (
     <Routes>
       {/* Auth routes (no sidebar) */}

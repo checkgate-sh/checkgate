@@ -488,6 +488,13 @@ async fn dashboard_files_get_security_headers() {
     .unwrap();
     std::fs::create_dir_all(c.instances[0].dir.join("assets")).unwrap();
     std::fs::write(c.instances[0].dir.join("assets/app.js"), "console.log(1)").unwrap();
+    // A precompressed copy, as the dashboard build writes (M8): gzip of
+    // "console.log(1)".
+    const APP_JS_GZ: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 43, 206, 207, 73, 213, 203, 201, 79, 215,
+        48, 212, 4, 0, 104, 254, 1, 67, 14, 0, 0, 0,
+    ];
+    std::fs::write(c.instances[0].dir.join("assets/app.js.gz"), APP_JS_GZ).unwrap();
     for path in ["/", "/flags", "/assets/app.js"] {
         let r = reqwest::get(format!("{}{path}", c.base(0))).await.unwrap();
         assert_eq!(r.status(), 200, "{path}");
@@ -502,6 +509,37 @@ async fn dashboard_files_get_security_headers() {
         );
         assert!(csp.contains("frame-ancestors 'none'"), "{path}");
     }
+    // Caching (M8): hashed assets are immutable; the index (and the SPA
+    // fallback, also for a missing asset) is revalidated.
+    let get = |path: &str| {
+        let url = format!("{}{path}", c.base(0));
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .header("accept-encoding", "gzip")
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let asset = get("/assets/app.js").await;
+    assert_eq!(
+        asset.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        asset.headers()["content-encoding"],
+        "gzip",
+        "precompressed copy served"
+    );
+    assert_eq!(get("/").await.headers()["cache-control"], "no-cache");
+    assert_eq!(get("/flags").await.headers()["cache-control"], "no-cache");
+    let missing = get("/assets/gone-1234.js").await;
+    assert_eq!(
+        missing.headers()["cache-control"],
+        "no-cache",
+        "fallback HTML is never immutable"
+    );
     let api = reqwest::get(format!("{}/health/live", c.base(0)))
         .await
         .unwrap();

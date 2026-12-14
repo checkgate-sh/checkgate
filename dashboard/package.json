@@ -7,7 +7,7 @@
   "trustedDependencies": ["esbuild"],
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && bun scripts/precompress.mjs",
     "preview": "vite preview",
     "test": "vitest",
     "screenshots": "bun scripts/capture-screenshots.mjs"

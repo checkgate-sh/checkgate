@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Audit log** for the whole workspace: search, filter, export and
   retention settings.
 - **Redesigned administration dashboard**: clearer navigation, an approvals
-  page, accessibility fixes, and bundled fonts (works offline).
+  page, accessibility fixes, bundled fonts (works offline) and faster loading.
 - **Smaller server**, despite the new features.
 
 ### Security
