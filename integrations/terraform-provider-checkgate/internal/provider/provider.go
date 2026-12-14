@@ -48,7 +48,7 @@ func (p *checkgateProvider) Schema(_ context.Context, _ provider.SchemaRequest, 
 				Optional:            true,
 			},
 			"token": schema.StringAttribute{
-				MarkdownDescription: "A Checkgate personal access token with `read_write` scope. May also be set via the `CHECKGATE_TOKEN` environment variable.",
+				MarkdownDescription: "A Checkgate service-account token (`cgs_…`, recommended) or personal access token with `read_write` scope. Prefer the `CHECKGATE_TOKEN` environment variable over writing it in configuration.",
 				Optional:            true,
 				Sensitive:           true,
 			},

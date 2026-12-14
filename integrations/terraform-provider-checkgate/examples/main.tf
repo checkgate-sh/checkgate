@@ -9,7 +9,7 @@ terraform {
 # Credentials can also come from CHECKGATE_URL / CHECKGATE_TOKEN.
 provider "checkgate" {
   server_url = "https://flags.example.com"
-  token      = var.checkgate_token # a read_write personal access token
+  token      = var.checkgate_token # a read_write service-account token; or set CHECKGATE_TOKEN
 }
 
 variable "checkgate_token" {
