@@ -635,6 +635,11 @@ jobs:
           CHECKGATE_IMAGE: checkgate:smoke
         run: quickstart/smoke.sh
 
+      # v0.3.0 M9: the released 0.2.1 image, then this image on the same
+      # database, the documented rollback to 0.2.1, and a re-upgrade.
+      - name: Upgrade, rollback and re-upgrade with release images
+        run: scripts/docker-upgrade-smoke.sh checkgate:smoke
+
   # ---------------------------------------------------------------------------
   # Dashboard — TypeScript build check
   # ---------------------------------------------------------------------------
