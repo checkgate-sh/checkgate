@@ -45,7 +45,7 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
    ```bash
    claude mcp add --transport stdio checkgate \
      --env CHECKGATE_URL=https://flags.example.com \
-     --env CHECKGATE_TOKEN=pat_xxxxxxxxxxxx \
+     --env CHECKGATE_TOKEN="$CHECKGATE_TOKEN" \
      -- npx -y @checkgate/mcp-server@0.2.1
    ```
 

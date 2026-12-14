@@ -32,3 +32,28 @@ test('fetchFlagsFromApi surfaces an auth failure on any page', async () => {
     /rejected the token \(HTTP 403\)/,
   )
 })
+
+test('fetchFlagsFromApi never follows a redirect with the token', async () => {
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return {
+      ok: false,
+      status: 302,
+      headers: new Headers({ location: 'http://evil.test/collect?x=1#y' }),
+      body: null,
+      json: async () => null,
+    }
+  }
+  await assert.rejects(
+    fetchFlagsFromApi({ url: 'https://cg.test', env: 'env-1', token: 'pat_secret' }),
+    (e) => {
+      assert.equal(e.code, 'redirect')
+      assert.match(e.message, /HTTP 302\) to http:\/\/evil\.test\/collect; not following it/)
+      assert.doesNotMatch(e.message, /x=1|pat_secret/)
+      return true
+    },
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].init.redirect, 'manual')
+})

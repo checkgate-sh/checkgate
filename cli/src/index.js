@@ -29,7 +29,7 @@ Source (choose one):
   --input, -i <file>     Read flags from a local JSON file (a /flags export)
   --url, -u <url>        Checkgate server base URL        (env: CHECKGATE_URL)
   --env, -e <env-id>     Environment id to read flags from (env: CHECKGATE_ENV)
-  --token, -t <token>    Personal access token / SDK key   (env: CHECKGATE_TOKEN)
+  --token, -t <token>    Access token / SDK key; prefer env (env: CHECKGATE_TOKEN)
   --timeout <seconds>    Per-request timeout, default 30   (env: CHECKGATE_TIMEOUT)
 
 Output:
@@ -51,7 +51,7 @@ Exit codes:
   2 usage error · 3 --check found missing or out-of-date files
 
 Examples:
-  checkgate typegen --lang ts --url http://localhost:3000 --env <id> --token <pat> -o flags.ts
+  CHECKGATE_TOKEN=<token> checkgate typegen --lang ts --url http://localhost:3000 --env <id> -o flags.ts
   checkgate typegen --lang ts,dart,rust --input flags.json --out-dir ./generated
   checkgate typegen --lang ts --input flags.json -o src/flags.ts --check --json
 `
