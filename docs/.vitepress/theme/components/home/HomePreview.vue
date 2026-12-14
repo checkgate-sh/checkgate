@@ -21,12 +21,12 @@ import shot720 from '../../../../../assets/screenshots/web/01-dashboard-720.webp
         sizes="(max-width: 1120px) calc(100vw - 32px), 1070px"
         width="1440"
         height="1000"
-        alt="The Checkgate dashboard overview: flag counts, rollout status by environment and recent activity, with example data"
+        alt="The Checkgate dashboard overview: flag counts, recent flags with rollout and status, and upcoming scheduled changes, with example data"
         decoding="async"
       />
     </figure>
     <p class="cg-preview-caption">
-      The v0.1.31 dashboard with example data.
+      The v0.3.0 dashboard with example data.
       <a :href="withBase('/guide/dashboard.html')">Tour the dashboard</a>
     </p>
   </section>
