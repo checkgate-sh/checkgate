@@ -621,6 +621,15 @@ mod tests {
             "https://169.254.170.2/v2/credentials",
             "http://2852039166/", // 169.254.169.254 as one decimal number
             "http://0xa9fea9fe/", // ... and in hexadecimal
+            // v0.3.0 M9 (#113 residual): octal, mixed and shortened IPv4
+            // spellings are normalized by the URL parser too.
+            "http://0251.0376.0251.0376/", // octal, every part
+            "http://0251.254.169.0376/",   // octal parts mixed with decimal
+            "http://0xa9.0xfe.0xa9.0xfe/", // hexadecimal parts
+            "http://169.254.43518/",       // a.b.c, last part 16 bits
+            "http://169.16689662/",        // a.b, last part 24 bits
+            "http://025177524776/",        // one octal number
+            "http://169.254.169.254./",    // trailing dot
             "http://0.0.0.0:3000/",
             "http://0/",
             "https://[fe80::1]/",

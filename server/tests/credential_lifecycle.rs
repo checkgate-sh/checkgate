@@ -852,3 +852,105 @@ async fn emergency_access_does_not_revive_refused_tokens() {
         "the refused token stays refused"
     );
 }
+
+/// v0.3.0 M9: a pending administrator grant does not come back to life
+/// across a rollback to 0.2.1 and a re-upgrade. 0.2.1 cannot see or close
+/// the request, so it stays pending in the database; after the re-upgrade
+/// it is decided against the state as it is then. Here the requester was
+/// demoted while 0.2.1 ran: the approval is refused and the request closed
+/// for good. The one-time bootstrap marker stays consumed throughout.
+#[tokio::test]
+async fn a_pending_grant_does_not_revive_after_rollback_and_reupgrade() {
+    let Some(env) = test_env() else {
+        return;
+    };
+    let url = env.fresh_database("cg_m9_grant_rollback").await;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+
+    // 1. 0.3.0: two administrators (bootstrap over), one pending grant.
+    let a = Server::spawn(&url, &env.redis_url, &[]).await;
+    let (admin, _, _) = complete_setup(&a).await;
+    let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(ADMIN_EMAIL)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let ann = user(&admin, &a, "ann@acme.test").await;
+    grant_admin(&url, ann).await;
+    let cy = user(&admin, &a, "cy@acme.test").await;
+    let (s, out) = send(
+        &admin,
+        "PATCH",
+        &a.url(&format!("/api/users/{cy}")),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(s, 202, "{out}");
+    let request_id = out["admin_grant_request"]["id"].as_i64().unwrap();
+    let consumed = || async {
+        sqlx::query_scalar::<_, bool>("SELECT consumed_at IS NOT NULL FROM admin_bootstrap")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert!(consumed().await, "two administrators consume the bootstrap");
+    drop(a);
+
+    // 2. Roll back to 0.2.1 (SESSION_SECRET rotated, as the script demands).
+    let mut conn = db.acquire().await.unwrap();
+    sqlx::raw_sql("SET checkgate.session_secret_rotated = 'yes'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/rollback/v0.3.0-to-v0.2.1.sql"),
+    )
+    .unwrap();
+    sqlx::raw_sql(&script).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    let pending: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM admin_grant_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(pending, None, "0.2.1 neither reads nor closes the request");
+
+    // 3. What 0.2.1 may do meanwhile: demote the requester (no approvals,
+    //    no audit there).
+    sqlx::query("UPDATE users SET role = 'editor' WHERE id = $1")
+        .bind(admin_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // 4. Re-upgrade. The tenured administrator who did not ask approves:
+    //    refused, because whoever asked is no longer an administrator, and
+    //    the request is closed, not left to be approved later.
+    let b = Server::spawn(&url, &env.redis_url, &[]).await;
+    assert!(
+        consumed().await,
+        "a re-upgrade keeps the bootstrap consumed"
+    );
+    let ann_client = login(&b, "ann@acme.test", ADMIN_PASSWORD).await;
+    let approve = b.url(&format!("/api/admin-grant-requests/{request_id}/approve"));
+    let (s, out) = send(&ann_client, "POST", &approve, None).await;
+    assert_eq!(
+        (s, out["code"].as_str()),
+        (409, Some("requester_not_admin")),
+        "{out}"
+    );
+    assert_eq!(role_of(&db, cy).await.0, "viewer", "never promoted");
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM admin_grant_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("cancelled"));
+    let (s, out) = send(&ann_client, "POST", &approve, None).await;
+    assert_eq!(s, 409, "{out}");
+    assert_ne!(out["code"].as_str(), Some("requester_not_admin"), "{out}");
+    assert_eq!(role_of(&db, cy).await.0, "viewer");
+}
