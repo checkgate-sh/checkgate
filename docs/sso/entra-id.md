@@ -1,6 +1,6 @@
 # Microsoft Entra ID
 
-**Status: not yet tested with a real tenant.** The preset follows Microsoft's
+**Status: implemented preset, real-tenant validation pending.** The preset follows Microsoft's
 documentation and is tested against a simulated provider (tenant issuer,
 `tid` and `oid`, group overage). Run a test sign-in before relying on it, and
 tell us how it went.
@@ -24,7 +24,7 @@ Entra admin center → App registrations → **New registration**:
 
 ## 2. Add it in Checkgate
 
-Settings → Single sign-on → **Add a provider** → **Microsoft Entra ID**:
+**Access → Single sign-on** → **Add a provider** → **Microsoft Entra ID**:
 
 | Field | Value |
 |---|---|

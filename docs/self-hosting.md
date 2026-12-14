@@ -190,6 +190,18 @@ Docker image — have no such defaults** and refuse to start without them. With
   `runAsNonRoot`). All-in-one mode starts as root only to prepare its volumes
   and runs every process unprivileged.
 - Back up PostgreSQL (see [Backup](#backup)); Redis holds no durable state.
+- Before you turn on single sign-on, set `CHECKGATE_PUBLIC_URL` and
+  `CHECKGATE_SECRET_KEY` on every server, with the same values, and keep a
+  backup of the key (see [Rotating secrets](#rotating-secrets)).
+- Have two workspace administrators. If you start with one, use
+  `CHECKGATE_ADMIN_BOOTSTRAP=allow` once to add the second, then remove it
+  (see [Recovering administrator access](/sso/enforcement#recovering-administrator-access)).
+- Decide how long audit events are kept (default: forever; see
+  [Audit log retention](/guide/audit-log#retention)).
+- Use [service accounts](/guide/service-accounts) for CI/CD, Terraform and
+  other automation, not personal access tokens.
+- Restrict who can reach PostgreSQL and Redis and who can set the server's
+  environment (see [What server operators can do](#what-server-operators-can-do)).
 
 ## Docker Images
 
@@ -207,16 +219,17 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CHECKGATE_MODE` | _(auto)_ | Image only: `all-in-one` or `external`. Unset: external if `DATABASE_URL` or `REDIS_URL` is set. |
-| `SESSION_SECRET` | _(none — required)_ | Secret for encrypting session cookies. At least 32 random bytes; a shorter value stops the server at startup with an error. Release builds refuse to start without it. Changing it signs everybody out once. |
+| `SESSION_SECRET` | _(none — required)_ | Secret for encrypting session cookies. At least 32 random bytes; a shorter value stops the server at startup with an error. Release builds refuse to start without it. Same value on every server; changing it signs everybody out once (see [Rotating secrets](#rotating-secrets)). |
 | `SESSION_MAX_AGE_HOURS` | `168` | Absolute lifetime of a dashboard session (1–720 hours) |
 | `SESSION_IDLE_TIMEOUT_MINUTES` | _(unset: off)_ | End a dashboard session after this long without a request (5–43200 minutes); `0` or unset turns it off |
 | `SSO_SESSION_MAX_AGE_MINUTES` | `480` | Absolute lifetime of a session started with single sign-on (15–10080 minutes). See [Single sign-on](#single-sign-on-openid-connect) |
 | `OIDC_PRIVATE_ENDPOINT_ISSUERS` | _(unset)_ | Issuers (comma-separated, exact) whose token, key and user-info endpoints may be on private networks although the issuer is public. See [Single sign-on](/sso/#network-behaviour) |
-| `CHECKGATE_SSO_RECOVERY` | _(unset)_ | `admin-password`: on this server, administrators may sign in with their password (one-hour sessions, audited) even when single sign-on is required. For recovery only; remove it afterwards. See [Requiring single sign-on](/sso/enforcement#provider-outages-and-recovery) |
-| `CHECKGATE_ADMIN_BOOTSTRAP` | _(unset)_ | `allow`: the only enabled workspace administrator may make another one (or give emergency access, or reactivate one) without a second administrator's approval, **once**. Logged at startup, audited on use. <Since v="0.3.0" /> The bootstrap is consumed by its first use, by any approved administrator grant, or as soon as the server sees two enabled administrators, and it stays consumed even if the workspace later falls back to one administrator: from then on the variable does nothing and the server logs "remove CHECKGATE_ADMIN_BOOTSTRAP now". Remove it once the second administrator exists. See [Administrator grants](/api-reference#administrator-grants) |
-| `CHECKGATE_ADMIN_BOOTSTRAP_REARM` | _(unset)_ | <Since v="0.3.0" /> Operator recovery when only one enabled administrator is left and the bootstrap is consumed: a new value (any text, e.g. an incident number) re-arms the bootstrap **once**, at startup, and is audited (`admin.admin_grant.bootstrap_rearm`, actor `operator`). Restarting with the same value changes nothing; with two or more enabled administrators it is refused (audited as `denied`). Use it with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, then remove both |
+| `CHECKGATE_SSO_RECOVERY` | _(unset)_ | `admin-password`: on this server, administrators may sign in with their password (one-hour sessions, audited) even when single sign-on is required. For recovery only; remove it afterwards. See [Recovering administrator access](/sso/enforcement#recovering-administrator-access) |
+| `CHECKGATE_ADMIN_BOOTSTRAP` | _(unset)_ | `allow`: the only enabled workspace administrator may make another one (or give emergency access, or reactivate one) without a second administrator's approval, **once** per workspace. Logged at startup, audited on use. Remove it once the second administrator exists. See [Recovering administrator access](/sso/enforcement#recovering-administrator-access) |
+| `CHECKGATE_ADMIN_BOOTSTRAP_REARM` | _(unset)_ | A new value (any text, such as an incident number) makes the used-up bootstrap available once more, at startup, while only one administrator is enabled. Audited. Use it with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, then remove both. See [Recovering administrator access](/sso/enforcement#recovering-administrator-access) |
 | `CHECKGATE_PUBLIC_URL` | _(unset)_ | The address people use to open Checkgate, e.g. `https://flags.example.com`. Required to turn on single sign-on: callback URLs are built from it, never from the request |
-| `CHECKGATE_SECRET_KEY` / `CHECKGATE_SECRET_KEY_FILE` | _(unset)_ | 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts identity-provider client secrets stored in the database. Same value on every server; must differ from `SESSION_SECRET` |
+| `CHECKGATE_SECRET_KEY` / `CHECKGATE_SECRET_KEY_FILE` | _(unset)_ | 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts identity-provider client secrets stored in the database. Same value on every server; must differ from `SESSION_SECRET`. If it is lost or changed, stored client secrets must be entered again (see [Rotating secrets](#rotating-secrets)) |
+| `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET` (or `…_FILE`) and `CHECKGATE_OIDC_<SHORT_NAME>_ISSUER` | _(unset)_ | A provider's client secret from the environment instead of the database, sent only to that issuer. `<SHORT_NAME>` is the provider's short name, upper-cased, with `-` as `_` |
 | `OIDC_ALLOW_PRIVATE_ISSUERS` | `true` | Whether identity providers may be on loopback or private networks. Link-local and cloud-metadata addresses are always refused |
 | `OIDC_EXTRA_CA_FILE` | _(unset)_ | PEM certificates to trust in addition to the public roots, for a provider behind a private CA (for example a self-hosted Kanidm) |
 | `OIDC_HTTPS_PROXY` | _(unset)_ | The only proxy identity-provider requests use. `HTTP(S)_PROXY` are ignored for them |
@@ -246,7 +259,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `ANALYTICS_RETENTION_DAYS` | `90` | Days impressions and events are kept (0–3650); `0` keeps them forever (see [Analytics retention](#analytics-retention)) |
 | `ANALYTICS_RETENTION_INTERVAL_SECS` | `3600` | Minimum time between retention passes across all instances (1–604800) |
 | `ANALYTICS_RETENTION_BATCH_SIZE` | `5000` | Rows examined per retention batch (100–100000) |
-| `SDK_KEY` | _(unset)_ | Legacy env var: adds an extra accepted SDK key without a DB entry |
+| `SDK_KEY` | _(unset)_ | Legacy: an extra SDK key, outside the database, valid for **every environment of every project** (stream, snapshot, flag reads, ingest). It cannot be revoked in the dashboard: remove the variable and restart. Don't use it in new deployments |
 | `PUBLIC_DIR` | `public` | Directory to serve dashboard static files from |
 | `PORT` | `3000` | Port the server listens on |
 | `DB_MAX_CONNECTIONS` | `10` | PostgreSQL connection pool size |
@@ -290,7 +303,7 @@ Mutating API requests authenticated by the session cookie must carry the
 `X-Checkgate-Request` header (the dashboard always sends it). Requests
 authenticated by a personal access token or SDK key do not need it.
 
-SDK keys are managed through the dashboard Settings page. The first key is auto-generated on first boot. Additional keys can be created and revoked without restarting the server.
+SDK keys are managed on **Project settings → SDK keys**. The first key is auto-generated on first boot. Additional keys can be created and revoked without restarting the server.
 
 SDK keys ship inside browser and mobile apps, so treat them as **public**: a
 key can only stream, poll and read the flags of its own environment and report
@@ -299,6 +312,49 @@ by the [per-key ingest quota](#per-key-ingest-quota), the 500-row and 256 KiB
 limits per request and the [per-address limits](#rate-limits), and what is
 stored expires with [analytics retention](#analytics-retention). Revoke a key
 that is being abused; its open streams close on every instance.
+
+#### Rotating secrets
+
+- **`SESSION_SECRET`.** Set the new value on every server and restart them.
+  Everyone is signed out once: cookies sealed with the old value can no
+  longer be read. Give every server the same value; a server with another
+  value cannot read the cookies the others issued.
+- **`CHECKGATE_SECRET_KEY`.** Stored client secrets are not re-encrypted. If
+  the key is lost or changed, Checkgate can no longer decrypt the client
+  secrets stored in the database: sign-in with those providers fails until
+  an administrator enters each client secret again (**Access → Single
+  sign-on**), and emergency administrators can still sign in with their
+  password. Secrets supplied through `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET`
+  are not affected. Back up the key with your other secrets.
+
+### What server operators can do
+
+Checkgate's roles control the dashboard and the API. Anyone who can write to
+PostgreSQL, publish to Redis, or set the server's environment can bypass
+them:
+
+- **PostgreSQL write access** can change roles, memberships, sessions,
+  tokens, policies and audit events directly. The database refuses
+  administrator grants that were not approved, but a database session can
+  set the approval marker itself.
+- **Redis publish access** on `REDIS_CHANNEL`: change events are forwarded
+  to SDK streams as they are, so whoever can publish there can send flag
+  values to every connected SDK.
+- **The server's environment** turns on powers that skip the dashboard's
+  rules: `CHECKGATE_SSO_RECOVERY` (password sign-in for administrators while
+  single sign-on is required), `CHECKGATE_ADMIN_BOOTSTRAP` and
+  `CHECKGATE_ADMIN_BOOTSTRAP_REARM` (a new administrator without a second
+  approval), `CHECKGATE_AUDIT_RETENTION_DAYS` (deletes audit events without a
+  second administrator), the legacy `SDK_KEY` (valid for every environment),
+  and `WEBHOOK_ALLOW_PRIVATE_TARGETS`, `OIDC_ALLOW_PRIVATE_ISSUERS` and
+  `OIDC_ALLOW_INSECURE_HTTP` (looser network rules).
+- **`CHECKGATE_SECRET_KEY` with read access to the database** decrypts the
+  stored identity-provider client secrets.
+- **Backups** of the database contain all of this: accounts, the audit log,
+  token and session fingerprints, and the encrypted client secrets.
+
+Restrict these to the operators you trust. The audit log is not
+tamper-proof (see [Audit log limits](/guide/audit-log#limits-of-an-ordinary-database-table)).
 
 ### Webhook and integration destinations
 
@@ -336,13 +392,13 @@ anything else an application-level check cannot know about.
 ## Single sign-on (OpenID Connect)
 
 People can sign in with an OpenID Connect provider. Presets cover Kanidm and
-Keycloak (tested in CI against the real providers), Microsoft Entra ID, Okta
-and Google Workspace (not yet tested with real tenants), and any provider that
-follows the standard. Password sign-in keeps working unless you
+Keycloak (tested against real providers in CI), Microsoft Entra ID, Okta and
+Google Workspace (implemented presets, real-tenant validation pending), and
+any other provider that follows the standard (protocol-tested). Password sign-in keeps working unless you
 [require single sign-on](/sso/enforcement). See the
 [single sign-on guides](/sso/) for each provider.
 
-**Set up** (Settings → Single sign-on, workspace administrators):
+**Set up** (**Access → Single sign-on**, workspace administrators):
 
 1. Set `CHECKGATE_PUBLIC_URL` on every server, and `CHECKGATE_SECRET_KEY` if
    the client secret is to be stored by Checkgate. To supply it from the
@@ -366,7 +422,9 @@ removes it, and it must be entered again.
 it from **My account → Single sign-on** (a password sign-in within the last
 five minutes, or the password; the provider must authenticate them again). Checkgate never
 links or creates accounts by email address. An identity that is not linked
-cannot sign in. Unlinking an identity ends the sessions it started.
+cannot sign in, unless you let the provider create accounts at first sign-in
+([details](/guide/groups-and-provisioning#accounts-at-first-sign-in)).
+Unlinking an identity ends the sessions it started.
 
 **What Checkgate checks:** authorization code flow with PKCE (S256), `state`
 bound to the browser, `nonce`, the issuer, a single audience equal to the
@@ -750,60 +808,12 @@ except as the release notes say: from 0.1.31, impressions and events older than
 `ANALYTICS_RETENTION_DAYS` (default 90) are deleted after the upgrade — set it
 before upgrading if you need them (see [Upgrading to 0.1.31](./operations/upgrading.md)).
 
-### Upgrading to 0.3.0: server-side sessions
+### Upgrading to 0.3.0
 
-- **Sessions.** Existing 0.2.x sessions (`lg_session` cookies) keep working for
-  up to seven days after the upgrade, each as a revocable server-side session,
-  then people sign in again. Their expiry is never extended.
-- **Rolling upgrades.** While 0.2.x instances still serve traffic, they do not
-  honour signing out, ended sessions, disabled accounts or token revocation
-  cascades, and they keep issuing 0.2.x cookies. Replace every old instance
-  before you rely on disabling an account or ending sessions.
-- **Pending change requests.** Requests made before the upgrade (or by a 0.2.x
-  instance during it) record only an email address, which does not prove who
-  made them. Nobody can approve them, and their authors cannot withdraw them;
-  a reviewer can reject them and an administrator can cancel them, and the
-  change can be proposed again. Decide pending requests before upgrading to
-  avoid this.
-- **`SESSION_SECRET` shorter than 32 bytes** now stops the server with an
-  error (it used to crash with a panic).
-
-**Rolling back to 0.2.1.** Stop every 0.3.0 instance, set a **new**
-`SESSION_SECRET` for 0.2.1 (0.2.1 keeps sessions in the cookie only, so a new
-secret is the only way to refuse cookies that 0.3.0 had ended), then run:
-
-```bash
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-  -c "SET checkgate.session_secret_rotated = 'yes'" \
-  -f scripts/rollback/v0.3.0-to-v0.2.1.sql
-```
-
-The script keeps disabled accounts unable to sign in or use their tokens
-under 0.2.1, and removes the 0.3.0 migration records. Starting 0.3.0 again
-restores those accounts as they were (still disabled).
-
-**Roles and rollback.** 0.2.1 knows only viewer, editor and admin, so the
-script never leaves anyone with more than 0.3.0 gave them:
-
-- Project admins from before the upgrade get their 0.2.1 `admin` label back
-  (an editor's rights). Members with a custom role become **viewers**. A
-  0.2.1 viewer can read the audit log, so a member whose custom role does not
-  include `audit.read` is **removed from the project** instead. They are
-  listed in `rollback_parked_project_members`.
-- 0.2.1 runs every scheduled change when it is due. Pending changes that
-  0.3.0 was holding (approval required, the author no longer allowed to
-  change flags there, or no recorded author in a protected environment) are
-  moved to `rollback_parked_scheduled_changes`. They are not applied.
-- While an environment is protected, the script stops unless you add
-  `-c "SET checkgate.environment_protection_dropped = 'yes'"`.
-- Starting 0.3.0 again maps every role from its 0.2.1 label (an `admin`
-  becomes an editor). Give Project admin and custom roles again.
-
-**Single sign-on and rollback.** 0.2.1 has no single sign-on: people sign in
-with their passwords. The rollback script keeps provider settings, linked
-identities and the encrypted client secrets; starting 0.3.0 again restores
-them. Because `CHECKGATE_SECRET_KEY` is separate from `SESSION_SECRET`,
-rotating the session secret for the rollback does not affect them.
+Read [Upgrading to 0.3.0](./operations/upgrading-to-0-3-0.md) before you
+upgrade: it covers sessions and tokens, roles and administrators, the
+Kubernetes operator, the audit log, and
+[rolling back to 0.2.1](./operations/upgrading-to-0-3-0.md#rolling-back-to-0-2-1).
 
 ### Upgrading to the release with deployment modes and setup tokens
 

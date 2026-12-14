@@ -7,19 +7,21 @@ password for when the provider is unavailable.
 
 ## Before you turn it on
 
-Settings → **Require single sign-on** lists anything still missing.
+**Access → Single sign-on → Require single sign-on** lists anything still missing.
 Checkgate refuses to turn it on until:
 
 1. An enabled provider is **verified**: an administrator completed a
    [test sign-in](./#test-sign-in) since its last change to issuer, client,
    identity or tenant settings.
 2. At least one **emergency administrator** can sign in: an enabled
-   administrator with a password and emergency access (Users → lifebuoy icon).
+   administrator with a password and emergency access (Users → **More** →
+   **Give emergency access**).
 3. **You** can sign in afterwards: your account is linked to a verified
    provider, or you are an emergency administrator.
 
 It also tells you how many people have no linked sign-in yet. Send them an
-**invite** (Users → link icon) before or after turning it on.
+**invite** (Users → **More** → **Single sign-on invite**) before or after
+turning it on.
 
 ## What changes when it is on
 
@@ -29,8 +31,8 @@ It also tells you how many people have no linked sign-in yet. Send them an
   except those of emergency administrators. Single sign-on sessions continue.
   If that includes your own session, you are signed out and sign in with
   single sign-on.
-- **Sessions from before 0.3.0** (`lg_session` cookies) are no longer
-  accepted for accounts without emergency access.
+- **Sessions from before 0.3.0** end too, except those of emergency
+  administrators ([upgrade details](/operations/upgrading-to-0-3-0#sessions-and-tokens)).
 - **Passwords** cannot be changed or used to confirm anything, except by
   emergency administrators.
 - **Unlinking** the last sign-in method is refused.
@@ -83,14 +85,12 @@ the **last** usable emergency administrator while single sign-on is required.
 It also refuses to turn off or delete the last verified provider, or change
 what decides identity on it, while enforcement is on.
 
-Giving emergency access needs a **second administrator's approval**
-<Since v="0.3.0" /> (see [Roles and permissions](/guide/roles-and-permissions)).
-In a workspace with a single administrator, nobody can approve: the server
-operator starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`, the
-administrator gives themselves emergency access (or adds a second
-administrator), and the operator removes the variable. The bootstrap works
-once per workspace (see [Self-hosting](/self-hosting)). Requiring single
-sign-on needs a usable emergency administrator, so plan this step first.
+Giving emergency access needs a **second administrator's approval** (see
+[Roles and permissions](/guide/roles-and-permissions)). In a workspace with a
+single administrator, nobody can approve: use the one-time bootstrap (step 2
+of [Recovering administrator access](#recovering-administrator-access)).
+Requiring single sign-on needs a usable emergency administrator, so plan this
+step first.
 
 ## Sensitive changes need a recent sign-in
 
@@ -108,12 +108,8 @@ with your password (emergency administrators) or at your provider.
 - **Checkgate cannot reach the provider for more than 48 hours:** cached keys
   expire and sign-in with that provider fails until it is reachable (see
   [Outages](./#outages)).
-- **Every emergency account is lost:** the server operator sets
-  `CHECKGATE_SSO_RECOVERY=admin-password` on one server and restarts it. On
-  that server, workspace administrators may sign in with their password for
-  **one-hour** sessions. The server logs a warning at startup, and the start
-  and every such sign-in are audited. Restore an emergency administrator, then
-  remove the variable.
+- **Every emergency account is lost:** see
+  [Recovering administrator access](#recovering-administrator-access).
 - **Someone's identity changed at the provider** (for example the account was
   recreated): send them an invite. Redeeming it replaces the account's old
   identity at that provider and ends that identity's sessions.
@@ -134,10 +130,44 @@ emergency access, disabling or deleting accounts, password sign-ins and
 legacy-session conversions all lock that row first, so they are consistent
 across every server.
 
-## Rollback
+## Recovering administrator access
 
-0.2.1 cannot require single sign-on. While enforcement is on, the rollback
-script (`scripts/rollback/v0.3.0-to-v0.2.1.sql`) refuses to run until you also
-confirm `SET checkgate.sso_enforcement_dropped = 'yes'`. It keeps the token
-limits: each token's maximum age is written into its expiry (which 0.2.1
-enforces), and tokens already refused as unused get an expiry in the past.
+Use the first step that works. Every step is recorded in the audit log.
+
+1. **Another administrator can still sign in** (an emergency administrator
+   signs in with their password while single sign-on is required). For a
+   member, send a sign-in invite (Users → **More** → **Single sign-on
+   invite**). For a workspace administrator or an emergency administrator,
+   the invite works only after a second administrator approves it under
+   **Access → Approvals**: someone who is neither the one who asked nor the
+   account itself, and has been an administrator since at least a day before
+   the request ([details](/guide/groups-and-provisioning#recovering-an-administrator-s-sign-in)).
+2. **Only one administrator is enabled, so nobody can approve.** The server
+   operator starts one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`. That
+   administrator then adds a second administrator, gives emergency access, or
+   reactivates an administrator, directly, from a dashboard session with a
+   recent sign-in. The bootstrap works **once** per workspace: its first use,
+   an approved administrator grant, or two enabled administrators use it up,
+   and it stays used up even if only one administrator is left later (the
+   server then logs "remove CHECKGATE_ADMIN_BOOTSTRAP now"). To allow it once
+   more, the operator also sets `CHECKGATE_ADMIN_BOOTSTRAP_REARM` to a new
+   value (any text, such as an incident number) and restarts. The re-arm is
+   applied at startup, once per value, and is refused while two or more
+   administrators are enabled; both outcomes are audited
+   (`admin.admin_grant.bootstrap_rearm`, actor `operator`). Remove both
+   variables once the second administrator exists.
+3. **No administrator can sign in** (single sign-on is required and every
+   emergency account is lost). The operator sets
+   `CHECKGATE_SSO_RECOVERY=admin-password` on one server and restarts it. On
+   that server, workspace administrators who have a password may sign in with
+   it, for **one-hour** sessions. The server logs a warning at startup, and the
+   start and every such sign-in are audited. Restore an emergency
+   administrator or link your identity again from **My account**, then remove
+   the variable. If only one administrator is left, continue with step 2.
+
+If `CHECKGATE_SECRET_KEY` was lost or changed, enter the providers' client
+secrets again (see [Rotating secrets](/self-hosting#rotating-secrets)).
+
+## Rolling back to 0.2.1
+
+See [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#rolling-back-to-0-2-1).

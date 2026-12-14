@@ -18,7 +18,7 @@ import { Server, Database, RadioTower, KeyRound } from '@lucide/vue'
       <ul class="cg-deploy-links">
         <li><a :href="withBase('/self-hosting.html')">Deploy with Docker</a></li>
         <li><a :href="withBase('/self-hosting.html#production-configuration')">Production checklist</a></li>
-        <li><a :href="withBase('/operations/upgrading-to-0-2-0.html')">Upgrading to 0.2.0</a></li>
+        <li><a :href="withBase('/operations/upgrading-to-0-3-0.html')">Upgrading to 0.3.0</a></li>
       </ul>
     </div>
     <ul class="cg-stackcard" aria-label="What you run">

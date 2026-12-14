@@ -224,26 +224,14 @@ the newer version always wins. See [API Reference → Flags Snapshot](../api-ref
 
 ## Authentication
 
-Two separate authentication mechanisms:
-
 | Credential | Used by | How |
 |------------|---------|-----|
-| Email + password | Dashboard users | Issues an HttpOnly AES-256-GCM encrypted session cookie |
-| SDK key (`sk_live_...`) | SDK clients | `Authorization: Bearer <key>` or `?sdk_key=` query param |
-| Personal access token (`pat_...`) | CI/CD, Terraform, Kubernetes operator | `Authorization: Bearer <token>` |
+| Session | People in the dashboard (email and password, or [single sign-on](/sso/)) | Server-side session (revocable); the HttpOnly cookie holds only a random session id |
+| SDK key (`sk_live_...`) | SDK clients, for one environment | `Authorization: Bearer <key>` or `?sdk_key=` query param |
+| Service-account token (`cgs_...`) | CI/CD, Terraform, Kubernetes operator, MCP server | `Authorization: Bearer <token>` |
+| Personal access token (`pat_...`) | Scripts acting as a person | `Authorization: Bearer <token>` |
 
-SDK keys are stored in PostgreSQL, managed per-project from the **Project Settings → SDK Keys** tab. Each key is bound to one environment — it implicitly identifies both the project and the environment for the SSE stream and the other SDK endpoints. Because SDK keys ship inside browser and mobile apps, they are limited to those endpoints (stream, snapshot, reading flags, reporting impressions and events) for their own environment; everything else needs a session or a personal access token.
-
-### Role Enforcement
-
-| Route category | Required role |
-|---|---|
-| Read flags, impressions | Any authenticated user with project access |
-| Write flags | `editor` or `admin` (project member) |
-| Manage environments, SDK keys, project members | Workspace `admin` |
-| Manage workspace users, create/delete projects | Workspace `admin` |
-
-Workspace admins bypass all per-project membership checks.
+SDK keys are managed per project on **Project settings → SDK keys** and only reach the SDK endpoints of their environment. Each request is checked against permissions from the caller's project role and groups; see [Roles and permissions](/guide/roles-and-permissions). The [API reference](/api-reference#authentication) is the full description.
 
 ## Impression Tracking
 

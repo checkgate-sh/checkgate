@@ -16,9 +16,9 @@ Every request is checked against a fixed list of **permissions**. A person gets 
 
 Change a workspace role on **Users** (or `PATCH /api/users/{id}`). This needs a dashboard session with a sign-in or a re-authentication in the last 15 minutes. Tokens can't change workspace roles. You can't change your own workspace role. The last active administrator can't be removed. While single sign-on is required, neither can the last emergency administrator.
 
-**Two administrators for new administrators.** <Since v="0.3.0" /> Making someone a workspace administrator, giving emergency access, and reactivating a disabled administrator need a second administrator. One administrator asks (on **Users**); the request waits under **Administrator approvals** until another administrator approves it, and the change applies then. The approver must not be the one who asked or the account itself, and must have been an administrator for at least a day before the request, so nobody can create a helper account to approve their own request. A workspace with a single administrator has nobody to approve: the server operator sets `CHECKGATE_ADMIN_BOOTSTRAP=allow` (see [Self-hosting](/self-hosting)) so that administrator can add the second one, then removes it. This works once: a workspace that has had two administrators cannot use it again, even with one left, unless the operator deliberately re-arms it (audited).
+**Two administrators for new administrators.** Making someone a workspace administrator, giving emergency access, and reactivating a disabled administrator need a second administrator. One administrator asks (on **Users**); the request waits under **Access → Approvals** until another administrator approves it, and the change applies then. The approver must not be the one who asked or the account itself, and must have been an administrator for at least a day before the request, so nobody can create a helper account to approve their own request. A workspace with a single administrator has nobody to approve: the server operator sets `CHECKGATE_ADMIN_BOOTSTRAP=allow` so that administrator can add the second one, then removes it. This works once: a workspace that has had two administrators cannot use it again, even with one left, unless the operator deliberately re-arms it (audited). See [Recovering administrator access](/sso/enforcement#recovering-administrator-access).
 
-**Disabling someone stops what they left waiting.** <Since v="0.3.0" /> When an administrator disables or deletes an account, its pending change requests are rejected and its scheduled changes cancelled (each recorded in the audit log), and nothing comes back if the account is reactivated. An administrator who is disabled, deleted or loses administrator rights also loses what they asked for as an administrator: their pending administrator and recovery requests are cancelled, and the sign-in invites they issued stop working. Removing administrator rights, disabling and removing emergency access stay single-administrator actions.
+**Disabling someone stops what they left waiting.** When an administrator disables or deletes an account, its pending change requests are rejected and its scheduled changes cancelled (each recorded in the audit log), and nothing comes back if the account is reactivated. An administrator who is disabled, deleted or loses administrator rights also loses what they asked for as an administrator: their pending administrator and recovery requests are cancelled, and the sign-in invites they issued stop working. Removing administrator rights, disabling and removing emergency access stay single-administrator actions.
 
 **Service accounts** hold project roles too, with limits of their own: see [Service accounts](/guide/service-accounts).
 
@@ -27,7 +27,7 @@ Change a workspace role on **Users** (or `PATCH /api/users/{id}`). This needs a 
 | Permission | Allows |
 |---|---|
 | `project.read` | Viewing flags, segments, experiments, analytics, change requests, schedules, members, environments, SDK key prefixes, webhook and chat alert lists. **Every role includes it.** |
-| `audit.read` | Viewing the flag audit log. |
+| `audit.read` | Viewing flag history and the project's events in the [audit log](/guide/audit-log). |
 | `flag.write` | Creating, changing, deleting, archiving, promoting and scheduling flags in **unprotected** environments. |
 | `flag.write_protected` | The same in **protected** environments, plus segment changes there. |
 | `change.approve` | Approving or rejecting someone else's change request. |
@@ -52,14 +52,12 @@ Webhooks and chat alerts are managed by **workspace administrators only**. They 
 Built-in roles can't be changed. To start from one, **duplicate** it.
 
 ::: info Upgrading from 0.2.x
-In 0.2.x a project `admin` had exactly an editor's rights. The upgrade turns existing project admins into **editors**, so nobody gains rights. To give someone real project administration, choose **Project admin** again after upgrading.
-
-During a rolling upgrade, a 0.2.x instance reads every custom role as **viewer**, and a 0.2.x viewer can read the audit log. Assign custom roles without `audit.read` only once every instance runs 0.3.0.
+The upgrade changes existing project admins' roles. See [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#roles-and-administrators).
 :::
 
 ## Custom roles
 
-On **Roles** (workspace administrators), create a role from any set of project permissions. For example:
+On **Access → Roles** (workspace administrators), create a role from any set of project permissions. For example:
 
 - **Developer**: `flag.write`, `segment.write` (no protected environments, no approvals).
 - **Release manager**: `flag.write_protected`, `change.approve`.
@@ -73,7 +71,7 @@ Notes:
 - A role that is still assigned can't be deleted. The role list shows how many members have each role, and who they are.
 - Role changes need a recent sign-in, like workspace roles.
 
-Give a member a role on **Members & keys** (or `POST /api/projects/{id}/members` with `role` or `role_id`).
+Give a member a role on **Project settings → Members** (or `POST /api/projects/{id}/members` with `role` or `role_id`).
 
 ## Protected environments
 
@@ -97,3 +95,5 @@ Mark an environment **protected** when changing it should take more than ordinar
 - **Separation of duties.** Nobody approves their own change request: the requester is recognized by account id, not by email address.
 
 Every role, membership, workspace role, environment and SDK key change, environment policy change, and project rename or delete is recorded in the workspace audit log, with the values before and after.
+
+These rules apply to the dashboard and the API. People who can write to the database, publish to Redis or set the server's environment can bypass them: see [What server operators can do](/self-hosting#what-server-operators-can-do).

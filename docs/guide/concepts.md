@@ -297,13 +297,13 @@ Impressions also feed two higher-level analytics views:
 
 For larger teams, Checkgate adds a governance layer on top of flags — an **audit log** of every
 change, per-environment **change-request approvals**, **scheduled changes**, flag **lifecycle**
-metadata (tags, owner, archival), a **cross-environment diff**, and revocable **personal access
-tokens** for CI/CD. See the [Governance guide](/guide/governance) for the full picture.
+metadata (tags, owner, archival), a **cross-environment diff**, and revocable tokens for automation
+([service accounts](/guide/service-accounts) and personal access tokens). See the [Governance guide](/guide/governance) for the full picture.
 
 ## Users and Roles
 
 - A **workspace admin** has every permission in every project, and manages users, roles, projects, single sign-on, webhooks and chat alerts.
-- Everyone else is a workspace **member** with no access of their own. They are given access per project on **Members & keys**. Each membership has a role, independent of any other project:
+- Everyone else is a workspace **member** with no access of their own. They are given access per project on **Project settings → Members**. Each membership has a role, independent of any other project:
 
 | Project role | Access |
 |------|--------|
@@ -316,20 +316,20 @@ tokens** for CI/CD. See the [Governance guide](/guide/governance) for the full p
 
 See [Roles and permissions](/guide/roles-and-permissions) for every permission, protected environments and the rules against privilege escalation.
 
-Users authenticate with **email and password** through the dashboard login page. The first admin account is created during the setup wizard. Additional users are managed from the **Users** page (workspace admin only).
+Users authenticate with **email and password**, or with [single sign-on](/sso/) (OpenID Connect), through the dashboard login page. The first admin account is created during the setup wizard. Additional users are managed from the **Users** page (workspace admin only).
 
-User sessions are stored in an HttpOnly, AES-256-GCM encrypted cookie with a 7-day TTL.
+Sessions are stored on the server; see [Authentication](#authentication).
 
 ## SDK Keys
 
-SDK keys (`sk_live_...`) authenticate SDK clients. Each key is tied to a specific **environment** — so the key implicitly identifies both the project and the environment that SDK clients will receive flags from. SDK keys ship inside apps, so they only reach the SDK endpoints (streaming and reading that environment's flags, reporting its impressions and events); programmatic API access uses a personal access token.
+SDK keys (`sk_live_...`) authenticate SDK clients. Each key is tied to a specific **environment** — so the key implicitly identifies both the project and the environment that SDK clients will receive flags from. SDK keys ship inside apps, so they only reach the SDK endpoints (streaming and reading that environment's flags, reporting its impressions and events); programmatic API access uses a [service account](/guide/service-accounts) token or a personal access token.
 
-- Keys are managed from the **Project Settings → SDK Keys** tab
+- Keys are managed on **Project settings → SDK keys**
 - Multiple keys per project are supported (e.g. one per service or platform)
 - One key is auto-generated for the default (**Development**) environment on first boot
 - Keys are shown in full only once — copy them immediately after creation
 - Revoking a key rejects new requests with it immediately (401). Streams already open in the key's environment close within a few seconds on every instance (`SSE_RESYNC_SPREAD_MS`); the revoked key's clients are refused when they reconnect, and other clients of that environment reconnect once
-- The legacy `SDK_KEY` environment variable is also accepted for backwards compatibility
+- The legacy `SDK_KEY` environment variable is also accepted for backwards compatibility. It is **not** bound to an environment: it reaches every environment of every project, and it cannot be revoked in the dashboard (see [Environment variables](/self-hosting#environment-variables)). Don't use it in new deployments
 
 ## SSE Stream
 
@@ -358,22 +358,29 @@ The stream is **scoped to the environment identified by the SDK key**. When a cl
 
 ## Authentication
 
-Checkgate uses two separate authentication mechanisms:
+People sign in to the dashboard and get a session. Programs use a bearer token: SDKs an SDK key, automation a service-account token, scripts a person's personal access token. The [API reference](/api-reference#authentication) lists what each credential may call.
+
+| Credential | Used by |
+|---|---|
+| Session (email and password, or [single sign-on](/sso/)) | People in the dashboard |
+| SDK key (`sk_live_…`) | SDKs, for one environment |
+| Service-account token (`cgs_…`) | CI/CD, Terraform, the Kubernetes operator, the MCP server ([service accounts](/guide/service-accounts)) |
+| Personal access token (`pat_…`) | Scripts acting as a person |
 
 ### Dashboard Users (Session Cookie)
 
-Human users log in with **email and password** at `/login`. On success, the server creates a server-side session and issues an HttpOnly cookie (`__Host-cg_session`, or `cg_session` when `COOKIE_SECURE=false`) holding a random session id. The cookie is:
+People sign in with **email and password**, or with single sign-on, at `/login`. On success, the server creates a server-side session and issues an HttpOnly cookie (`__Host-cg_session`, or `cg_session` when `COOKIE_SECURE=false`) holding a random session id. The cookie is:
 
 - `HttpOnly` — not accessible to JavaScript
 - `SameSite=Strict` — not sent on cross-origin requests (primary CSRF protection)
 - AES-256-GCM encrypted, and only an opaque id: the session itself lives in PostgreSQL
-- Valid for 7 days by default (`SESSION_MAX_AGE_HOURS`), with an optional idle limit (`SESSION_IDLE_TIMEOUT_MINUTES`)
+- Valid for 7 days by default (`SESSION_MAX_AGE_HOURS`; single sign-on sessions 8 hours, `SSO_SESSION_MAX_AGE_MINUTES`), with an optional idle limit (`SESSION_IDLE_TIMEOUT_MINUTES`)
 
-Because sessions are stored on the server, signing out, **Sign out everywhere**, changing your password, or an administrator disabling an account or ending its sessions takes effect on every server instance at the next request. Live dashboard streams close at once. Sessions from 0.2.x (`lg_session`) keep working for up to seven days after the upgrade, each as a revocable session, then you sign in again.
+Because sessions are stored on the server, signing out, **Sign out everywhere**, changing your password, or an administrator disabling an account or ending its sessions takes effect on every server instance at the next request. Live dashboard streams close at once. For sessions from 0.2.x, see [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#sessions-and-tokens).
 
 ### SDK Clients (Bearer Token)
 
-SDK clients authenticate with an SDK key (CI/CD and other automation use a personal access token, `pat_...`):
+SDK clients authenticate with an SDK key:
 
 ```http
 Authorization: Bearer sk_live_your_key_here

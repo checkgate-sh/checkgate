@@ -1,6 +1,6 @@
 # Google Workspace
 
-**Status: not yet tested with a real tenant.** The preset follows Google's
+**Status: implemented preset, real-tenant validation pending.** The preset follows Google's
 documentation and is tested against a simulated provider (the `hd` claim and
 both issuer forms). Run a test sign-in before relying on it.
 
@@ -16,7 +16,7 @@ Google Cloud console → APIs & Services:
 
 ## 2. Add it in Checkgate
 
-Settings → Single sign-on → **Add a provider** → **Google Workspace**:
+**Access → Single sign-on** → **Add a provider** → **Google Workspace**:
 
 | Field | Value |
 |---|---|

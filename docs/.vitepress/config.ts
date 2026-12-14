@@ -126,6 +126,7 @@ const operationsSidebar: DefaultTheme.SidebarItem[] = [
   {
     text: "Upgrading",
     items: [
+      { text: "Upgrading to 0.3.0", link: "/operations/upgrading-to-0-3-0" },
       { text: "Upgrading to 0.2.1", link: "/operations/upgrading-to-0-2-1" },
       { text: "Upgrading to 0.2.0", link: "/operations/upgrading-to-0-2-0" },
       { text: "Upgrading to 0.1.31", link: "/operations/upgrading" },
@@ -152,7 +153,14 @@ const referenceSidebar: DefaultTheme.SidebarItem[] = [
       { text: "Flag schema", link: "/api-reference#flag-schema" },
       { text: "SSE stream", link: "/api-reference#sse-stream" },
       { text: "Flags snapshot (poll fallback)", link: "/api-reference#flags-snapshot-poll-fallback" },
+      { text: "Roles", link: "/api-reference#roles" },
+      { text: "Groups", link: "/api-reference#groups" },
+      { text: "Single sign-on", link: "/api-reference#single-sign-on" },
+      { text: "Service accounts", link: "/api-reference#service-accounts" },
       { text: "Personal access tokens", link: "/api-reference#personal-access-tokens" },
+      { text: "Users", link: "/api-reference#users" },
+      { text: "Account", link: "/api-reference#account" },
+      { text: "Audit log", link: "/api-reference#audit-log" },
     ],
   },
 ];
