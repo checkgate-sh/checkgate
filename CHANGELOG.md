@@ -9,16 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Highlights
 
-- **Single sign-on** with any OpenID Connect provider, including groups from
-  your provider and accounts created at first sign-in.
+- **Single sign-on** with OpenID Connect, including groups from your
+  provider and accounts created at first sign-in. Presets for Kanidm,
+  Keycloak, Microsoft Entra ID, Okta and Google Workspace.
 - **Roles and permissions**: built-in and custom roles, groups and protected
   environments.
 - **Service accounts** for CI/CD, Terraform, Kubernetes and MCP.
 - **Audit log** for the whole workspace: search, filter, export and
   retention settings.
 - **Redesigned administration dashboard**: clearer navigation, an approvals
-  page, accessibility fixes, bundled fonts (works offline) and faster loading.
-- **Smaller server**, despite the new features.
+  page, accessibility fixes, and bundled, compressed fonts and assets (works
+  offline).
 
 ### Security
 
@@ -47,7 +48,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one, once.
 - To roll back to 0.2.1, use `scripts/rollback/v0.3.0-to-v0.2.1.sql`.
 
-Details are in the documentation.
+Read [Upgrading to 0.3.0](docs/operations/upgrading-to-0-3-0.md) before you
+start: back up the database, and stop every 0.2.x server first.
+
+### Reliability
+
+- Approvals, disabling accounts and scheduled changes are safe under
+  concurrent use: a conflict answers `409` and can be retried.
+- Audit log exports stop as soon as the caller's access ends, on every server.
+
+### Resource use
+
+- The dashboard's first download at sign-in is 214 KB instead of 870 KB
+  (compressed, cached assets; nothing is fetched before sign-in).
+
+### Known limitations
+
+- 0.3.0 has not been re-measured on a qualified benchmark host: no
+  performance figures are claimed for it.
+- Microsoft Entra ID, Okta and Google Workspace presets: real-tenant
+  validation pending. Kanidm and Keycloak are tested against real providers
+  in CI; other OpenID Connect providers are protocol-tested.
+- The audit log is an ordinary database table, not tamper-proof storage.
+  Exports have no end marker (check that the download completed), and an
+  event of a Checkgate transaction open longer than 15 minutes can be missed
+  by an incremental export (a warning is logged).
+- The Terraform provider and the Kubernetes operator are built from source.
 
 ## [0.2.1] - 2026-12-02
 

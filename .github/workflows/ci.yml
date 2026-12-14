@@ -623,6 +623,18 @@ jobs:
       - name: Smoke-test deployment modes
         run: scripts/docker-smoke.sh checkgate:smoke
 
+      # The README quickstart, end to end, on this image: start, setup and a
+      # flag (--seed), the Node.js example's SDK install, a first evaluation
+      # and a live change reaching it.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: README quickstart on this image
+        env:
+          CHECKGATE_IMAGE: checkgate:smoke
+        run: quickstart/smoke.sh
+
   # ---------------------------------------------------------------------------
   # Dashboard — TypeScript build check
   # ---------------------------------------------------------------------------

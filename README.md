@@ -19,25 +19,38 @@
   <a href="docs/guide/quickstart.md"><b>Quickstart</b></a> ·
   <a href="docs/sdks/index.md"><b>SDKs</b></a> ·
   <a href="docs/self-hosting.md"><b>Self-hosting</b></a> ·
+  <a href="docs/operations/upgrading-to-0-3-0.md"><b>Upgrading to 0.3.0</b></a> ·
   <a href="CHANGELOG.md"><b>Changelog</b></a>
 </p>
 
-**Checkgate is open-source, self-hosted feature management.** Turn a feature on for a percentage of
-users, target it by any attribute, require approval before a production change, and turn it off
-again with one switch — from the dashboard, the REST API or Terraform.
+<h3 align="center">Open-source feature management for teams that need performance, control and enterprise governance.</h3>
 
-**Feature flags without the round-trip.** Each SDK keeps your environment's flags in memory and
-evaluates them inside your process with the same Rust engine, so a flag check makes no network
-request. One Server-Sent Events connection per SDK delivers changes as they happen, with
-reconnects, a polling fallback and the last known flags if the server is unreachable. You run the
-server, PostgreSQL and Redis on your own infrastructure.
+Checkgate turns features on and off without a deploy: for a percentage of users, for the users
+your rules select, or for nobody, with one switch. Flags are evaluated **inside your process**
+by the SDK, and changes reach every running SDK **as they happen** over a live connection. You
+run it on your own infrastructure, with single sign-on, roles, approvals and an audit log for
+the teams that need them.
 
 > [!IMPORTANT]
-> Upgrading from 0.2.0 to 0.2.1? No database migration and a rolling upgrade works, but read
-> [Upgrading to 0.2.1](docs/operations/upgrading-to-0-2-1.md): Kubernetes operator users re-apply
-> the CRD, and token Secrets in another namespace are refused by default.
-> Upgrading a 0.1.31 server to 0.2.0? Read [Upgrading to 0.2.0](docs/operations/upgrading-to-0-2-0.md)
-> first: two database migrations, no rolling upgrade, back up the database before you start.
+> **Upgrading from 0.2.x?** 0.3.0 migrates the database and changes sessions and project roles,
+> and Kubernetes operator users must label their token Secrets and list their servers. Read
+> [Upgrading to 0.3.0](docs/operations/upgrading-to-0-3-0.md) and back up first.
+
+## Why Checkgate
+
+- **No network call per flag check.** Each SDK keeps its environment's flags in memory and
+  evaluates them with the same Rust engine, in Node.js, Python, the browser, React Native and
+  Flutter. Your request path never waits on Checkgate, and keeps answering from the last known
+  flags if the server is unreachable.
+- **Live updates.** One Server-Sent Events stream per SDK delivers changes as they happen, with
+  heartbeats, reconnects and a polling fallback. No redeploy, no restart.
+- **Release control.** Targeting rules, reusable segments, percentage rollouts, multivariate
+  flags, prerequisites, scheduled changes, and change requests that someone else must approve.
+- **Governance for real teams.** Single sign-on, roles and groups, protected environments,
+  service accounts for automation, two-person approval for administrator rights, and a
+  searchable, exportable audit log.
+- **Yours to run.** One Rust server with PostgreSQL and Redis, or an all-in-one image. The
+  dashboard ships its own fonts and assets, so it works in air-gapped networks. Apache 2.0.
 
 ## How it works
 
@@ -55,8 +68,8 @@ stream drops, the SDK keeps serving the last flags it received. See
 ## Quickstart
 
 You need Docker (running) and Node.js 22 or later. From a clone, one script starts a local,
-development-only Checkgate, completes setup, creates the flag `new-checkout` (on for the `pro` plan)
-and writes an SDK key to `quickstart/.env`:
+development-only Checkgate, completes setup, creates the flag `new-checkout` (on for the `pro`
+plan) and writes an SDK key to `quickstart/.env`:
 
 ```bash
 git clone https://github.com/checkgate-sh/checkgate.git && cd checkgate
@@ -65,14 +78,10 @@ cd quickstart/node && npm install && node --env-file=../.env index.mjs
 ```
 
 The example evaluates the flag in-process and prints `new-checkout: user-pro=true  user-free=false`.
-Sign in at <http://localhost:3000> with the printed credentials, switch `new-checkout` off, and the
-running example prints the new answer without a restart. `./quickstart/start.sh --down` removes
-everything.
-
-The script runs the latest published image and generates throwaway secrets; never reuse its
-settings outside your machine. Python, troubleshooting and what the script does:
-[Five-minute quickstart](docs/guide/quickstart.md). For a real deployment:
-[Getting started](docs/guide/getting-started.md) and [Self-hosting](docs/self-hosting.md).
+Sign in at <http://localhost:3000> with the printed credentials, switch `new-checkout` off, and
+the running example prints the new answer without a restart. `./quickstart/start.sh --down`
+removes everything. The script generates throwaway secrets: never reuse its settings outside
+your machine.
 
 In your own code:
 
@@ -88,40 +97,92 @@ await client.connect()
 client.isEnabled('new-checkout', 'user-123', { plan: 'pro' }) // local: no network request
 ```
 
-## Why Checkgate
+Python and troubleshooting: [Five-minute quickstart](docs/guide/quickstart.md). For a real
+deployment: [Getting started](docs/guide/getting-started.md) and [Self-hosting](docs/self-hosting.md).
 
-- **Local evaluation.** Flags are evaluated in memory by the SDK, so a flag check adds no network
-  latency, and keeps answering from the last known flags while the server is unreachable.
-- **Real-time synchronization.** Changes reach connected SDKs over SSE, with heartbeats, silent-stream
-  detection, reconnects with backoff, a polling fallback and per-flag revision ordering.
-  [How sync works](docs/operations/reliability.md).
-- **Controlled rollouts and governance.** Targeting rules, reusable segments, prerequisites,
-  multivariate flags and sticky percentage rollouts; per-environment change requests with
-  self-approval blocked, scheduled changes, an audit log, scoped tokens and webhooks.
-- **Self-hosted.** One Rust server binary with PostgreSQL and Redis, or an all-in-one image.
-  Apache 2.0. Your flags and users stay on your infrastructure; browser and mobile SDKs download
-  their environment's rules, as any local-evaluation SDK does.
+## Features
+
+**Feature management**
+- Boolean, string, integer and JSON flags; targeting rules on any attribute; reusable segments.
+- Sticky percentage rollouts, weighted variants and prerequisite flags.
+- Scheduled changes, environment comparison and promotion, an evaluation playground that shows
+  what an SDK would answer and why, impressions, exposure and experiments.
+
+**Release governance**
+- Per-environment change requests: a second person approves; self-approval is blocked.
+- Protected environments that only roles with that permission may change.
+- Flag history per flag, and a workspace [audit log](docs/guide/audit-log.md) of sign-ins,
+  access changes, tokens and flag changes, with search, CSV / JSON Lines export and a retention
+  period. It is an ordinary database table, not tamper-proof storage: export it if you need an
+  independent copy.
+
+**Identity and access**
+- [Single sign-on](docs/sso/index.md) with OpenID Connect, groups from your provider and
+  accounts created at first sign-in. Kanidm and Keycloak are tested against real providers in
+  CI; the Microsoft Entra ID, Okta and Google Workspace presets are implemented with real-tenant
+  validation pending; any other OpenID Connect provider is protocol-tested.
+- Built-in and custom [roles](docs/guide/roles-and-permissions.md), groups, and project
+  administrators. New workspace administrators need a second administrator's approval.
+- [Service accounts](docs/guide/service-accounts.md) for CI/CD, Terraform, Kubernetes and AI
+  agents: their own scoped, expiring tokens, never a person's.
+- Revocable sessions: disabling an account signs it out everywhere and stops its tokens.
+
+**Self-hosting and operations**
+- Docker image (all-in-one or with your own PostgreSQL and Redis), health and readiness probes,
+  Prometheus metrics, structured logs, rolling restarts.
+- No external calls from the dashboard: fonts and assets are bundled, compressed and cached.
+- A tested [rollback path](docs/operations/upgrading-to-0-3-0.md#rolling-back-to-0-2-1) to 0.2.1.
+
+## Dashboard
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/01-dashboard.png" alt="Checkgate overview for the Production environment: flag counts, recent flags with rollout and status, and an upcoming scheduled change"></td>
+    <td width="50%"><img src="assets/screenshots/03-flag-editor.png" alt="Flag editor drawer: key, description, type, on/off switch, rollout percentage and targeting rules"></td>
+  </tr>
+  <tr>
+    <td><b>Overview</b> — flags, rollouts and upcoming changes per environment.</td>
+    <td><b>Flag editor</b> — rollout percentage, targeting rules and prerequisites.</td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/04-change-requests.png" alt="Pending change requests in Production, each with Approve and Reject actions"></td>
+    <td><img src="assets/screenshots/09-audit-log.png" alt="Workspace audit log with retention setting, filters, CSV export and recent events"></td>
+  </tr>
+  <tr>
+    <td><b>Change requests</b> — someone other than the requester approves.</td>
+    <td><b>Audit log</b> — search, filter, export and retention.</td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/10-roles.png" alt="Roles page with the built-in Viewer, Editor and Project admin roles and a custom Release manager role"></td>
+    <td><img src="assets/screenshots/11-service-accounts.png" alt="Service accounts for a deploy pipeline, Terraform and typed-flag generation, each with its project and token status"></td>
+  </tr>
+  <tr>
+    <td><b>Roles</b> — built-in and custom, per project.</td>
+    <td><b>Service accounts</b> — automation with its own tokens.</td>
+  </tr>
+</table>
+
+The v0.3.0 dashboard with example data. More in the [dashboard tour](docs/guide/dashboard.md).
 
 ## SDKs and integrations
 
-| Runtime | Package | Status |
+| Runtime | Package | Notes |
 |---|---|---|
-| Node.js | [`@checkgate/node`](docs/sdks/nodejs.md) (NAPI) | npm 0.2.1 |
-| Browser | [`@checkgate/web`](docs/sdks/web.md) (WebAssembly) | npm 0.2.1 |
-| React Native | [`@checkgate/react-native`](docs/sdks/react-native.md) (JSI) | npm 0.2.1 · Android build verified in CI; iOS not certified |
-| Flutter | [`checkgate_flutter`](docs/sdks/flutter.md) (FFI) | pub.dev 0.2.1 · bundles no engine: you build and link it |
-| Python | [`checkgate`](docs/sdks/python.md) (PyO3) | PyPI 0.2.1 · new in 0.2.0; CPython 3.11+ |
-| OpenFeature | [`@checkgate/openfeature-provider`](docs/sdks/openfeature.md) (Node.js server) | npm 0.2.1 · new in 0.2.0 |
-| Express · Fastify · NestJS | [`@checkgate/node-integrations`](docs/sdks/node-frameworks.md) | npm 0.2.1 · new in 0.2.0 |
-| SSR / edge | [`@checkgate/ssr`](docs/ecosystem/ssr.md), [`@checkgate/edge`](docs/ecosystem/edge.md) | npm 0.2.1 |
-| Typed flags | [`@checkgate/cli`](docs/ecosystem/cli.md) | npm 0.2.1 |
-| AI agents | [`@checkgate/mcp-server`](docs/ecosystem/mcp.md) | npm 0.2.1 · new in 0.2.0 · read-only by default; can propose, never apply or approve |
-| Infrastructure as code | [Terraform / OpenTofu provider](docs/ecosystem/terraform.md), [Kubernetes operator](docs/ecosystem/kubernetes.md) | build from source |
+| Node.js | [`@checkgate/node`](docs/sdks/nodejs.md) (NAPI) | npm |
+| Python | [`checkgate`](docs/sdks/python.md) (PyO3) | PyPI · CPython 3.11+ |
+| Browser | [`@checkgate/web`](docs/sdks/web.md) (WebAssembly) | npm |
+| React Native | [`@checkgate/react-native`](docs/sdks/react-native.md) (JSI) | npm · Android build verified in CI; iOS not certified |
+| Flutter | [`checkgate_flutter`](docs/sdks/flutter.md) (FFI) | pub.dev · bundles no engine: you build and link it |
+| OpenFeature | [`@checkgate/openfeature-provider`](docs/sdks/openfeature.md) (Node.js server) | npm |
+| Express · Fastify · NestJS | [`@checkgate/node-integrations`](docs/sdks/node-frameworks.md) | npm |
+| SSR and edge | [`@checkgate/ssr`](docs/ecosystem/ssr.md), [`@checkgate/edge`](docs/ecosystem/edge.md) | npm |
+| Typed flags | [`@checkgate/cli`](docs/ecosystem/cli.md) | npm |
+| AI agents | [`@checkgate/mcp-server`](docs/ecosystem/mcp.md) | npm · read-only by default; can propose changes, never apply or approve them |
+| Infrastructure as code | [Terraform / OpenTofu provider](docs/ecosystem/terraform.md) | build from source (not on the Terraform Registry) |
+| Kubernetes | [Operator](docs/ecosystem/kubernetes.md) (`FeatureFlag` resources) | build from source; no published image |
 
-Every SDK runs the same evaluation engine and checks the same shared test vectors. Also new in
-0.2.0: the [evaluation playground](docs/guide/playground.md) (what an SDK would answer for a user,
-and why) and [SDK diagnostics](docs/operations/sdk-diagnostics.md). Which packages your stack needs:
-[Which SDK do I need?](docs/sdks/index.md)
+Every SDK runs the same evaluation engine and checks the same shared test vectors. Which
+packages your stack needs: [Which SDK do I need?](docs/sdks/index.md)
 
 ## Performance
 
@@ -132,51 +193,19 @@ and why) and [SDK diagnostics](docs/operations/sdk-diagnostics.md). Which packag
   </picture>
 </p>
 
-Measured on a v0.1.31 release candidate (commit `66cbfec`) on a 4-core Intel laptop in desktop use,
-with the server in Docker limited to 1 vCPU / 512 MiB; v0.1.30 was measured in the same session
-with runs alternated. 3 runs per measurement, 6 for propagation. The pooled p99 of 198 ms includes
-two runs made while the host was still loaded; the methodology explains why. These figures describe
-that machine and workload, not a guarantee for yours. v0.2.0 was compared with v0.1.31 in a
-controlled A/B on a 6-CPU Linux workstation: no measured regression above 10 %; Rust-core rule
-matching and weighted variants are 2.7–4.6 % slower (2–10 ns per evaluation), everything else
-unchanged ([CHANGELOG](CHANGELOG.md#performance)).
-Methodology, every run and the raw data: [Public benchmarks](docs/performance/benchmarks.md).
-
-## Infrastructure cost
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/cost-dark.svg">
-    <img src="assets/benchmarks/cost-light.svg" width="100%" alt="Checkgate v0.1.31 infrastructure cost, measured on one server limited to 1 vCPU and 512 MiB with PostgreSQL and Redis: 10,000 streaming clients held at 14.7 % of one core and 448 MiB idle, with 6.5 KB of heartbeats per client per hour. For 1,000 clients, streaming needs 8.7 GB of traffic a month (calculated) and delivers a change in 33 ms (p50); polling every 60, 30 or 10 seconds needs 669, 1,340 or 4,020 GB and leaves flags 30, 15 or 5 seconds stale (p50). Projected at AWS us-east-1 list prices accessed 2026-11-19: $38.56 a month for 100 to 10,000 streaming clients, and $89.80, $150.08 or $390.94 for 1,000 clients polling. A projection, not a quote; polling here returns the whole flag set every time.">
-  </picture>
-</p>
-
-Measured, calculated and projected figures are kept apart, and PostgreSQL and Redis are included.
-Prices are dated list prices, not a quote. Method, assumptions and sources:
+These are the published **v0.1.31** results (4-core Intel laptop, server limited to 1 vCPU /
+512 MiB, 3 runs per measurement), not a guarantee for your workload. **0.3.0 has not yet been
+re-measured on a qualified benchmark host**, so no 0.3.0 performance figures are claimed. The
+evaluation engine is unchanged since 0.2.1. Methodology, every run and the raw data:
+[Public benchmarks](docs/performance/benchmarks.md) and
 [Infrastructure cost and efficiency](docs/performance/cost-efficiency.md).
-
-## Dashboard
-
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/01-dashboard.png" alt="Checkgate dashboard overview: flag counts, rollout status and recent activity"></td>
-    <td width="50%"><img src="assets/screenshots/03-flag-editor.png" alt="Flag editor with targeting rules, tags, owner and a prerequisite flag"></td>
-  </tr>
-  <tr>
-    <td><b>Overview</b> — flag counts, rollout status and recent activity.</td>
-    <td><b>Flag editor</b> — targeting rules, rollout percentage, ownership and prerequisites.</td>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/04-change-requests.png" alt="Pending change requests awaiting a second reviewer"></td>
-    <td valign="top"><b>Change requests</b> — a second reviewer approves changes in protected environments; self-approval is blocked.<br><br>Screenshots of the v0.1.31 dashboard with example data. More in the <a href="docs/guide/dashboard.md">dashboard guide</a>.</td>
-  </tr>
-</table>
 
 ## Documentation
 
 - **Start:** [What is Checkgate?](docs/guide/what-is-checkgate.md) · [Quickstart](docs/guide/quickstart.md) · [Getting started](docs/guide/getting-started.md) · [Core concepts](docs/guide/concepts.md)
 - **Build:** [SDKs](docs/sdks/index.md) · [Integrations](docs/ecosystem/ssr.md) · [REST API and SSE reference](docs/api-reference.md)
-- **Operate:** [Self-hosting](docs/self-hosting.md) · [Upgrading to 0.2.1](docs/operations/upgrading-to-0-2-1.md) · [Upgrading to 0.2.0](docs/operations/upgrading-to-0-2-0.md) · [Reliability](docs/operations/reliability.md) · [Observability](docs/operations/observability.md) · [Production security settings](docs/self-hosting.md#security)
+- **Govern:** [Single sign-on](docs/sso/index.md) · [Roles and permissions](docs/guide/roles-and-permissions.md) · [Service accounts](docs/guide/service-accounts.md) · [Approvals](docs/guide/governance.md) · [Audit log](docs/guide/audit-log.md)
+- **Operate:** [Self-hosting](docs/self-hosting.md) · [Upgrading to 0.3.0](docs/operations/upgrading-to-0-3-0.md) · [Reliability](docs/operations/reliability.md) · [Observability](docs/operations/observability.md) · [Production security settings](docs/self-hosting.md#security)
 - **Project:** [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md)
 
 ## Contributing
