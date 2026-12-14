@@ -51,7 +51,9 @@ export default function Drawer({
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    // !m-0: a parent with space-y-* would otherwise push the fixed overlay
+    // down by its gap (it rendered 16 px below the top of the flags page).
+    <div className="fixed inset-0 z-50 flex justify-end !m-0">
       <div
         aria-hidden="true"
         onClick={onClose}
