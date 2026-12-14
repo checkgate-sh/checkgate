@@ -112,6 +112,9 @@ claude mcp add --transport stdio checkgate \
   -- npx -y @checkgate/mcp-server@0.3.0
 ```
 
+`claude mcp add` stores the token in your MCP client's configuration, as the JSON above does:
+keep that file private, and give the assistant a `propose` token with an expiry.
+
 Leave out `CHECKGATE_MCP_WRITE` for a read-only assistant.
 
 | Variable | Default | Meaning |

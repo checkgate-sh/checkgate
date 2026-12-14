@@ -117,9 +117,10 @@ The full list is in [Self-hosting](/self-hosting#environment-variables).
   are enabled. Remove the variable afterwards. If you are later back to one administrator, the
   operator can re-arm the bootstrap once with `CHECKGATE_ADMIN_BOOTSTRAP_REARM` (audited). See
   [Recovering administrator access](/sso/enforcement#recovering-administrator-access).
-- **Disabling an account** signs it out, stops its tokens and withdraws what it left waiting:
-  its pending change requests, scheduled changes and administrator requests. Re-enabling the
-  account does not bring them back.
+- **Disabling an account** signs it out, stops its tokens and withdraws what it left waiting
+  (its pending change requests, scheduled changes and administrator requests) and what was
+  waiting for it (administrator grants and recovery requests for the account, and unused
+  single sign-on invites to it). Re-enabling the account does not bring them back.
 
 ## Kubernetes operator
 

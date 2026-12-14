@@ -1674,3 +1674,119 @@ async fn a_new_sign_in_never_revives_a_refused_token() {
     .await;
     assert_eq!(s, 401, "the sign-in must not make the refused token fresh");
 }
+
+/// v0.3.0 M9 (review X1): what was pending *for* an account (an unused link
+/// invite, an administrator grant that would promote it) is closed when the
+/// account is disabled, so re-enabling it brings none of it back. Before, an
+/// invite issued before the disable worked again after the re-enable and
+/// linked an outside identity to the account.
+#[tokio::test]
+async fn disabling_closes_what_was_pending_for_the_account() {
+    let Some(w) = world("cg_m9_disable_for", "", json!({})).await else {
+        return;
+    };
+    let pool = db(&w).await;
+    let bob = create_user(&w, BOB, BOB_PASSWORD, "editor").await;
+    // A second, tenured administrator, so a promotion is a pending request
+    // rather than the one-time bootstrap.
+    let ann = create_user(&w, "ann@acme.test", "annpassword123", "viewer").await;
+    grant_admin_with(&w.db_url, ann, true).await;
+
+    let invite = request(
+        &w.admin,
+        "POST",
+        &w.server.url(&format!("/api/users/{bob}/sso-invites")),
+        None,
+        201,
+    )
+    .await;
+    let code = invite["url"]
+        .as_str()
+        .unwrap()
+        .split('#')
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let (s, filed) = status(
+        &w.admin,
+        "PATCH",
+        &w.server.url(&format!("/api/users/{bob}")),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(s, 202, "{filed}");
+    let grant = filed["admin_grant_request"]["id"].as_i64().unwrap();
+
+    // Disable: both are closed, and the event says so.
+    request(
+        &w.admin,
+        "POST",
+        &w.server.url(&format!("/api/users/{bob}/disable")),
+        None,
+        200,
+    )
+    .await;
+    let unused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sso_link_invites WHERE user_id = $1 AND used_at IS NULL",
+    )
+    .bind(bob)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unused, 0, "the invite to the disabled account is deleted");
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM admin_grant_requests WHERE id = $1")
+            .bind(grant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("cancelled"));
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_events WHERE action = 'admin.user.disable' \
+         AND target_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(bob.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(details["invites_for_account_deleted"], 1, "{details}");
+    assert_eq!(details["requests_for_account_cancelled"], 1, "{details}");
+
+    // Re-enable: nothing comes back.
+    request(
+        &w.admin,
+        "POST",
+        &w.server.url(&format!("/api/users/{bob}/enable")),
+        None,
+        200,
+    )
+    .await;
+    let (s, body) = status(
+        &browser(),
+        "POST",
+        &w.server.url("/api/auth/sso-invite/start"),
+        Some(json!({ "code": code, "provider": "mock" })),
+    )
+    .await;
+    assert_eq!(
+        (s, body["code"].as_str()),
+        (404, Some("invite_invalid")),
+        "{body}"
+    );
+    let ann_client = password_browser(&w.server, "ann@acme.test", "annpassword123").await;
+    let (s, body) = status(
+        &ann_client,
+        "POST",
+        &w.server
+            .url(&format!("/api/admin-grant-requests/{grant}/approve")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 409, "{body}");
+    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = $1")
+        .bind(bob)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(role, "admin", "never promoted");
+}
