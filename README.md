@@ -197,7 +197,19 @@ These are the published **v0.1.31** results (4-core Intel laptop, server limited
 512 MiB, 3 runs per measurement), not a guarantee for your workload. **0.3.0 has not yet been
 re-measured on a qualified benchmark host**, so no 0.3.0 performance figures are claimed. The
 evaluation engine is unchanged since 0.2.1. Methodology, every run and the raw data:
-[Public benchmarks](docs/performance/benchmarks.md) and
+[Public benchmarks](docs/performance/benchmarks.md).
+
+## Infrastructure cost
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/cost-dark.svg">
+    <img src="assets/benchmarks/cost-light.svg" width="100%" alt="Checkgate v0.1.31 infrastructure cost, measured on one server limited to 1 vCPU and 512 MiB with PostgreSQL and Redis: 10,000 streaming clients held at 14.7 % of one core and 448 MiB idle, with 6.5 KB of heartbeats per client per hour. For 1,000 clients, streaming needs 8.7 GB of traffic a month (calculated) and delivers a change in 33 ms (p50); polling every 60, 30 or 10 seconds needs 669, 1,340 or 4,020 GB and leaves flags 30, 15 or 5 seconds stale (p50). Projected at AWS us-east-1 list prices accessed 2026-11-19: $38.56 a month for 100 to 10,000 streaming clients, and $89.80, $150.08 or $390.94 for 1,000 clients polling. A projection, not a quote; polling here returns the whole flag set every time.">
+  </picture>
+</p>
+
+v0.1.31 figures. Measured, calculated and projected figures are kept apart, and PostgreSQL and Redis are included.
+Prices are dated list prices, not a quote. Method, assumptions and sources:
 [Infrastructure cost and efficiency](docs/performance/cost-efficiency.md).
 
 ## Documentation
