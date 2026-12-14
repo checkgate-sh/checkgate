@@ -664,7 +664,7 @@ async fn another_enabled_admin(
 ) -> Result<bool, StatusCode> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (SELECT id FROM users \
-          WHERE role = 'admin' AND disabled_at IS NULL AND id <> $1 FOR UPDATE) AS a",
+          WHERE role = 'admin' AND disabled_at IS NULL AND id <> $1 ORDER BY id FOR UPDATE) AS a",
     )
     .bind(except)
     .fetch_one(&mut **tx)
@@ -795,8 +795,8 @@ pub async fn enable_user(
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let privileged: Option<bool> = sqlx::query_scalar(
-        "SELECT disabled_at IS NOT NULL AND (role = 'admin' OR emergency_access) \
+    let state_row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT disabled_at IS NOT NULL, disabled_at IS NOT NULL AND (role = 'admin' OR emergency_access) \
          FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -806,6 +806,13 @@ pub async fn enable_user(
         error!(error = %e, "Failed to look up user");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    let privileged = state_row.map(|(_, privileged)| privileged);
+    // Whatever the account left pending was filed before it was disabled (a
+    // disabled account files nothing): withdrawn before it is reactivated,
+    // in case the disable skipped a row an approval held then (M8 review M1).
+    if state_row.is_some_and(|(disabled, _)| disabled) {
+        withdraw_person(&mut tx, (&ctx, &claims, &client), id, "disabled").await?;
+    }
     if privileged == Some(true) {
         let kind = GrantKind::Reactivate;
         let filed = match admin_grants::file(&mut tx, &state, &claims, id, kind, recent).await {

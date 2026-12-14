@@ -492,17 +492,15 @@ pub async fn approve_change_request_route(
         Path((env_id.clone(), id)),
     )
     .await;
-    let place = if authz::is_uuid(&env_id) {
-        audit::Place::environment(&env_id)
-    } else {
-        audit::Place::default()
-    };
+    // Recorded at workspace level (M8 review L2): the caller may have no
+    // access to the environment in the path, and a refusal must not let
+    // anyone write into another project's audit log.
     audit::audit_if_refused_status(
         &state.db,
         audit::Action::ChangeRequestApprove,
         (&jar, &client),
         ("change_request", id.to_string()),
-        place,
+        audit::Place::default(),
         &result,
     )
     .await;
@@ -553,9 +551,39 @@ pub(crate) async fn approve_change_request(
     if requester_is_stopped(&mut tx, requested_by_user_id).await? {
         warn!(
             change_request_id = id,
-            "Rejected approval: the requester is disabled or deleted"
+            "Rejected approval: the requester is disabled or deleted; request withdrawn"
         );
-        drop(tx); // rolls back
+        // Closed here, not left pending (M8 review M1): the disable that
+        // stopped the requester skips rows an approval holds, so it may have
+        // skipped this one, and nothing else would withdraw it.
+        sqlx::query(
+            "UPDATE change_requests SET status = 'rejected', reviewed_by = 'system', \
+                    reviewed_at = NOW(), reason = 'Withdrawn: the requester is disabled or deleted.' \
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to withdraw a stopped requester's change request");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        audit_request(
+            &mut tx,
+            &audit::Actor::system("approval"),
+            &ClientInfo {
+                ip: None,
+                user_agent: None,
+            },
+            audit::Action::ChangeRequestReject,
+            (id, &env_id),
+            json!({ "reason": "requester_stopped", "requested_by_user_id": requested_by_user_id }),
+        )
+        .await?;
+        tx.commit().await.map_err(|e| {
+            error!(error = %e, "Failed to commit the withdrawal");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
         return Err(StatusCode::CONFLICT);
     }
 
