@@ -3,7 +3,7 @@
 A [Model Context Protocol](https://modelcontextprotocol.io) server (stdio) that lets AI agents
 read Checkgate feature flags and **propose** changes that a person approves.
 
-**Current version: 0.2.1.** First released with Checkgate 0.2.0. It needs a **Checkgate 0.2.0 or
+**Current version: 0.3.0.** First released with Checkgate 0.2.0. It needs a **Checkgate 0.2.0 or
 later server**: the `propose` token scope it relies on does
 not exist on 0.1.x. What changed: [CHANGELOG](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
@@ -24,10 +24,10 @@ network listener; it only makes HTTPS (or HTTP) requests to your Checkgate serve
 ## Installation
 
 The MCP client starts the server, so there is usually nothing to install: point the client at
-`npx -y @checkgate/mcp-server@0.2.1` (see below). To install it instead:
+`npx -y @checkgate/mcp-server@0.3.0` (see below). To install it instead:
 
 ```bash
-npm install -g @checkgate/mcp-server@0.2.1   # provides the checkgate-mcp command
+npm install -g @checkgate/mcp-server@0.3.0   # provides the checkgate-mcp command
 ```
 
 From a source checkout: `cd integrations/mcp-server && npm ci`, then run
@@ -46,7 +46,7 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
    claude mcp add --transport stdio checkgate \
      --env CHECKGATE_URL=https://flags.example.com \
      --env CHECKGATE_TOKEN=pat_xxxxxxxxxxxx \
-     -- npx -y @checkgate/mcp-server@0.2.1
+     -- npx -y @checkgate/mcp-server@0.3.0
    ```
 
    Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) and other clients
@@ -57,7 +57,7 @@ From a source checkout: `cd integrations/mcp-server && npm ci`, then run
      "mcpServers": {
        "checkgate": {
          "command": "npx",
-         "args": ["-y", "@checkgate/mcp-server@0.2.1"],
+         "args": ["-y", "@checkgate/mcp-server@0.3.0"],
          "env": {
            "CHECKGATE_URL": "https://flags.example.com",
            "CHECKGATE_TOKEN": "pat_xxxxxxxxxxxx"

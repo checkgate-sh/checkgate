@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "console_error_panic_hook",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-bench"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "criterion",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dashmap",
  "murmur3",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "checkgate-python"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "pyo3",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "flutter"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "serde_json",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "nodejs"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "napi",
@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "react-native"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "checkgate-core",
  "serde_json",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-stream",
