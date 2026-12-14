@@ -28,6 +28,7 @@ export const ERROR_CODES = Object.freeze([
   'network',        // could not connect / connection dropped
   'timeout',        // the server did not answer within --timeout
   'server',         // the server answered with another non-2xx status
+  'redirect',       // the server answered with a 3xx; never followed with the token
   'bad_response',   // a 2xx response that is not the expected JSON
   'io',             // reading --input or writing output failed
   'internal',       // a bug in the CLI

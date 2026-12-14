@@ -21,6 +21,11 @@ const MAX_ERROR_TEXT = 300
  *
  * Every request is bounded by `timeoutMs` (default 30 s); exceeding it is a
  * `timeout` error, distinct from a refused or dropped connection (`network`).
+ *
+ * Redirects are never followed: the request carries the token, and a
+ * redirect could send it to another host or downgrade it to plain HTTP. The
+ * flag list API never redirects, so a 3xx is a `redirect` error naming where
+ * it pointed (without credentials, query or fragment).
  */
 export async function fetchFlagsFromApi({ url, env, token, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   if (!url) throw usageError('Missing server URL (pass --url or set CHECKGATE_URL), or use --input <file>.')
@@ -85,12 +90,29 @@ async function fetchFlagPage(endpoint, env, token, timeoutMs) {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
+      redirect: 'manual',
       signal,
     })
   } catch (e) {
     throw requestError(e, shown, timeoutMs)
   }
 
+  if (res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel?.() } catch { /* ignore */ }
+    const location = res.headers?.get?.('location')
+    let target = ''
+    if (location) {
+      try {
+        const u = new URL(location, endpoint)
+        target = ` to ${u.protocol}//${u.host}${u.pathname}`
+      } catch {
+        target = ' to an invalid location'
+      }
+    }
+    throw new CliError('redirect', `${shown} answered with a redirect (HTTP ${res.status})${target}; not following it with the token.`, {
+      hint: 'Set --url / CHECKGATE_URL to the Checkgate server\'s final base URL (for example https:// instead of http://, or without a proxy login in front).',
+    })
+  }
   if (res.status === 401 || res.status === 403) {
     throw new CliError('auth', `Server rejected the token (HTTP ${res.status}) for environment ${env}.`, {
       hint: 'Check --token / CHECKGATE_TOKEN. A personal access token needs access to this environment; an SDK key only works for the environment it belongs to.',

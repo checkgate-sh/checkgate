@@ -28,7 +28,7 @@ func init() {
 
 func main() {
 	var metricsAddr, probeAddr string
-	var enableLeaderElection, allowCrossNamespaceSecrets, requireTokenLabel bool
+	var enableLeaderElection, allowCrossNamespaceSecrets, requireTokenLabel, allowAnyServerURL bool
 	var allowedServerURLs string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -40,7 +40,10 @@ func main() {
 		"Only use token Secrets labelled "+controller.TokenSecretLabel+"=true, and cache no other Secrets. "+
 			"Set to false for the 0.2.x behaviour (any Secret the FeatureFlag names).")
 	flag.StringVar(&allowedServerURLs, "allowed-server-urls", "",
-		"Comma-separated Checkgate servers (scheme://host[:port]) tokens may be sent to. Empty: any server.")
+		"Required: comma-separated Checkgate servers (scheme://host[:port]) tokens may be sent to.")
+	flag.BoolVar(&allowAnyServerURL, "allow-any-server-url", false,
+		"Compatibility opt-out (0.2.x behaviour): run without --allowed-server-urls and send a FeatureFlag's token to any server URL it names. "+
+			"Not for shared clusters.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -48,17 +51,17 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog := ctrl.Log.WithName("setup")
 
-	allowedServers, err := controller.ParseAllowedServers(allowedServerURLs)
+	allowedServers, err := controller.ResolveAllowedServers(allowedServerURLs, allowAnyServerURL)
 	if err != nil {
-		setupLog.Error(err, "invalid --allowed-server-urls")
+		setupLog.Error(err, "invalid server allow-list")
 		os.Exit(1)
 	}
-	if len(allowedServers) == 0 {
-		// M8 review M4: without an allow-list, whoever may create a
+	if allowAnyServerURL {
+		// M8 review M4 / M9: without an allow-list, whoever may create a
 		// FeatureFlag in a namespace can point it at their own server and
 		// receive that namespace's labelled token Secrets.
-		setupLog.Info("WARNING: --allowed-server-urls is not set: a FeatureFlag may send its namespace's labelled token " +
-			"Secrets to any server URL. Set it to your Checkgate server(s) in shared clusters.")
+		setupLog.Info("WARNING: --allow-any-server-url: a FeatureFlag may send its namespace's labelled token " +
+			"Secrets to any server URL. Set --allowed-server-urls to your Checkgate server(s) instead.")
 	}
 	if !requireTokenLabel {
 		setupLog.Info("--require-token-label=false: any Secret a FeatureFlag names may be sent as its token")
