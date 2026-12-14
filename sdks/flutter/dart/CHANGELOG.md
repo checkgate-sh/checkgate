@@ -1,3 +1,9 @@
+## 0.3.0
+
+- No change to the SDK. Released with Checkgate 0.3.0 so all versions stay
+  aligned; it works with 0.2.x and 0.3.0 servers. See
+  https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md
+
 ## 0.2.1 (2026-12-02)
 
 - `connect()` completes with the error when the native engine cannot be

@@ -91,7 +91,7 @@ only, so prefer 22). To run it from a checkout instead, use `node` with
   "mcpServers": {
     "checkgate": {
       "command": "npx",
-      "args": ["-y", "@checkgate/mcp-server@0.2.1"],
+      "args": ["-y", "@checkgate/mcp-server@0.3.0"],
       "env": {
         "CHECKGATE_URL": "https://flags.example.com",
         "CHECKGATE_TOKEN": "pat_your_propose_token",
@@ -109,7 +109,7 @@ claude mcp add --transport stdio checkgate \
   --env CHECKGATE_URL=https://flags.example.com \
   --env CHECKGATE_TOKEN="$CHECKGATE_TOKEN" \
   --env CHECKGATE_MCP_WRITE=1 \
-  -- npx -y @checkgate/mcp-server@0.2.1
+  -- npx -y @checkgate/mcp-server@0.3.0
 ```
 
 Leave out `CHECKGATE_MCP_WRITE` for a read-only assistant.

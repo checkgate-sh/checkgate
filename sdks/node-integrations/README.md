@@ -8,7 +8,7 @@ Express, Fastify and NestJS integrations for the Checkgate Node.js SDK
 ([`@checkgate/node`](https://www.npmjs.com/package/@checkgate/node)): flags
 bound to each request's user, and the client's startup and shutdown.
 
-**Current release: 0.2.1.** The package was first released with Checkgate
+**Current release: 0.3.0.** The package was first released with Checkgate
 0.2.0. Changes are listed in the
 [changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md).
 
@@ -260,7 +260,7 @@ adapter calls `client.disconnect()` exactly once.
 | | Supported |
 |---|---|
 | Node.js | 22.12 or later (`engines: ">=22.12.0"`); CI tests 22.12.0, the latest 22, 24 and 26 |
-| `@checkgate/node` | `>=0.1.31 <0.3.0` |
+| `@checkgate/node` | `>=0.1.31 <0.4.0` |
 | `express` | 5.x |
 | `fastify` | 5.x (`fastify-plugin` is a dependency of this package) |
 | `@nestjs/common`, `@nestjs/core` | 12.x, on the Express or Fastify platform |
