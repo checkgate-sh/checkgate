@@ -42,19 +42,19 @@ export function compatibilityText(c: Compatibility): { label: string; detail: st
     case 'verified':
       return {
         label: 'Tested in CI',
-        detail: 'Tested in Checkgate CI against the real provider.',
+        detail: 'Tested against the real provider in Checkgate CI.',
         tone: 'brand',
       }
     case 'unverified':
       return {
-        label: 'Not yet tested with a real tenant',
-        detail: 'Built from the provider documentation and tested against a simulated provider only. Run a test sign-in before relying on it.',
+        label: 'Real-tenant validation pending',
+        detail: 'Implemented preset, built from the provider documentation and tested against a simulated provider only. Run a test sign-in before relying on it.',
         tone: 'warning',
       }
     default:
       return {
-        label: 'Standard OpenID Connect',
-        detail: 'Works with providers that follow the OpenID Connect standards.',
+        label: 'Protocol-tested',
+        detail: 'Standard OpenID Connect, tested at the protocol level; this provider itself is not tested. Run a test sign-in before relying on it.',
         tone: 'neutral',
       }
   }
