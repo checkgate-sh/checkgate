@@ -177,10 +177,13 @@ pg_restore --no-owner --dbname "postgres://USER@HOST:5432/checkgate_restored" ch
 
 Otherwise, keep your data and run the rollback script:
 
-1. Stop every 0.3.0 server.
-2. Set a **new** `SESSION_SECRET` for 0.2.1. 0.2.1 keeps sessions in the cookie only, so a new
+1. Decide or cancel pending administrator and recovery requests under **Approvals**. They
+   survive the rollback and, after a re-upgrade, are decided against the accounts' state at
+   that time. Unused sign-in invites also survive; they expire 24 hours after they were created.
+2. Stop every 0.3.0 server.
+3. Set a **new** `SESSION_SECRET` for 0.2.1. 0.2.1 keeps sessions in the cookie only, so a new
    secret is the only way to refuse cookies that 0.3.0 had ended. Everybody signs in again.
-3. Run the script, confirming the new secret:
+4. Run the script, confirming the new secret:
 
    ```bash
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -192,7 +195,7 @@ Otherwise, keep your data and run the rollback script:
    sign-on is required, because 0.2.1 can enforce neither. Add
    `-c "SET checkgate.environment_protection_dropped = 'yes'"` and/or
    `-c "SET checkgate.sso_enforcement_dropped = 'yes'"` before `-f` to accept that.
-4. Start the 0.2.1 servers.
+5. Start the 0.2.1 servers.
 
 What the rollback keeps and changes, so that 0.2.1 never gives anyone more than 0.3.0 did:
 
