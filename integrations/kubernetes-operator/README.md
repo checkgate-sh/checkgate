@@ -54,17 +54,19 @@ operator limits which Secrets it sends, and where:
   `FeatureFlag`'s namespace (`tokenSecretRef.namespace` empty or equal to it).
   Start the operator with `--allow-cross-namespace-secrets` only where everyone
   who can create `FeatureFlag`s may also read those Secrets (0.2.0 behaviour).
-- **Only to known servers (recommended in shared clusters).** `--allowed-server-urls` takes a
+- **Only to known servers (required).** `--allowed-server-urls` takes a
   comma-separated list of Checkgate servers (`scheme://host[:port]`, e.g.
   `https://flags.example.com,https://flags.internal:8443`). A `FeatureFlag`
   whose `spec.server.url` is not on it gets `Ready=False`, reason
-  `ServerNotAllowed`, before its Secret is even read. Empty (the default): any
-  server, and the operator logs a warning at startup.
+  `ServerNotAllowed`, before its Secret is even read. The operator refuses to
+  start without it. `--allow-any-server-url` is the explicit compatibility
+  opt-out (any server, the 0.2.x behaviour; a warning is logged at startup);
+  it cannot be combined with `--allowed-server-urls`.
 
 The label stops a `FeatureFlag` from sending an *unrelated* Secret; it does not
 stop someone who can create `FeatureFlag`s in a namespace from sending that
-namespace's labelled Checkgate token to a URL of their choosing. Set
-`--allowed-server-urls`, grant `FeatureFlag` create/update only to people who
+namespace's labelled Checkgate token to a URL of their choosing. The required
+`--allowed-server-urls` closes that unless you opted out; in any case grant `FeatureFlag` create/update only to people who
 may use the namespace's Checkgate tokens, or keep Checkgate tokens in
 namespaces of their own.
 
@@ -211,20 +213,22 @@ updated).
 kubectl apply -f config/crd/bases/flags.checkgate.io_featureflags.yaml
 
 # 2. Create the token Secret (never commit it) and label it for the operator.
-kubectl create secret generic checkgate-token --from-literal=token=cg_pat_xxx
+#    Use a service-account token (cgs_…); read it from the environment so it
+#    stays out of your shell history and the process list.
+printf %s "$CHECKGATE_TOKEN" | kubectl create secret generic checkgate-token --from-file=token=/dev/stdin
 kubectl label secret checkgate-token checkgate.sh/operator-token=true
 
-# 3. Run the controller (in-cluster it uses its ServiceAccount; the generated
-#    RBAC role is in config/rbac/role.yaml).
+# 3. Run the controller with the server(s) it may send tokens to (required).
+#    In-cluster it uses its ServiceAccount; the generated RBAC role is in
+#    config/rbac/role.yaml.
+go run . --allowed-server-urls=https://flags.example.com
+
+# 4. Declare flags.
 kubectl apply -f config/samples/featureflag.yaml
 ```
 
-Build the manager image from `main.go` (a standard controller-runtime manager),
-or run it out-of-cluster against your kubeconfig for development:
-
-```bash
-go run .
-```
+Build the manager image from `main.go` (a standard controller-runtime manager)
+and pass the same `--allowed-server-urls` argument in its Deployment.
 
 ## Upgrading to 0.3.0
 
@@ -245,7 +249,11 @@ go run .
   `Ready=False`, reason `SecretNotLabelled`, and nothing is sent until it is
   labelled. To keep the 0.2.x behaviour for now, start the operator with
   `--require-token-label=false`.
-- Optionally restrict where tokens go with `--allowed-server-urls`.
+- **Action required: set `--allowed-server-urls`.** The operator no longer
+  starts without a server allow-list. Pass your Checkgate server(s), e.g.
+  `--allowed-server-urls=https://flags.example.com`; a `FeatureFlag` naming any
+  other server gets `Ready=False`, reason `ServerNotAllowed`. To keep the 0.2.x
+  behaviour for now, start with `--allow-any-server-url` instead (not both).
 - Conflict arbitration ignores objects that cannot manage their flag (see
   "Two `FeatureFlag` objects for one flag"). If a `FeatureFlag` reported
   `Conflict` because of an older object without a working token, it now

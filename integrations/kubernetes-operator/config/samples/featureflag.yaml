@@ -1,6 +1,6 @@
 # The Checkgate access token (a read_write token), referenced by the FeatureFlag
 # below. Never commit a real token — create the Secret out of band:
-#   kubectl create secret generic checkgate-token --from-literal=token=cg_pat_xxx
+#   printf %s "$CHECKGATE_TOKEN" | kubectl create secret generic checkgate-token --from-file=token=/dev/stdin
 #   kubectl label secret checkgate-token checkgate.sh/operator-token=true
 # The operator only uses Secrets with that label (unless it runs with
 # --require-token-label=false).
