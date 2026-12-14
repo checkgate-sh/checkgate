@@ -10,7 +10,7 @@ import { release } from '../../../data/release'
     <div class="cg-hero-inner">
       <a v-if="release.next" class="cg-hero-news" :href="`${release.repo}/blob/dev/CHANGELOG.md`">
         <span class="cg-hero-news-tag">Coming in {{ release.next }}</span>
-        <span class="cg-hero-news-long">Python SDK, OpenFeature, Express · Fastify · NestJS, MCP</span>
+        <span class="cg-hero-news-long">Single sign-on, roles and groups, service accounts, workspace audit log</span>
         <span class="cg-hero-news-short">What's coming</span>
         <ArrowRight :size="14" aria-hidden="true" />
       </a>

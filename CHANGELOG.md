@@ -5,6 +5,82 @@ All notable changes to Checkgate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-14
+
+### Highlights
+
+- **Single sign-on** with OpenID Connect, including groups from your
+  provider and accounts created at first sign-in. Presets for Kanidm,
+  Keycloak, Microsoft Entra ID, Okta and Google Workspace.
+- **Roles and permissions**: built-in and custom roles, groups and protected
+  environments.
+- **Service accounts** for CI/CD, Terraform, Kubernetes and MCP.
+- **Audit log** for the whole workspace: search, filter, export and
+  retention settings.
+- **Redesigned administration dashboard**: clearer navigation, an approvals
+  page, accessibility fixes, and bundled, compressed fonts and assets (works
+  offline).
+
+### Security
+
+- New administrators, emergency access and shorter audit retention need a
+  second administrator's approval.
+- Sessions can be revoked. Disabling an account signs it out everywhere and
+  cancels what it left waiting.
+- Sign-ins, changes and refused attempts are recorded; audit events never
+  contain secrets.
+- Many hardening fixes, including webhooks (#113) and a JSON library
+  advisory (#127).
+- Kubernetes operator: it uses only token Secrets you label, sends them only
+  to the servers you list, and an object that cannot write a flag can no
+  longer block it (#111, #112).
+- The CLI no longer follows redirects with your token.
+
+### Upgrading from 0.2.x
+
+- **Kubernetes operator: label your token Secrets** with
+  `checkgate.sh/operator-token=true` before upgrading (see the operator
+  README).
+- **Kubernetes operator: list your Checkgate servers** with
+  `--allowed-server-urls`. The operator does not start without it;
+  `--allow-any-server-url` keeps the old behaviour for now.
+- Project "admin" members become "editor", with the same rights as before.
+  Assign the new Project admin role where you want it.
+- `SESSION_SECRET` must be at least 32 bytes.
+- Existing sign-ins keep working for 7 days. Finish the rolling upgrade
+  before relying on disabling accounts or revoking tokens.
+- `CHECKGATE_ADMIN_BOOTSTRAP=allow` lets a lone administrator add a second
+  one, once.
+- To roll back to 0.2.1, use `scripts/rollback/v0.3.0-to-v0.2.1.sql`.
+
+Read [Upgrading to 0.3.0](docs/operations/upgrading-to-0-3-0.md) before you
+start: back up the database, and stop every 0.2.x server first.
+
+### Reliability
+
+- Approvals, disabling accounts and scheduled changes are safe under
+  concurrent use: a conflict answers `409` and can be retried.
+- Audit log exports stop when the caller's access ends, on every server: at
+  once when the change is announced, otherwise within 30 seconds.
+
+### Resource use
+
+- The dashboard's assets are compressed and cached, and the sign-in page no
+  longer downloads the code of the other pages.
+
+### Known limitations
+
+- 0.3.0 has not been re-measured on a qualified benchmark host: no
+  performance figures are claimed for it.
+- Microsoft Entra ID, Okta and Google Workspace presets: real-tenant
+  validation pending. Kanidm and Keycloak are tested against real providers
+  in CI; other OpenID Connect providers are protocol-tested.
+- The audit log is an ordinary database table, not tamper-proof storage.
+  Exports have no end marker (check that the download completed), and an
+  event of a Checkgate transaction open longer than 15 minutes can be missed
+  by an incremental export (a warning is logged).
+- The Terraform provider and the Kubernetes operator are built from source.
+
 ## [0.2.1] - 2026-12-02
 
 Stabilization release: security hardening of the server, resource isolation,

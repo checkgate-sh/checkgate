@@ -85,13 +85,13 @@ The wizard then collects:
 2. **First project name** — the initial project (e.g. "My App"); more projects can be added later
 3. **Your name** and **work email** — used for the first admin account
 4. **Password** — minimum 8 characters
-5. **SDK key** — auto-generated for the **Development** environment (the default); copy it now for use in your applications. Keys for other environments are created under **Project Settings → SDK Keys**
+5. **SDK key** — auto-generated for the **Development** environment (the default); copy it now for use in your applications. Keys for other environments are created under **Project settings → SDK keys**
 
 After completing the wizard you are logged in as the first admin.
 
 ## 3. Create Your First Flag
 
-Open the dashboard and select the **Development** environment from the sidebar switcher. Navigate to **Feature Flags** and create a flag:
+Open the dashboard and select the **Development** environment from the sidebar switcher. Navigate to **Release → Flags** and create a flag:
 
 - **Key**: `new-checkout-flow`
 - **Enabled**: true
@@ -99,7 +99,8 @@ Open the dashboard and select the **Development** environment from the sidebar s
 
 Or use the REST API. SDK keys are public and can only read flags and stream
 updates, so administrative calls use a **personal access token**: create one under
-**Settings → Personal access tokens** in the dashboard (`read_write` scope).
+**My account → Personal access tokens** in the dashboard (`read_write` scope). For automation,
+create a [service account](/guide/service-accounts) token instead.
 
 ```bash
 TOKEN=pat_your_token_here
@@ -196,6 +197,6 @@ Then apply the configuration:
 docker compose up -d
 ```
 
-SDK keys are managed per-project from **Project Settings → SDK Keys**. Each key is bound to a specific environment — the key implicitly tells the server which project and environment to serve flags from. Additional keys can be created and revoked there without restarting the server.
+SDK keys are managed per project on **Project settings → SDK keys**. Each key is bound to a specific environment — the key implicitly tells the server which project and environment to serve flags from. Additional keys can be created and revoked there without restarting the server.
 
 See [Self-Hosting](/self-hosting) for full production deployment options including AWS, environment variable reference, and upgrade instructions.

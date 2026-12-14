@@ -27,13 +27,15 @@ checkgate typegen --lang <langs> [source options] [output options]
 
 ### Read from a running server
 
-Authenticate with a personal access token (or the environment's SDK key, which may read its flags):
+Authenticate with a service-account token, a personal access token, or the environment's SDK key (which may read its flags):
 
 ```bash
+# The token comes from the environment (e.g. a CI secret), never the command line:
+# arguments are visible to other users in the process list and stay in shell history.
+export CHECKGATE_TOKEN=...   # a service-account token (cgs_…), a personal access token or the SDK key
 checkgate typegen --lang ts \
   --url http://localhost:3000 \
   --env <environment-id> \
-  --token <personal-access-token> \
   --out src/flags.ts
 ```
 
@@ -55,7 +57,7 @@ checkgate typegen --lang ts,dart,rust --input flags.json --out-dir ./generated
 | `--input` | `-i` | Read flags from a local JSON file instead of the API. |
 | `--url` | `-u` | Server base URL (`CHECKGATE_URL`). |
 | `--env` | `-e` | Environment id to read (`CHECKGATE_ENV`). |
-| `--token` | `-t` | Personal access token / SDK key (`CHECKGATE_TOKEN`). |
+| `--token` | `-t` | Access token / SDK key. Prefer `CHECKGATE_TOKEN`: a command-line token is visible in the process list and shell history. |
 | `--timeout` | | Per-request timeout in seconds, default 30 (`CHECKGATE_TIMEOUT`). |
 | `--out` | `-o` | Write to a file (single language); omit to print to stdout. |
 | `--out-dir` | | Write `flags.<ext>` per language (required for multiple languages). |
@@ -118,7 +120,7 @@ jobs:
           CHECKGATE_ENV: ${{ vars.CHECKGATE_ENV }}
           CHECKGATE_TOKEN: ${{ secrets.CHECKGATE_TOKEN }}
         run: >
-          npx --yes @checkgate/cli@0.2.0 typegen --lang ts -o src/flags.ts
+          npx --yes @checkgate/cli@0.3.0 typegen --lang ts -o src/flags.ts
           --check --json > checkgate-typegen.json
       - name: Keep the report
         if: always()
@@ -135,7 +137,7 @@ jobs:
   ("Missing access token"). If you take fork PRs, commit a flags export and check against it
   with `--input flags.json` instead of `--url`.
 - The step's log names the stale files (stderr); the JSON report is the artifact.
-- Pin the CLI version (`@0.2.0` above) so generated output only changes when you bump it.
+- Pin the CLI version (`@0.3.0` above) so generated output only changes when you bump it.
 
 ## JSON result (`--json`)
 
@@ -146,7 +148,7 @@ cannot share stdout.
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "@checkgate/cli", "version": "0.2.1" },
+  "tool": { "name": "@checkgate/cli", "version": "0.3.0" },
   "command": "typegen",
   "mode": "check",
   "status": "out_of_date",
@@ -178,7 +180,7 @@ cannot share stdout.
 | `source.type` | `file` (`location` is the `--input` path) or `server` (`location` is the URL without credentials or query) |
 | `files[].status` | `written`, `unchanged` (identical file left untouched), `up_to_date`, `out_of_date`, `missing` |
 | `findings[].id` | `typegen.out_of_date`, `typegen.missing`, `flags.invalid_default` (also has `flag`) |
-| `error.code` | `usage`, `invalid_input`, `auth`, `not_found`, `network`, `timeout`, `server`, `bad_response`, `io`, `internal`; `error.hint` suggests a fix when there is one |
+| `error.code` | `usage`, `invalid_input`, `auth`, `not_found`, `network`, `timeout`, `server`, `redirect`, `bad_response`, `io`, `internal`; `error.hint` suggests a fix when there is one |
 | `duration_ms` | Wall time. The only field that differs between identical runs |
 
 Tokens never appear in the report, in errors, or in generated files.

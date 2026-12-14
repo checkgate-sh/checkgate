@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { X } from 'lucide-react'
+import { useFocusTrap, useScrollLock } from './ui/useFocusTrap'
 
 /**
- * Right-hand slide-over panel.
+ * Right-hand slide-over panel: `role="dialog"`, `aria-modal`, labelled by its
+ * title; focus moves in, stays inside (Tab wraps), Escape and the backdrop
+ * close it, and focus returns to the control that opened it. Full width on
+ * small screens.
  *
- * Rendered inline (not via a portal) — the app has no stacking contexts that
- * would clip a `fixed` child, and staying in the tree keeps React context
+ * Rendered inline (not via a portal): staying in the tree keeps React context
  * (environment, auth) available to the contents without re-providing it.
  */
 export default function Drawer({
@@ -28,9 +31,9 @@ export default function Drawer({
   readonly width?: string
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
   // Drives the enter transition: the panel mounts translated off-screen, then
-  // flips to `entered` on the next frame so the browser has two distinct
-  // states to animate between.
+  // flips to `entered` on the next frame.
   const [entered, setEntered] = useState(false)
 
   useEffect(() => {
@@ -42,47 +45,19 @@ export default function Drawer({
     return () => cancelAnimationFrame(raf)
   }, [open])
 
-  // Esc closes. Bound to the document so it works regardless of focus position.
-  useEffect(() => {
-    if (!open) return
-    function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        onClose()
-      }
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
-  // Lock background scroll while open, so the page behind doesn't move when
-  // the cursor leaves the panel.
-  useEffect(() => {
-    if (!open) return
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => { document.body.style.overflow = prev }
-  }, [open])
-
-  // Move focus into the panel on open so keyboard and screen-reader users land
-  // inside the dialog rather than back at the top of the page.
-  useEffect(() => {
-    if (!open) return
-    const first = panelRef.current?.querySelector<HTMLElement>(
-      'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
-    )
-    first?.focus()
-  }, [open])
+  useFocusTrap(panelRef, open, onClose)
+  useScrollLock(open)
 
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <button
-        type="button"
-        aria-label="Close panel"
+    // !m-0: a parent with space-y-* would otherwise push the fixed overlay
+    // down by its gap (it rendered 16 px below the top of the flags page).
+    <div className="fixed inset-0 z-50 flex justify-end !m-0">
+      <div
+        aria-hidden="true"
         onClick={onClose}
-        className={`absolute inset-0 bg-black/40 backdrop-blur-sm transition-opacity duration-300 ${
+        className={`absolute inset-0 bg-gray-900/50 transition-opacity duration-200 motion-reduce:transition-none ${
           entered ? 'opacity-100' : 'opacity-0'
         }`}
       />
@@ -91,23 +66,24 @@ export default function Drawer({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
-        className={`relative flex h-full w-full ${width} flex-col bg-gray-50 shadow-2xl transition-transform duration-300 ease-out ${
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className={`relative flex h-full w-full ${width} flex-col bg-gray-50 shadow-2xl outline-none transition-transform duration-200 ease-out motion-reduce:transition-none ${
           entered ? 'translate-x-0' : 'translate-x-full'
         }`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-gray-100 bg-white px-6 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-gray-200 bg-white px-5 py-4 sm:px-6">
           <div className="min-w-0">
-            <h2 className="font-display text-base font-bold tracking-tight text-gray-900">{title}</h2>
-            {subtitle && <div className="mt-0.5 text-xs text-gray-400">{subtitle}</div>}
+            <h2 id={titleId} className="text-base font-semibold text-gray-900">{title}</h2>
+            {subtitle && <div className="mt-0.5 text-sm text-gray-600">{subtitle}</div>}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="-mr-1.5 shrink-0 rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700"
+            className="-mr-1.5 shrink-0 rounded-md p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
             aria-label="Close"
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 

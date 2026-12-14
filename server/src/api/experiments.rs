@@ -1,4 +1,6 @@
+use crate::audit_events::{self as audit, Action};
 use crate::auth::AuthContext;
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -11,6 +13,7 @@ use sqlx::Row;
 use tracing::{error, info};
 
 use super::flags::check_env_access;
+use crate::authz::{self, Permission};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -203,11 +206,11 @@ async fn get_experiment(
 async fn create_experiment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(body): Json<CreateExperimentBody>,
 ) -> Result<Json<Experiment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
     if !is_valid_key(&body.key)
         || !is_valid_key(&body.flag_key)
@@ -217,6 +220,11 @@ async fn create_experiment(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = sqlx::query(&format!(
         "INSERT INTO experiments \
          (environment_id, key, name, description, flag_key, goal_event_key, control_variant) \
@@ -230,7 +238,7 @@ async fn create_experiment(
     .bind(&body.flag_key)
     .bind(&body.goal_event_key)
     .bind(&body.control_variant)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         // Unique violation → duplicate key in this environment.
@@ -244,6 +252,17 @@ async fn create_experiment(
     })?;
 
     let exp = row_to_experiment(&row);
+    audit_experiment(
+        &mut tx,
+        (&jar, &client),
+        Action::ExperimentCreate,
+        (&env_id, &exp.key),
+        serde_json::json!({ "after": exp }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     info!(env_id = %env_id, key = %exp.key, "Experiment created");
     Ok(Json(exp))
 }
@@ -251,11 +270,11 @@ async fn create_experiment(
 async fn patch_experiment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, key)): Path<(String, String)>,
     Json(body): Json<PatchExperimentBody>,
 ) -> Result<Json<Experiment>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
     if let Some(ref g) = body.goal_event_key
         && !is_valid_key(g)
@@ -268,6 +287,25 @@ async fn patch_experiment(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let before = sqlx::query(&format!(
+        "SELECT {SELECT_COLS} FROM experiments \
+         WHERE environment_id = $1::uuid AND key = $2 FOR UPDATE"
+    ))
+    .bind(&env_id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to read experiment");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .map(|r| row_to_experiment(&r))
+    .ok_or(StatusCode::NOT_FOUND)?;
     let row = sqlx::query(&format!(
         "UPDATE experiments SET \
          name            = COALESCE($1, name), \
@@ -285,43 +323,95 @@ async fn patch_experiment(
     .bind(&body.status)
     .bind(&env_id)
     .bind(&key)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "Failed to update experiment");
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let after = row_to_experiment(&row);
+    audit_experiment(
+        &mut tx,
+        (&jar, &client),
+        Action::ExperimentUpdate,
+        (&env_id, &key),
+        serde_json::json!({ "before": before, "after": after }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, key = %key, "Experiment updated");
-    Ok(Json(row_to_experiment(&row)))
+    Ok(Json(after))
 }
 
 async fn delete_experiment(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path((env_id, key)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
-    super::flags::check_env_write_access(&state.db, &jar, &env_id).await?;
+    authz::env_access(&state.db, &jar, &env_id, Permission::ExperimentWrite).await?;
 
-    let result =
-        sqlx::query("DELETE FROM experiments WHERE environment_id = $1::uuid AND key = $2")
-            .bind(&env_id)
-            .bind(&key)
-            .execute(&state.db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to delete experiment");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-
-    if result.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let before = sqlx::query(&format!(
+        "DELETE FROM experiments WHERE environment_id = $1::uuid AND key = $2 \
+         RETURNING {SELECT_COLS}"
+    ))
+    .bind(&env_id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to delete experiment");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .map(|r| row_to_experiment(&r))
+    .ok_or(StatusCode::NOT_FOUND)?;
+    audit_experiment(
+        &mut tx,
+        (&jar, &client),
+        Action::ExperimentDelete,
+        (&env_id, &key),
+        serde_json::json!({ "before": before }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %env_id, key = %key, "Experiment deleted");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The experiment change's audit event (M6), in its transaction.
+async fn audit_experiment(
+    tx: &mut sqlx::PgTransaction<'_>,
+    (jar, client): (&AuthContext, &ClientInfo),
+    action: Action,
+    (env_id, key): (&str, &str),
+    details: serde_json::Value,
+) -> Result<(), StatusCode> {
+    audit::record_env_change(
+        tx,
+        jar,
+        client,
+        action,
+        ("experiment", key.to_string()),
+        details,
+        env_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to write the experiment audit event");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// GET /api/environments/{env_id}/experiments/{key}/results

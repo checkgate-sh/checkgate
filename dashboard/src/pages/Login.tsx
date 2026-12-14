@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { Eye, EyeOff, LogIn, Clock } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
+import { SsoButtons, ssoErrorMessage } from './SingleSignOn'
+import { Button, inputClass, labelClass } from '../components/ui'
 
 export default function Login() {
   const { login } = useAuth()
@@ -9,19 +11,27 @@ export default function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  const [error, setError] = useState('')
+  // A failed single sign-on comes back as /login?sso_error=<code>.
+  const [error, setError] = useState(
+    () => ssoErrorMessage(new URLSearchParams(window.location.search).get('sso_error')) ?? '',
+  )
   const [attemptsRemaining, setAttemptsRemaining] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [workspaceName, setWorkspaceName] = useState('')
+  // Single sign-on required (M2): provider buttons first; the password form
+  // is for emergency administrators.
+  const [ssoRequired, setSsoRequired] = useState(false)
+  const [emergency, setEmergency] = useState(false)
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Fetch workspace name to personalise the page.
   useEffect(() => {
     fetch('/api/auth/workspace', { credentials: 'same-origin' })
-      .then(res => (res.ok ? (res.json() as Promise<{ workspace_name: string }>) : null))
+      .then(res => (res.ok ? (res.json() as Promise<{ workspace_name: string; sso_required?: boolean }>) : null))
       .then(data => {
         if (data?.workspace_name) setWorkspaceName(data.workspace_name)
+        setSsoRequired(Boolean(data?.sso_required))
       })
       .catch(() => {/* non-critical */})
   }, [])
@@ -78,58 +88,50 @@ export default function Login() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50 flex">
-      {/* Left branding panel */}
-      <div className="hidden lg:flex lg:w-5/12 flex-col justify-between p-12 xl:p-20 bg-white border-r border-gray-200">
+    <div className="flex min-h-screen bg-gray-50">
+      {/* Left branding panel (large screens) */}
+      <div className="hidden flex-col justify-between border-r border-gray-200 bg-white p-12 lg:flex lg:w-5/12 xl:p-20">
         <div className="flex items-center gap-3">
-          <div className="bg-white p-1 rounded-xl shadow-sm border border-gray-50 overflow-hidden">
-            <img src="/logo.svg" alt="" className="h-7 w-7 object-contain" />
-          </div>
-          <span className="text-gray-900 font-display font-bold text-2xl tracking-tight">Checkgate</span>
+          <img src="/logo.svg" alt="" className="h-8 w-8 object-contain" />
+          <span className="font-display text-2xl font-bold tracking-tight text-gray-900">Checkgate</span>
         </div>
 
         <div className="max-w-lg">
-          <blockquote className="text-4xl font-display font-bold text-gray-900 leading-[1.1] mb-6 tracking-tight">
-            Ship with confidence. <span className="text-brand-600">Roll back in seconds.</span>
-          </blockquote>
-          <p className="text-gray-500 text-lg font-medium leading-relaxed">
+          <p className="mb-6 font-display text-4xl font-bold leading-[1.1] tracking-tight text-gray-900">
+            Ship with confidence. <span className="text-brand-700">Roll back in seconds.</span>
+          </p>
+          <p className="text-lg leading-relaxed text-gray-600">
             Self-hosted feature flags built for teams that move fast.
           </p>
         </div>
 
-        <div className="flex items-center gap-3 text-gray-400 text-sm font-medium">
-          <span className="px-2 py-1 bg-gray-50 rounded-md border border-gray-100">Apache 2.0 Licensed</span>
-          <span className="w-1 h-1 bg-gray-300 rounded-full" />
-          <span>Checkgate</span>
-        </div>
+        <p className="text-sm text-gray-600">Apache 2.0 licensed · Open source</p>
       </div>
 
       {/* Right form panel */}
-      <div className="flex-1 flex flex-col items-center justify-center p-8 bg-gray-50/50">
+      <main className="flex flex-1 flex-col items-center justify-center p-4 sm:p-8">
         {/* Mobile logo */}
-        <div className="flex items-center gap-3 mb-8 lg:hidden">
-          <div className="bg-white p-1 rounded-xl shadow-sm border border-gray-50 overflow-hidden">
-            <img src="/logo.svg" alt="" className="h-6 w-6 object-contain" />
-          </div>
-          <span className="text-gray-900 font-display font-bold text-xl tracking-tight">Checkgate</span>
+        <div className="mb-8 flex items-center gap-3 lg:hidden">
+          <img src="/logo.svg" alt="" className="h-7 w-7 object-contain" />
+          <span className="font-display text-xl font-bold tracking-tight text-gray-900">Checkgate</span>
         </div>
 
-        <div className="w-full max-w-lg bg-white p-10 rounded-3xl shadow-premium-xl border border-gray-50">
-          <h2 className="text-3xl font-display font-bold text-gray-900 tracking-tight mb-1 text-center sm:text-left">
+        <div className="w-full max-w-lg rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-10">
+          <h1 className="mb-1 text-center font-display text-3xl font-bold tracking-tight text-gray-900 sm:text-left">
             Welcome back
-          </h2>
+          </h1>
           {workspaceName ? (
-            <p className="text-brand-600 text-sm font-semibold mb-1 text-center sm:text-left">{workspaceName}</p>
+            <p className="mb-1 text-center text-sm font-semibold text-brand-700 sm:text-left">{workspaceName}</p>
           ) : null}
-          <p className="text-gray-400 text-sm mb-10 text-center sm:text-left font-medium">Sign in to your control plane.</p>
+          <p className="mb-8 text-center text-sm text-gray-600 sm:text-left">Sign in to your workspace.</p>
 
           {/* Lockout banner */}
           {isLocked && (
-            <div className="mb-5 p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-center gap-3">
-              <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+            <div className="mb-5 flex items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3.5">
+              <Clock className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
               <div>
-                <p className="text-amber-700 text-sm font-semibold">Account temporarily locked</p>
-                <p className="text-amber-600 text-xs mt-0.5">
+                <p role="alert" className="text-sm font-semibold text-amber-950">Account temporarily locked after too many failed attempts.</p>
+                <p className="mt-0.5 text-xs text-amber-950">
                   Try again in <span className="font-bold tabular-nums">{formatLockout(lockoutSeconds)}</span>
                 </p>
               </div>
@@ -138,82 +140,102 @@ export default function Login() {
 
           {/* Error banner */}
           {!isLocked && error && (
-            <div className="mb-5 p-3 rounded-lg bg-red-50 border border-red-200 text-red-600 text-sm">
+            <div role="alert" className="mb-5 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
               <p>{error}</p>
               {attemptsRemaining != null && attemptsRemaining > 0 && (
-                <p className="mt-1 text-xs text-red-500">
+                <p className="mt-1 text-xs text-red-800">
                   {attemptsRemaining} attempt{attemptsRemaining !== 1 ? 's' : ''} remaining before lockout.
                 </p>
               )}
             </div>
           )}
 
-          <form onSubmit={e => void handleSubmit(e)} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1.5">
-                Email address
-              </label>
-              <input
-                type="email"
-                required
-                autoComplete="email"
-                disabled={isLocked}
-                value={email}
-                onChange={e => { setEmail(e.target.value); setError(''); setAttemptsRemaining(null) }}
-                placeholder="jane@acme.com"
-                className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
-              />
+          {ssoRequired && (
+            <div className="mb-2">
+              <p className="mb-3 text-sm text-gray-700">This workspace signs in with your organization&apos;s identity provider.</p>
+              <SsoButtons lead />
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1.5">
-                Password
-              </label>
-              <div className="relative">
+          )}
+          {(!ssoRequired || emergency) && (
+            <form onSubmit={e => void handleSubmit(e)} className="space-y-4">
+              <div>
+                <label htmlFor="login-email" className={labelClass}>
+                  Email address
+                </label>
                 <input
-                  type={showPassword ? 'text' : 'password'}
+                  id="login-email"
+                  type="email"
                   required
-                  autoComplete="current-password"
+                  autoComplete="email"
                   disabled={isLocked}
-                  value={password}
-                  onChange={e => { setPassword(e.target.value); setError(''); setAttemptsRemaining(null) }}
-                  placeholder="Your password"
-                  className="w-full bg-white border border-gray-100 rounded-xl px-4 py-2.5 pr-10 text-gray-900 placeholder-gray-400 text-sm focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 transition-all shadow-premium disabled:opacity-50 disabled:cursor-not-allowed"
+                  value={email}
+                  onChange={e => { setEmail(e.target.value); setError(''); setAttemptsRemaining(null) }}
+                  placeholder="jane@acme.com"
+                  className={`${inputClass} mt-1.5`}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(s => !s)}
-                  disabled={isLocked}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 transition-colors disabled:opacity-50"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
               </div>
-            </div>
 
+              <div>
+                <label htmlFor="login-password" className={labelClass}>
+                  Password
+                </label>
+                <div className="relative mt-1.5">
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    disabled={isLocked}
+                    value={password}
+                    onChange={e => { setPassword(e.target.value); setError(''); setAttemptsRemaining(null) }}
+                    className={`${inputClass} pr-11`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(s => !s)}
+                    disabled={isLocked}
+                    aria-label="Show password"
+                    aria-pressed={showPassword}
+                    title={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-gray-600 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 disabled:opacity-50"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+                  </button>
+                </div>
+              </div>
+
+              <Button
+                type="submit"
+                variant="primary"
+                className="mt-4 h-11 w-full"
+                loading={loading}
+                disabled={isLocked || !email.trim() || !password}
+                icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+              >
+                {loading ? 'Signing in…' : isLocked ? `Locked (${formatLockout(lockoutSeconds)})` : 'Sign in'}
+              </Button>
+            </form>
+          )}
+          {ssoRequired && !emergency && (
             <button
-              type="submit"
-              disabled={loading || isLocked || !email.trim() || !password}
-              className="w-full flex items-center justify-center gap-2 py-3.5 px-4 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all shadow-lg shadow-brand-200 hover:shadow-brand-300 hover:-translate-y-0.5 text-sm mt-4"
+              type="button"
+              onClick={() => setEmergency(true)}
+              className="mt-6 w-full text-center text-sm font-medium text-gray-700 underline-offset-2 hover:text-gray-900 hover:underline"
             >
-              {loading ? (
-                <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-              ) : (
-                <LogIn className="w-4 h-4" />
-              )}
-              {loading ? 'Signing in…' : isLocked ? `Locked (${formatLockout(lockoutSeconds)})` : 'Sign in'}
+              Emergency administrator sign-in
             </button>
-          </form>
+          )}
 
-          <p className="mt-6 text-center text-sm text-gray-500">
+          {!ssoRequired && <SsoButtons />}
+
+          <p className="mt-6 text-center text-sm text-gray-600">
             No account yet?{' '}
-            <Link to="/setup" className="text-brand-600 hover:text-brand-700 font-medium transition-colors">
+            <Link to="/setup" className="font-medium text-brand-700 hover:underline">
               Run setup
             </Link>
           </p>
         </div>
-      </div>
+      </main>
     </div>
   )
 }

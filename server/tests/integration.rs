@@ -1368,8 +1368,10 @@ async fn security_regressions(
         401,
         "server rejects expired encrypted cookies"
     );
+    // M5-3: an administrator comes from an approved grant (test helper).
     let victim = regression_request(&admin,&ctx.base,"POST","/api/users",
-        Some(json!({"name":"Deleted Admin","email":"deleted@acme.test","role":"admin","password":"supersecret1"})),200).await;
+        Some(json!({"name":"Deleted Admin","email":"deleted@acme.test","role":"viewer","password":"supersecret1"})),200).await;
+    common::grant_admin(db_url, victim["id"].as_i64().unwrap()).await;
     let deleted = reqwest::Client::builder()
         .cookie_store(true)
         .default_headers(headers.clone())

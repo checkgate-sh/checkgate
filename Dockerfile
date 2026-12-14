@@ -55,7 +55,7 @@ RUN mkdir -p core/src server/src sdks/nodejs/src sdks/web/src sdks/flutter/dart/
     echo "" > sdks/react-native/src/lib.rs && \
     echo "" > sdks/python/src/lib.rs
 
-RUN cargo build --release -p server 2>/dev/null || true
+RUN cargo build --profile release-server -p server 2>/dev/null || true
 
 COPY core/ core/
 COPY server/ server/
@@ -63,7 +63,7 @@ COPY server/ server/
 # Touch all .rs files so cargo detects the source change and recompiles the server crate.
 # Without this, Docker COPY preserves the original mtime and cargo may skip recompilation.
 RUN find core/src server/src -name "*.rs" | xargs touch && \
-    cargo build --release -p server
+    cargo build --profile release-server -p server
 
 # ---------------------------------------------------------------------------
 # Stage 3 — all-in-one runtime
@@ -83,7 +83,7 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY --from=server-builder /app/target/release/server /usr/local/bin/checkgate-server
+COPY --from=server-builder /app/target/release-server/server /usr/local/bin/checkgate-server
 COPY --from=dashboard-builder /app/server/public ./public
 COPY docker/entrypoint-full.sh /entrypoint.sh
 

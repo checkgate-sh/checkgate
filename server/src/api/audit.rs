@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use tracing::error;
 
 use super::flags::check_env_access;
@@ -49,7 +49,17 @@ async fn list_audit(
     Path(env_id): Path<String>,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Vec<AuditEntry>>, StatusCode> {
-    check_env_access(&state.db, &jar, &env_id).await?;
+    if crate::auth::get_session_claims(&jar).is_some() {
+        crate::authz::env_access(
+            &state.db,
+            &jar,
+            &env_id,
+            crate::authz::Permission::AuditRead,
+        )
+        .await?;
+    } else {
+        check_env_access(&state.db, &jar, &env_id).await?;
+    }
     // Clamped like the flag list: an unbounded `limit` returned the whole
     // audit history (with before/after JSON) in one response, and a negative
     // value reached PostgreSQL as an invalid LIMIT/OFFSET (500).
@@ -105,36 +115,4 @@ async fn list_audit(
         .collect();
 
     Ok(Json(entries))
-}
-
-/// Appends a row to `flag_audit_log`. Errors are logged but never propagated
-/// — the audit write must not cause the primary operation to fail.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn log_audit_event(
-    db: &PgPool,
-    env_id: &str,
-    flag_key: &str,
-    actor_email: Option<&str>,
-    action: &str,
-    before_data: Option<&Value>,
-    after_data: Option<&Value>,
-    metadata: Option<&Value>,
-) {
-    if let Err(e) = sqlx::query(
-        "INSERT INTO flag_audit_log \
-         (environment_id, flag_key, actor_email, action, before_data, after_data, metadata) \
-         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(env_id)
-    .bind(flag_key)
-    .bind(actor_email)
-    .bind(action)
-    .bind(before_data)
-    .bind(after_data)
-    .bind(metadata)
-    .execute(db)
-    .await
-    {
-        error!(error = %e, "Failed to write audit log entry");
-    }
 }

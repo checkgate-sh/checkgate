@@ -14,6 +14,7 @@
 
 pub mod chaos;
 pub mod cluster;
+pub mod routes;
 pub mod sdk;
 
 use serde_json::{Value, json};
@@ -21,10 +22,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// `extra_env` key choosing the server binary for one process (see `command`).
+pub const SERVER_BIN: &str = "__CHECKGATE_SERVER_BIN";
 pub const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
 pub const ADMIN_EMAIL: &str = "admin@acme.test";
 pub const ADMIN_PASSWORD: &str = "supersecret1";
-const SESSION_SECRET: &str = "test-secret-0123456789-0123456789-0123456789-0123456789";
+pub const SESSION_SECRET: &str = "test-secret-0123456789-0123456789-0123456789-0123456789";
 
 pub struct TestEnv {
     pub admin_db_url: String,
@@ -392,9 +395,16 @@ fn command(
         .open(dir.join("server.log"))
         .unwrap();
     // CHECKGATE_TEST_SERVER_BIN runs the suites against another build, e.g.
-    // a baseline binary when reproducing a failure an older commit had.
-    let bin = std::env::var("CHECKGATE_TEST_SERVER_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_server").to_string());
+    // a baseline binary when reproducing a failure an older commit had. A
+    // test that runs two versions against one database (upgrade, rollback)
+    // picks the binary per process with the `SERVER_BIN` key of `extra_env`,
+    // which is not passed to the process.
+    let bin = extra_env
+        .iter()
+        .find(|(k, _)| *k == SERVER_BIN)
+        .and_then(|(_, v)| v.map(str::to_string))
+        .or_else(|| std::env::var("CHECKGATE_TEST_SERVER_BIN").ok())
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_server").to_string());
     let mut cmd = Command::new(bin);
     cmd.env("DATABASE_URL", db_url)
         .env("REDIS_URL", redis_url)
@@ -410,7 +420,7 @@ fn command(
         .current_dir(dir)
         .stdout(Stdio::from(log))
         .stderr(Stdio::inherit());
-    for (key, value) in extra_env {
+    for (key, value) in extra_env.iter().filter(|(k, _)| *k != SERVER_BIN) {
         match value {
             // The harness reads the `server` target's startup lines (see
             // `wait_listening`), whatever level a test chooses.
@@ -546,4 +556,82 @@ pub async fn login(server: &Server, email: &str, password: &str) -> reqwest::Cli
     )
     .await;
     client
+}
+
+/// Makes `user_id` a workspace administrator directly in the database, as
+/// an approved two-person grant does (v0.3.0 M5-3: the database refuses the
+/// write otherwise), and dates its tenure two days back so it can approve
+/// requests made now. Tests of the approval flow itself use the API.
+pub async fn grant_admin(db_url: &str, user_id: i64) {
+    grant_admin_with(db_url, user_id, true).await;
+}
+
+/// [`grant_admin`]; with `tenured` false the account is an administrator
+/// from now (it cannot approve requests made in the next day).
+pub async fn grant_admin_with(db_url: &str, user_id: i64, tenured: bool) {
+    let db = sqlx::PgPool::connect(db_url).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('checkgate.admin_grant', 'approved', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE users SET privileged_since = NOW() - interval '2 days' WHERE id = $1 AND $2",
+    )
+    .bind(user_id)
+    .bind(tenured)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    db.close().await;
+}
+
+/// The real v0.2.1 server binary for upgrade / rollback tests
+/// (`CHECKGATE_BASELINE_SERVER_BIN`). Without it a test skips, unless
+/// `CHECKGATE_REQUIRE_BASELINE` is set (CI sets both): then a missing or
+/// wrong path fails instead of passing silently.
+pub fn baseline_server_bin() -> Option<String> {
+    match std::env::var("CHECKGATE_BASELINE_SERVER_BIN") {
+        Ok(bin) if !bin.trim().is_empty() => {
+            assert!(
+                std::path::Path::new(&bin).is_file(),
+                "CHECKGATE_BASELINE_SERVER_BIN={bin} is not a file"
+            );
+            Some(bin)
+        }
+        _ => {
+            assert!(
+                std::env::var("CHECKGATE_REQUIRE_BASELINE").is_err(),
+                "CHECKGATE_REQUIRE_BASELINE is set but CHECKGATE_BASELINE_SERVER_BIN is not"
+            );
+            eprintln!("SKIP: set CHECKGATE_BASELINE_SERVER_BIN to the v0.2.1 server binary");
+            None
+        }
+    }
+}
+
+/// How many migrations of the 0.3.0 line (version 20261211000031 and later)
+/// this source tree has: tests compare with this instead of a hard-coded
+/// count, so a new migration never breaks them.
+pub fn v030_migration_count() -> i64 {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let count = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            n.ends_with(".sql")
+                && n.split('_')
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_some_and(|v| v >= 20_261_211_000_031)
+        })
+        .count();
+    i64::try_from(count).unwrap()
 }

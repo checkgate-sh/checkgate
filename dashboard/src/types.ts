@@ -235,6 +235,8 @@ export type UserRole = 'admin' | 'editor' | 'viewer'
 
 export interface User {
   id: string
+  /** The numeric account id, when the server reports it (v0.3.0 M7). */
+  accountId?: number
   email: string
   name: string
   role: UserRole
@@ -248,6 +250,8 @@ export interface Project {
   environment_count?: number
   member_count?: number
   created_at: string
+  /** The signed-in person's project permissions here (v0.3.0). */
+  permissions?: string[]
 }
 
 export interface ProjectMember {

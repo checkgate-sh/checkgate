@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -23,7 +25,14 @@ import (
 // undo each other: each proposes its own spec and, in environments that apply
 // changes at once, overwrites the other's on every resync. Exactly one of them
 // manages the flag — the oldest by creation time, then by namespace and name,
-// so every replica and every restart picks the same one. The others report a
+// so every replica and every restart picks the same one — among those that can
+// manage it (canManage): an object the operator refuses (its token Secret is
+// in another namespace, unlabelled, missing or empty, or its server is not
+// allowed) or whose token Checkgate rejected (Ready reason CredentialRejected)
+// never outranks the others, so nobody can hold a flag with an older object
+// that cannot write it (#112). Each object counts itself as a candidate, so
+// one that cannot manage keeps failing on its own instead of deferring to a
+// peer that defers back. The others report a
 // Conflict condition (and Ready=False, reason Conflict) naming the manager,
 // withdraw any change request of their own, and make no other change in
 // Checkgate, including on deletion. When the manager is deleted or
@@ -79,8 +88,8 @@ func precedes(a, b *flagsv1alpha1.FeatureFlag) bool {
 
 // managerOf returns the FeatureFlag that manages ff's flag when that is not
 // ff itself (nil when ff manages it), and how many other FeatureFlags for the
-// flag can take it over when ff goes: not being deleted, and allowed to use
-// their token Secret (a refused one never manages anything). Objects
+// flag can take it over when ff goes: not being deleted, and able to manage
+// (canManage). Only peers that can manage are compared with ff. Objects
 // being deleted still count as manager until their finalizer is removed: they
 // may still be cleaning up.
 func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1.FeatureFlag) (*flagsv1alpha1.FeatureFlag, int, error) {
@@ -94,7 +103,14 @@ func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1
 		if sameObject(p, ff) {
 			continue
 		}
-		if p.DeletionTimestamp.IsZero() && r.secretAllowed(p) {
+		ok, err := r.canManage(ctx, p)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			continue
+		}
+		if p.DeletionTimestamp.IsZero() {
 			live++
 		}
 		if precedes(p, manager) {
@@ -105,6 +121,36 @@ func (r *FeatureFlagReconciler) managerOf(ctx context.Context, ff *flagsv1alpha1
 		return nil, live, nil
 	}
 	return manager.DeepCopy(), live, nil
+}
+
+// canManage reports whether p could manage its flag: the operator would use
+// its token (preflight, and a labelled, non-empty token Secret in the cache),
+// and Checkgate has not rejected that token for p's current spec. An error is
+// returned only when that cannot be determined (not for a missing Secret).
+func (r *FeatureFlagReconciler) canManage(ctx context.Context, p *flagsv1alpha1.FeatureFlag) (bool, error) {
+	if r.preflight(p) != nil || isCredentialRejected(p) {
+		return false, nil
+	}
+	if _, err := r.readToken(ctx, p); err != nil {
+		var ref *refusal
+		// Only a definite answer rules a peer out: refused, missing,
+		// forbidden or empty. Anything else (a cache that has not started, a
+		// cancelled context) is retried rather than taken as "cannot manage",
+		// which would briefly hand the flag to another object (M8 review L4).
+		if errors.As(err, &ref) || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || errors.Is(err, errNoTokenKey) {
+			return false, nil
+		}
+		return false, fmt.Errorf("checking whether FeatureFlag %s/%s can manage the flag: %w", p.Namespace, p.Name, err)
+	}
+	return true, nil
+}
+
+// isCredentialRejected reports whether Checkgate rejected p's token for its
+// current spec generation (Ready reason CredentialRejected).
+func isCredentialRejected(p *flagsv1alpha1.FeatureFlag) bool {
+	c := meta.FindStatusCondition(p.Status.Conditions, "Ready")
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == reasonCredentialRejected &&
+		c.ObservedGeneration == p.Generation
 }
 
 // peersOf maps a FeatureFlag event to the other FeatureFlags managing the

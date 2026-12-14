@@ -50,6 +50,8 @@ interface AuthContextValue {
 // ---------------------------------------------------------------------------
 
 interface AuthResponse {
+  /** The account id (servers from v0.3.0 M7). */
+  user_id?: number
   email: string
   name: string
   role: string
@@ -64,6 +66,7 @@ function parseSession(body: AuthResponse): Session {
     name: body.name,
     role: body.role as User['role'],
     createdAt: '',
+    accountId: body.user_id,
   }
   return { user, workspaceName: body.workspace_name }
 }
@@ -141,6 +144,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (res.status === 401) {
         const body = await res.json() as { error: string; attempts_remaining?: number }
         return { ok: false, error: body.error, attemptsRemaining: body.attempts_remaining }
+      }
+      if (res.status === 403) {
+        // A disabled account (only said after a correct password).
+        const body = await res.json().catch(() => ({})) as { error?: string }
+        return { ok: false, error: body.error ?? 'This account cannot sign in.' }
       }
       if (!res.ok) {
         return { ok: false, error: `Server error (${res.status}). Please try again.` }

@@ -19,8 +19,8 @@ doctest = false
 # abi3-py311: one wheel per platform for CPython 3.11 and every later 3.x.
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 serde = "1.0"
-serde_json = "1.0"
-checkgate-core = { version = "0.2.1", path = "../../core" }
+serde_json = "1.0.157"
+checkgate-core = { version = "0.3.0", path = "../../core" }
 
 [lints]
 workspace = true

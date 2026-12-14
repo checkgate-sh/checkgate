@@ -1,64 +1,73 @@
 import { useEffect, useState, useCallback } from 'react'
-import {
-  FlaskConical, Plus, Trash2, ChevronDown, ChevronRight,
-  Trophy, Play, Pause, CheckCircle2, X,
-} from 'lucide-react'
+import { FlaskConical, Plus, Trash2, ChevronDown, ChevronRight, Trophy, Play, Pause, CheckCircle2 } from 'lucide-react'
 import { api, experimentsApi, eventsApi } from '../api'
-import type {
-  Experiment, ExperimentResults, ExperimentStatus, EventKeyInfo, Flag, VariantResult,
-} from '../types'
+import type { Experiment, ExperimentResults, ExperimentStatus, EventKeyInfo, Flag, VariantResult } from '../types'
 import { useEnvironment } from '../context/EnvironmentContext'
-import { useAuth } from '../context/AuthContext'
+import { P, useCan } from '../permissions'
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  EmptyState,
+  ErrorBanner,
+  Field,
+  IconButton,
+  Loading,
+  Notice,
+  PageHeader,
+  Table,
+  Td,
+  Th,
+  formatCount,
+  inputClass,
+  selectClass,
+  useConfirm,
+  useToast,
+  type Tone,
+} from '../components/ui'
 
 function pct(x: number) {
   return `${(x * 100).toFixed(2)}%`
 }
 
-function StatusBadge({ status }: { status: ExperimentStatus }) {
-  const map: Record<ExperimentStatus, string> = {
-    running: 'bg-brand-50 text-brand-700 ring-brand-200',
-    paused: 'bg-amber-50 text-amber-700 ring-amber-200',
-    completed: 'bg-gray-100 text-gray-500 ring-gray-200',
-  }
-  return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ring-1 ${map[status]}`}>
-      {status}
-    </span>
-  )
+const STATUS: Record<ExperimentStatus, { label: string; tone: Tone }> = {
+  running: { label: 'Running', tone: 'success' },
+  paused: { label: 'Paused', tone: 'warning' },
+  completed: { label: 'Completed', tone: 'neutral' },
 }
 
 // ---------------------------------------------------------------------------
 // Results panel
 // ---------------------------------------------------------------------------
 
-function UpliftCell({ r }: { r: VariantResult }) {
-  if (r.is_control) return <span className="text-gray-400 text-xs">baseline</span>
-  if (r.uplift == null) return <span className="text-gray-300">—</span>
+function UpliftCell({ r }: { readonly r: VariantResult }) {
+  if (r.is_control) return <span className="text-gray-600">Baseline</span>
+  if (r.uplift == null) return <span className="text-gray-600">—</span>
   const positive = r.uplift >= 0
   return (
-    <span className={`font-bold tabular-nums ${positive ? 'text-brand-600' : 'text-rose-600'}`}>
-      {positive ? '+' : ''}{(r.uplift * 100).toFixed(1)}%
+    <span className={`font-semibold tabular-nums ${positive ? 'text-green-800' : 'text-red-700'}`}>
+      {positive ? '+' : ''}
+      {(r.uplift * 100).toFixed(1)}%
     </span>
   )
 }
 
-function SignificanceCell({ r }: { r: VariantResult }) {
-  if (r.is_control || r.p_value == null) return <span className="text-gray-300">—</span>
+function SignificanceCell({ r }: { readonly r: VariantResult }) {
+  if (r.is_control || r.p_value == null) return <span className="text-gray-600">—</span>
   return (
-    <div className="flex items-center gap-2">
-      <span className="text-xs text-gray-500 tabular-nums">p={r.p_value < 0.001 ? '<0.001' : r.p_value.toFixed(3)}</span>
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-xs tabular-nums text-gray-600">p = {r.p_value < 0.001 ? '<0.001' : r.p_value.toFixed(3)}</span>
       {r.significant ? (
-        <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-brand-700">
-          <CheckCircle2 className="w-3 h-3" /> Sig.
-        </span>
+        <Badge tone="success" icon={<CheckCircle2 />}>Significant</Badge>
       ) : (
-        <span className="text-[10px] font-bold uppercase tracking-wide text-gray-400">Not sig.</span>
+        <Badge>Not significant</Badge>
       )}
     </div>
   )
 }
 
-function ResultsPanel({ results }: { results: ExperimentResults }) {
+function ResultsPanel({ results }: { readonly results: ExperimentResults }) {
   const maxRate = Math.max(...results.variants.map(v => v.conversion_rate), 0.0001)
   // A "winner" is the best non-control variant that is statistically significant.
   const winner = results.variants
@@ -67,86 +76,82 @@ function ResultsPanel({ results }: { results: ExperimentResults }) {
 
   if (results.total_exposed === 0) {
     return (
-      <div className="px-6 py-8 text-center text-sm text-gray-400">
-        No exposed users yet. Once the flag <span className="font-mono text-gray-500">{results.experiment.flag_key}</span> is
-        evaluated and the goal <span className="font-mono text-gray-500">{results.experiment.goal_event_key}</span> is tracked,
-        results appear here.
-      </div>
+      <p className="px-5 py-8 text-center text-sm text-gray-600">
+        No one has been exposed yet. Results appear once the flag{' '}
+        <span className="font-mono text-gray-800">{results.experiment.flag_key}</span> is evaluated and the goal event{' '}
+        <span className="font-mono text-gray-800">{results.experiment.goal_event_key}</span> is tracked.
+      </p>
     )
   }
 
   return (
-    <div className="px-6 py-5 space-y-4">
-      <div className="flex flex-wrap gap-6 text-sm">
+    <div className="space-y-4 px-5 py-5">
+      <dl className="flex flex-wrap items-start gap-6 text-sm">
         <div>
-          <span className="text-gray-400 text-xs uppercase tracking-wider font-bold">Exposed</span>
-          <p className="font-display font-bold text-gray-900 text-lg leading-tight">{results.total_exposed.toLocaleString()}</p>
+          <dt className="text-xs font-medium text-gray-600">Exposed</dt>
+          <dd className="font-display text-lg font-semibold text-gray-900">{formatCount(results.total_exposed)}</dd>
         </div>
         <div>
-          <span className="text-gray-400 text-xs uppercase tracking-wider font-bold">Converted</span>
-          <p className="font-display font-bold text-gray-900 text-lg leading-tight">{results.total_converted.toLocaleString()}</p>
+          <dt className="text-xs font-medium text-gray-600">Converted</dt>
+          <dd className="font-display text-lg font-semibold text-gray-900">{formatCount(results.total_converted)}</dd>
         </div>
         <div>
-          <span className="text-gray-400 text-xs uppercase tracking-wider font-bold">Control</span>
-          <p className="font-mono font-semibold text-gray-700 text-sm leading-tight mt-1">{results.control_variant ?? '—'}</p>
+          <dt className="text-xs font-medium text-gray-600">Control</dt>
+          <dd className="mt-1 font-mono text-sm font-semibold text-gray-800">{results.control_variant ?? '—'}</dd>
         </div>
         {winner && (
-          <div className="flex items-center gap-2 ml-auto px-3 py-1.5 bg-brand-50 rounded-xl ring-1 ring-brand-100">
-            <Trophy className="w-4 h-4 text-brand-600" />
-            <span className="text-sm font-semibold text-brand-700">
+          <div className="ml-auto flex items-center gap-2 rounded-lg bg-brand-50 px-3 py-1.5 ring-1 ring-brand-200">
+            <Trophy className="h-4 w-4 text-brand-700" aria-hidden="true" />
+            <span className="text-sm font-semibold text-brand-800">
               Winner: <span className="font-mono">{winner.variant}</span>
             </span>
           </div>
         )}
-      </div>
+      </dl>
 
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="border-b border-gray-50 bg-gray-50/50">
-              <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Variant</th>
-              <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Conversion rate</th>
-              <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest hidden sm:table-cell">Converted / Exposed</th>
-              <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Uplift</th>
-              <th className="text-left px-4 py-3 text-gray-400 font-bold text-[10px] uppercase tracking-widest">Significance</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-50/50">
-            {results.variants.map(v => (
-              <tr key={v.variant} className="hover:bg-brand-50/20">
-                <td className="px-4 py-3">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-semibold text-gray-800">{v.variant}</span>
-                    {v.is_control && (
-                      <span className="text-[9px] font-bold uppercase tracking-wide text-gray-400 bg-gray-100 px-1.5 py-0.5 rounded">control</span>
-                    )}
-                  </div>
-                </td>
-                <td className="px-4 py-3">
-                  <div className="flex items-center gap-3">
-                    <span className="font-bold text-gray-900 tabular-nums w-16">{pct(v.conversion_rate)}</span>
-                    <div className="flex-1 max-w-[140px] h-2 bg-gray-100 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${v.is_control ? 'bg-gray-400' : 'bg-brand-500'}`}
-                        style={{ width: `${(v.conversion_rate / maxRate) * 100}%` }}
-                      />
-                    </div>
-                  </div>
-                </td>
-                <td className="px-4 py-3 hidden sm:table-cell text-gray-500 tabular-nums">
-                  {v.converted.toLocaleString()} / {v.exposed.toLocaleString()}
-                </td>
-                <td className="px-4 py-3"><UpliftCell r={v} /></td>
-                <td className="px-4 py-3"><SignificanceCell r={v} /></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="text-[11px] text-gray-400">
-        Each user enters the experiment at their first exposure to the flag and is bucketed into the variant they saw
-        then; they count as converted only if they fired the goal event at or after that exposure. Significance is a
-        two-proportion z-test vs. the control (95%).
+      <Table
+        caption={`Results by variant for ${results.experiment.name}`}
+        head={
+          <>
+            <Th>Variant</Th>
+            <Th>Conversion rate</Th>
+            <Th className="hidden sm:table-cell">Converted / exposed</Th>
+            <Th>Uplift</Th>
+            <Th>Significance</Th>
+          </>
+        }
+      >
+        {results.variants.map(v => (
+          <tr key={v.variant}>
+            <Td>
+              <div className="flex items-center gap-2">
+                <span className="font-mono font-semibold text-gray-800">{v.variant}</span>
+                {v.is_control && <Badge>Control</Badge>}
+              </div>
+            </Td>
+            <Td>
+              <div className="flex items-center gap-3">
+                <span className="w-16 font-semibold tabular-nums text-gray-900">{pct(v.conversion_rate)}</span>
+                <div className="h-2 max-w-[140px] flex-1 overflow-hidden rounded-full bg-gray-100" aria-hidden="true">
+                  <div
+                    className={`h-full rounded-full ${v.is_control ? 'bg-gray-500' : 'bg-brand-600'}`}
+                    style={{ width: `${(v.conversion_rate / maxRate) * 100}%` }}
+                  />
+                </div>
+              </div>
+            </Td>
+            <Td className="hidden tabular-nums text-gray-600 sm:table-cell">
+              {formatCount(v.converted)} / {formatCount(v.exposed)}
+            </Td>
+            <Td><UpliftCell r={v} /></Td>
+            <Td><SignificanceCell r={v} /></Td>
+          </tr>
+        ))}
+      </Table>
+      <p className="text-xs text-gray-600">
+        Each user enters the experiment at their first exposure to the flag and is counted in the variant they saw then;
+        they count as converted only if they sent the goal event at or after that exposure. Significance is a
+        two-proportion z-test against the control (95%).
       </p>
     </div>
   )
@@ -156,25 +161,45 @@ function ResultsPanel({ results }: { results: ExperimentResults }) {
 // Create form
 // ---------------------------------------------------------------------------
 
-function CreateForm({
-  flags, eventKeys, onCreate, onCancel,
+type CreateData = Parameters<typeof experimentsApi.create>[1]
+
+function CreateDialog({
+  envId,
+  onCreate,
+  onClose,
 }: {
-  flags: Flag[]
-  eventKeys: EventKeyInfo[]
-  onCreate: (data: {
-    key: string; name: string; description?: string
-    flag_key: string; goal_event_key: string; control_variant?: string | null
-  }) => Promise<void>
-  onCancel: () => void
+  readonly envId: string
+  readonly onCreate: (data: CreateData) => Promise<void>
+  readonly onClose: () => void
 }) {
+  const [flags, setFlags] = useState<Flag[] | null>(null)
+  const [eventKeys, setEventKeys] = useState<EventKeyInfo[]>([])
   const [name, setName] = useState('')
   const [key, setKey] = useState('')
-  const [flagKey, setFlagKey] = useState(flags[0]?.key ?? '')
+  const [flagKey, setFlagKey] = useState('')
   const [goal, setGoal] = useState('')
   const [control, setControl] = useState('')
   const [description, setDescription] = useState('')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+
+  // The flag list and event names are only needed here, so they are read
+  // when the form opens rather than on every visit to the page.
+  useEffect(() => {
+    let cancelled = false
+    void Promise.all([
+      api.listFlags(envId).catch(() => [] as Flag[]),
+      eventsApi.keys(envId).catch(() => [] as EventKeyInfo[]),
+    ]).then(([f, k]) => {
+      if (cancelled) return
+      setFlags(f)
+      setEventKeys(k)
+      setFlagKey(prev => prev || f[0]?.key || '')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [envId])
 
   // Suggest a key derived from the name until the user edits it themselves.
   const [keyTouched, setKeyTouched] = useState(false)
@@ -187,7 +212,7 @@ function CreateForm({
     e.preventDefault()
     setErr(null)
     if (!name.trim() || !key.trim() || !flagKey || !goal.trim()) {
-      setErr('Name, key, flag, and goal event are required.')
+      setErr('Name, key, flag and goal event are required.')
       return
     }
     setSaving(true)
@@ -201,67 +226,87 @@ function CreateForm({
         control_variant: control.trim() || null,
       })
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : 'Failed to create experiment')
+      setErr(e2 instanceof Error ? e2.message : 'The experiment could not be created.')
     } finally {
       setSaving(false)
     }
   }
 
-  const inputCls = 'w-full px-3 py-2 rounded-xl border border-gray-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-brand-200'
-  const labelCls = 'block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1'
-
   return (
-    <form onSubmit={submit} className="premium-card bg-white p-6 space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="font-display font-bold text-gray-900">New experiment</h2>
-        <button type="button" onClick={onCancel} className="text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
-      </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label className={labelCls}>Name</label>
-          <input className={inputCls} value={name} onChange={e => updateName(e.target.value)} placeholder="Checkout button color" />
+    <Dialog
+      open
+      size="lg"
+      onClose={onClose}
+      dismissible={!saving}
+      title="New experiment"
+      description="Compare a flag's variants against a goal event, such as a completed checkout."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button type="submit" form="experiment-form" variant="primary" loading={saving}>Create experiment</Button>
+        </>
+      }
+    >
+      <form id="experiment-form" onSubmit={e => void submit(e)} className="space-y-4">
+        <ErrorBanner message={err} />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field label="Name">
+            {p => <input {...p} className={inputClass} value={name} onChange={e => updateName(e.target.value)} placeholder="Checkout button color" />}
+          </Field>
+          <Field label="Key">
+            {p => (
+              <input
+                {...p}
+                className={`${inputClass} font-mono`}
+                value={key}
+                onChange={e => {
+                  setKeyTouched(true)
+                  setKey(e.target.value)
+                }}
+                placeholder="checkout-button-color"
+              />
+            )}
+          </Field>
+          <Field label="Flag" hint="The variants of this flag are compared.">
+            {p =>
+              flags === null ? (
+                <select {...p} className={selectClass} disabled>
+                  <option>Loading flags…</option>
+                </select>
+              ) : (
+                <select {...p} className={`${selectClass} font-mono`} value={flagKey} onChange={e => setFlagKey(e.target.value)}>
+                  {flags.length === 0 && <option value="">No flags in this environment</option>}
+                  {flags.map(f => <option key={f.key} value={f.key}>{f.key}</option>)}
+                </select>
+              )
+            }
+          </Field>
+          <Field label="Goal event" hint="The event your app sends when someone converts.">
+            {p => (
+              <>
+                <input
+                  {...p}
+                  className={`${inputClass} font-mono`}
+                  value={goal}
+                  onChange={e => setGoal(e.target.value)}
+                  placeholder="checkout_complete"
+                  list="event-keys"
+                />
+                <datalist id="event-keys">
+                  {eventKeys.map(k => <option key={k.event_key} value={k.event_key} />)}
+                </datalist>
+              </>
+            )}
+          </Field>
+          <Field label="Control variant" optional hint="Leave empty to use the variant most people saw.">
+            {p => <input {...p} className={`${inputClass} font-mono`} value={control} onChange={e => setControl(e.target.value)} />}
+          </Field>
+          <Field label="Description" optional>
+            {p => <input {...p} className={inputClass} value={description} onChange={e => setDescription(e.target.value)} placeholder="What are we testing?" />}
+          </Field>
         </div>
-        <div>
-          <label className={labelCls}>Key</label>
-          <input className={`${inputCls} font-mono`} value={key} onChange={e => { setKeyTouched(true); setKey(e.target.value) }} placeholder="checkout-button-color" />
-        </div>
-        <div>
-          <label className={labelCls}>Flag (variant source)</label>
-          <select className={`${inputCls} font-mono`} value={flagKey} onChange={e => setFlagKey(e.target.value)}>
-            {flags.length === 0 && <option value="">No flags</option>}
-            {flags.map(f => <option key={f.key} value={f.key}>{f.key}</option>)}
-          </select>
-        </div>
-        <div>
-          <label className={labelCls}>Goal event</label>
-          <input
-            className={`${inputCls} font-mono`}
-            value={goal}
-            onChange={e => setGoal(e.target.value)}
-            placeholder="checkout_complete"
-            list="event-keys"
-          />
-          <datalist id="event-keys">
-            {eventKeys.map(k => <option key={k.event_key} value={k.event_key} />)}
-          </datalist>
-        </div>
-        <div>
-          <label className={labelCls}>Control variant <span className="text-gray-300 normal-case">(optional)</span></label>
-          <input className={`${inputCls} font-mono`} value={control} onChange={e => setControl(e.target.value)} placeholder="auto (highest exposure)" />
-        </div>
-        <div>
-          <label className={labelCls}>Description <span className="text-gray-300 normal-case">(optional)</span></label>
-          <input className={inputCls} value={description} onChange={e => setDescription(e.target.value)} placeholder="What are we testing?" />
-        </div>
-      </div>
-      {err && <p className="text-sm text-rose-600">{err}</p>}
-      <div className="flex justify-end gap-2">
-        <button type="button" onClick={onCancel} className="px-4 py-2 rounded-xl text-sm font-semibold text-gray-500 hover:bg-gray-50">Cancel</button>
-        <button type="submit" disabled={saving} className="px-4 py-2 rounded-xl text-sm font-semibold bg-brand-600 text-white hover:bg-brand-700 disabled:opacity-50">
-          {saving ? 'Creating…' : 'Create experiment'}
-        </button>
-      </div>
-    </form>
+      </form>
+    </Dialog>
   )
 }
 
@@ -269,156 +314,216 @@ function CreateForm({
 // Page
 // ---------------------------------------------------------------------------
 
+type ResultState = ExperimentResults | { error: string }
+
 export default function Experiments() {
   const { activeEnv } = useEnvironment()
-  const { session } = useAuth()
-  const canEdit = session?.user.role === 'admin' || session?.user.role === 'editor'
+  const can = useCan()
+  const confirm = useConfirm()
+  const toast = useToast()
+  const canEdit = can(P.experimentWrite)
+  const envId = activeEnv?.id
 
   const [experiments, setExperiments] = useState<Experiment[]>([])
-  const [flags, setFlags] = useState<Flag[]>([])
-  const [eventKeys, setEventKeys] = useState<EventKeyInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
 
   const [expanded, setExpanded] = useState<string | null>(null)
-  const [resultsByKey, setResultsByKey] = useState<Record<string, ExperimentResults>>({})
+  const [resultsByKey, setResultsByKey] = useState<Record<string, ResultState>>({})
 
   const load = useCallback(async () => {
-    if (!activeEnv) return
+    if (!envId) return
+    setError(null)
     try {
-      setError(null)
-      const [exps, flagList, evKeys] = await Promise.all([
-        experimentsApi.list(activeEnv.id),
-        api.listFlags(activeEnv.id).catch(() => [] as Flag[]),
-        eventsApi.keys(activeEnv.id).catch(() => [] as EventKeyInfo[]),
-      ])
-      setExperiments(exps)
-      setFlags(flagList)
-      setEventKeys(evKeys)
+      setExperiments(await experimentsApi.list(envId))
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load experiments')
+      setError(e instanceof Error ? e.message : 'The experiments could not be loaded.')
     } finally {
       setLoading(false)
     }
-  }, [activeEnv])
+  }, [envId])
 
   useEffect(() => { void load() }, [load])
 
-  const toggle = useCallback(async (key: string) => {
-    if (expanded === key) { setExpanded(null); return }
-    setExpanded(key)
-    if (!resultsByKey[key] && activeEnv) {
-      try {
-        const r = await experimentsApi.results(activeEnv.id, key)
-        setResultsByKey(prev => ({ ...prev, [key]: r }))
-      } catch { /* surfaced inline as "no results" */ }
+  async function loadResults(key: string) {
+    if (!envId) return
+    try {
+      const r = await experimentsApi.results(envId, key)
+      setResultsByKey(prev => ({ ...prev, [key]: r }))
+    } catch (e) {
+      setResultsByKey(prev => ({ ...prev, [key]: { error: e instanceof Error ? e.message : 'The results could not be loaded.' } }))
     }
-  }, [expanded, resultsByKey, activeEnv])
+  }
 
-  async function create(data: Parameters<typeof experimentsApi.create>[1]) {
-    if (!activeEnv) return
-    await experimentsApi.create(activeEnv.id, data)
+  function toggle(key: string) {
+    if (expanded === key) {
+      setExpanded(null)
+      return
+    }
+    setExpanded(key)
+    if (!resultsByKey[key] || 'error' in resultsByKey[key]) {
+      setResultsByKey(prev => {
+        const n = { ...prev }
+        delete n[key]
+        return n
+      })
+      void loadResults(key)
+    }
+  }
+
+  async function create(data: CreateData) {
+    if (!envId) return
+    await experimentsApi.create(envId, data)
     setCreating(false)
+    toast.success(`Experiment ${data.name} created.`)
     await load()
   }
 
   async function setStatus(exp: Experiment, status: ExperimentStatus) {
-    if (!activeEnv) return
-    await experimentsApi.patch(activeEnv.id, exp.key, { status })
-    await load()
+    if (!envId) return
+    setBusyKey(exp.key)
+    try {
+      await experimentsApi.patch(envId, exp.key, { status })
+      toast.success(`${exp.name} is now ${STATUS[status].label.toLowerCase()}.`)
+      await load()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'The experiment could not be updated.')
+    } finally {
+      setBusyKey(null)
+    }
   }
 
   async function remove(exp: Experiment) {
-    if (!activeEnv) return
-    if (!window.confirm(`Delete experiment "${exp.name}"? This does not touch the flag or its data.`)) return
-    await experimentsApi.delete(activeEnv.id, exp.key)
-    setResultsByKey(prev => { const n = { ...prev }; delete n[exp.key]; return n })
-    await load()
+    if (!envId) return
+    const ok = await confirm({
+      title: `Delete experiment ${exp.name}?`,
+      message: 'The flag and the events it collected are not touched. Only this experiment and its results view are removed.',
+      confirmLabel: 'Delete experiment',
+      tone: 'danger',
+    })
+    if (!ok) return
+    setBusyKey(exp.key)
+    try {
+      await experimentsApi.delete(envId, exp.key)
+      setResultsByKey(prev => {
+        const n = { ...prev }
+        delete n[exp.key]
+        return n
+      })
+      toast.success(`Experiment ${exp.name} deleted.`)
+      await load()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'The experiment could not be deleted.')
+    } finally {
+      setBusyKey(null)
+    }
   }
 
-  return (
-    <div className="w-full space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-display font-bold text-gray-900">Experiments</h1>
-          <p className="text-sm text-gray-400 mt-0.5">A/B test flag variants against a conversion goal.</p>
-        </div>
-        {canEdit && !creating && (
-          <button
-            onClick={() => setCreating(true)}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-brand-600 text-white hover:bg-brand-700"
-          >
-            <Plus className="w-4 h-4" /> New experiment
-          </button>
-        )}
-      </div>
+  const newButton = canEdit ? (
+    <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden="true" />} onClick={() => setCreating(true)}>
+      New experiment
+    </Button>
+  ) : undefined
 
-      {creating && (
-        <CreateForm flags={flags} eventKeys={eventKeys} onCreate={create} onCancel={() => setCreating(false)} />
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Experiments"
+        icon={FlaskConical}
+        description="A/B test a flag's variants against a conversion goal."
+        actions={newButton}
+      />
+
+      {!canEdit && (
+        <Notice tone="info">
+          You can view experiments and their results. Creating, pausing and deleting them needs permission to manage experiments in this project.
+        </Notice>
       )}
 
+      {creating && envId && <CreateDialog envId={envId} onCreate={create} onClose={() => setCreating(false)} />}
+
       {loading ? (
-        <div className="flex items-center justify-center h-40 text-gray-400 text-sm">Loading…</div>
+        <Loading label="Loading experiments…" />
       ) : error ? (
-        <div className="flex items-center justify-center h-40 text-red-500 text-sm">{error}</div>
-      ) : experiments.length === 0 && !creating ? (
-        <div className="premium-card bg-white flex flex-col items-center justify-center h-48 gap-2">
-          <FlaskConical className="w-8 h-8 text-gray-300" />
-          <p className="text-gray-400 text-sm">No experiments yet.</p>
-          {canEdit && (
-            <button onClick={() => setCreating(true)} className="flex items-center gap-1.5 text-sm text-brand-600 hover:text-brand-700 font-medium">
-              <Plus className="w-3.5 h-3.5" /> Create your first experiment
-            </button>
-          )}
-        </div>
+        <ErrorBanner message={error} onRetry={() => void load()} />
+      ) : experiments.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={FlaskConical}
+            title="No experiments yet"
+            description="Pick a flag with several variants and the event that counts as success. Checkgate then shows which variant converts better."
+            action={newButton}
+          />
+        </Card>
       ) : (
-        <div className="space-y-3">
+        <ul className="space-y-3">
           {experiments.map(exp => {
             const isOpen = expanded === exp.key
+            const result = resultsByKey[exp.key]
+            const panelId = `experiment-${exp.id}-results`
+            const busy = busyKey === exp.key
             return (
-              <div key={exp.id} className="premium-card bg-white overflow-hidden">
-                <div className="flex items-center gap-4 px-6 py-4">
-                  <button onClick={() => toggle(exp.key)} className="flex items-center gap-3 flex-1 min-w-0 text-left">
-                    {isOpen ? <ChevronDown className="w-4 h-4 text-gray-400 shrink-0" /> : <ChevronRight className="w-4 h-4 text-gray-400 shrink-0" />}
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-display font-bold text-gray-900 truncate">{exp.name}</span>
-                        <StatusBadge status={exp.status} />
+              <li key={exp.id}>
+                <Card>
+                  <div className="flex flex-col gap-2 px-5 py-4 sm:flex-row sm:items-center sm:gap-4">
+                    <button
+                      type="button"
+                      onClick={() => toggle(exp.key)}
+                      aria-expanded={isOpen}
+                      aria-controls={panelId}
+                      className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                    >
+                      {isOpen ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-gray-600" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-gray-600" aria-hidden="true" />
+                      )}
+                      <span className="min-w-0">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-semibold text-gray-900">{exp.name}</span>
+                          <Badge tone={STATUS[exp.status].tone}>{STATUS[exp.status].label}</Badge>
+                        </span>
+                        <span className="mt-0.5 block truncate text-xs text-gray-600">
+                          Flag <span className="font-mono text-gray-800">{exp.flag_key}</span>, goal{' '}
+                          <span className="font-mono text-gray-800">{exp.goal_event_key}</span>
+                        </span>
+                      </span>
+                    </button>
+                    {canEdit && (
+                      <div className="flex shrink-0 items-center gap-1">
+                        {exp.status !== 'running' && (
+                          <IconButton label={`Resume experiment ${exp.name}`} icon={<Play />} disabled={busy} onClick={() => void setStatus(exp, 'running')} />
+                        )}
+                        {exp.status === 'running' && (
+                          <IconButton label={`Pause experiment ${exp.name}`} icon={<Pause />} disabled={busy} onClick={() => void setStatus(exp, 'paused')} />
+                        )}
+                        {exp.status !== 'completed' && (
+                          <IconButton label={`Mark experiment ${exp.name} completed`} icon={<CheckCircle2 />} disabled={busy} onClick={() => void setStatus(exp, 'completed')} />
+                        )}
+                        <IconButton label={`Delete experiment ${exp.name}`} icon={<Trash2 />} tone="danger" disabled={busy} onClick={() => void remove(exp)} />
                       </div>
-                      <p className="text-xs text-gray-400 mt-0.5 truncate">
-                        <span className="font-mono">{exp.flag_key}</span>
-                        <span className="mx-1.5">→</span>
-                        <span className="font-mono">{exp.goal_event_key}</span>
-                      </p>
-                    </div>
-                  </button>
-                  {canEdit && (
-                    <div className="flex items-center gap-1 shrink-0">
-                      {exp.status !== 'running' && (
-                        <button onClick={() => setStatus(exp, 'running')} title="Resume" className="p-2 rounded-lg text-gray-400 hover:text-brand-600 hover:bg-brand-50"><Play className="w-4 h-4" /></button>
+                    )}
+                  </div>
+                  {isOpen && (
+                    <div id={panelId} className="border-t border-gray-200">
+                      {!result ? (
+                        <Loading label="Loading results…" />
+                      ) : 'error' in result ? (
+                        <div className="p-4">
+                          <ErrorBanner message={result.error} onRetry={() => void loadResults(exp.key)} />
+                        </div>
+                      ) : (
+                        <ResultsPanel results={result} />
                       )}
-                      {exp.status === 'running' && (
-                        <button onClick={() => setStatus(exp, 'paused')} title="Pause" className="p-2 rounded-lg text-gray-400 hover:text-amber-600 hover:bg-amber-50"><Pause className="w-4 h-4" /></button>
-                      )}
-                      {exp.status !== 'completed' && (
-                        <button onClick={() => setStatus(exp, 'completed')} title="Mark completed" className="p-2 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100"><CheckCircle2 className="w-4 h-4" /></button>
-                      )}
-                      <button onClick={() => remove(exp)} title="Delete" className="p-2 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50"><Trash2 className="w-4 h-4" /></button>
                     </div>
                   )}
-                </div>
-                {isOpen && (
-                  <div className="border-t border-gray-50">
-                    {resultsByKey[exp.key]
-                      ? <ResultsPanel results={resultsByKey[exp.key]} />
-                      : <div className="px-6 py-8 text-center text-sm text-gray-400">Loading results…</div>}
-                  </div>
-                )}
-              </div>
+                </Card>
+              </li>
             )
           })}
-        </div>
+        </ul>
       )}
     </div>
   )

@@ -60,6 +60,10 @@ pub fn updates_channel() -> &'static str {
 /// re-bootstrap the full flag set from PostgreSQL.
 pub const RESYNC_MESSAGE: &str = r#"{"type":"RESYNC"}"#;
 
+/// Most user ids in one [`EventKind::RecheckAccess`] message (about 10 KB);
+/// a longer list is refused on arrival (routes nowhere).
+pub const RECHECK_BATCH: usize = 500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Upsert,
@@ -71,6 +75,14 @@ pub enum EventKind {
     /// other users' streams are untouched. Instances older than 0.2.1 parse it
     /// as [`EventKind::Other`] and ignore it.
     RevokeMember,
+    /// One of a user's credentials changed (a session or token revoked, the
+    /// password changed, the account disabled): re-check that user's
+    /// session- and token-authenticated streams now, instead of at the next
+    /// periodic recheck ([`SyncEvent::recheck_user_ids`]). Streams whose
+    /// credential and project access are still valid stay open. Group
+    /// changes (M4) send one event for up to [`RECHECK_BATCH`] members. Instances older than 0.3.0 parse
+    /// it as [`EventKind::Other`] and ignore it.
+    RecheckAccess,
     Other,
 }
 
@@ -99,6 +111,9 @@ pub struct SyncEvent {
     pub revision: Option<i64>,
     /// Set for [`EventKind::RevokeMember`] only.
     pub revocation: Option<Revocation>,
+    /// Set for [`EventKind::RecheckAccess`] only: one user (`user_id`), or
+    /// up to [`RECHECK_BATCH`] (`user_ids`).
+    pub recheck_user_ids: Vec<i64>,
     /// The JSON forwarded verbatim to SDKs as an `update` event.
     pub payload: String,
 }
@@ -118,6 +133,7 @@ impl SyncEvent {
             Some("DELETE") => EventKind::Delete,
             Some("RESYNC") => EventKind::Resync,
             Some("REVOKE_MEMBER") => EventKind::RevokeMember,
+            Some("RECHECK_ACCESS") => EventKind::RecheckAccess,
             _ => EventKind::Other,
         };
         let revocation = match kind {
@@ -136,11 +152,25 @@ impl SyncEvent {
             }
             _ => None,
         };
-        // A malformed revocation routes nowhere.
-        let kind = if kind == EventKind::RevokeMember && revocation.is_none() {
-            EventKind::Other
-        } else {
-            kind
+        let recheck_user_ids: Vec<i64> = match (kind, value.as_ref()) {
+            (EventKind::RecheckAccess, Some(v)) => match v.get("user_ids") {
+                Some(serde_json::Value::Array(ids)) if ids.len() <= RECHECK_BATCH => {
+                    ids.iter().filter_map(serde_json::Value::as_i64).collect()
+                }
+                Some(_) => Vec::new(),
+                None => v
+                    .get("user_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .into_iter()
+                    .collect(),
+            },
+            _ => Vec::new(),
+        };
+        // A malformed revocation or recheck routes nowhere.
+        let kind = match kind {
+            EventKind::RevokeMember if revocation.is_none() => EventKind::Other,
+            EventKind::RecheckAccess if recheck_user_ids.is_empty() => EventKind::Other,
+            kind => kind,
         };
         let key = match kind {
             EventKind::Upsert => value
@@ -160,6 +190,7 @@ impl SyncEvent {
                 .and_then(|v| v.get("revision"))
                 .and_then(serde_json::Value::as_i64),
             revocation,
+            recheck_user_ids,
             payload,
         }
     }
@@ -182,7 +213,41 @@ impl SyncEvent {
                 project_id,
                 user_id,
             }),
+            recheck_user_ids: Vec::new(),
         }
+    }
+
+    /// Re-checks `user_id`'s streams on this instance and (published through
+    /// Redis) every other one: see [`EventKind::RecheckAccess`].
+    pub fn recheck_access(user_id: i64) -> Self {
+        SyncEvent {
+            kind: EventKind::RecheckAccess,
+            payload: serde_json::json!({ "type": "RECHECK_ACCESS", "user_id": user_id })
+                .to_string(),
+            env_id: None,
+            key: None,
+            revision: None,
+            revocation: None,
+            recheck_user_ids: vec![user_id],
+        }
+    }
+
+    /// [`Self::recheck_access`] for many users: one event per
+    /// [`RECHECK_BATCH`] ids (a group change can affect every member).
+    pub fn recheck_access_many(user_ids: &[i64]) -> Vec<Self> {
+        user_ids
+            .chunks(RECHECK_BATCH)
+            .map(|ids| SyncEvent {
+                kind: EventKind::RecheckAccess,
+                payload: serde_json::json!({ "type": "RECHECK_ACCESS", "user_ids": ids })
+                    .to_string(),
+                env_id: None,
+                key: None,
+                revision: None,
+                revocation: None,
+                recheck_user_ids: ids.to_vec(),
+            })
+            .collect()
     }
 
     /// A resync of one environment's local clients. Never published to
@@ -195,6 +260,7 @@ impl SyncEvent {
             key: None,
             revision: None,
             revocation: None,
+            recheck_user_ids: Vec::new(),
         }
     }
 
@@ -205,6 +271,7 @@ impl SyncEvent {
             key: None,
             revision: None,
             revocation: None,
+            recheck_user_ids: Vec::new(),
             payload: RESYNC_MESSAGE.to_string(),
         }
     }
@@ -985,6 +1052,47 @@ mod tests {
             let e = SyncEvent::parse(bad.into());
             assert_eq!((e.kind, e.revocation), (EventKind::Other, None), "{bad}");
         }
+    }
+
+    #[test]
+    fn recheck_round_trips_and_rejects_malformed() {
+        let sent = SyncEvent::recheck_access(42);
+        let got = SyncEvent::parse(sent.payload.clone());
+        assert_eq!(got.kind, EventKind::RecheckAccess);
+        assert_eq!(got.recheck_user_ids, vec![42]);
+        assert_eq!((got.env_id, got.revocation), (None, None));
+        for bad in [
+            r#"{"type":"RECHECK_ACCESS"}"#,
+            r#"{"type":"RECHECK_ACCESS","user_id":"42"}"#,
+        ] {
+            let e = SyncEvent::parse(bad.into());
+            assert_eq!(
+                (e.kind, e.recheck_user_ids.first().copied()),
+                (EventKind::Other, None),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_recheck_round_trips_and_is_bounded() {
+        let ids: Vec<i64> = (1..=1001).collect();
+        let events = SyncEvent::recheck_access_many(&ids);
+        assert_eq!(events.len(), 3);
+        let mut seen = Vec::new();
+        for e in events {
+            let got = SyncEvent::parse(e.payload.clone());
+            assert_eq!(got.kind, EventKind::RecheckAccess);
+            assert_eq!(got.recheck_user_ids, e.recheck_user_ids);
+            seen.extend(got.recheck_user_ids);
+        }
+        assert_eq!(seen, ids);
+        assert!(SyncEvent::recheck_access_many(&[]).is_empty());
+        // Over the batch limit, or not a list: routes nowhere.
+        let too_many = serde_json::json!({ "type": "RECHECK_ACCESS", "user_ids": ids }).to_string();
+        assert_eq!(SyncEvent::parse(too_many).kind, EventKind::Other);
+        let not_list = r#"{"type":"RECHECK_ACCESS","user_ids":7}"#;
+        assert_eq!(SyncEvent::parse(not_list.into()).kind, EventKind::Other);
     }
 
     #[test]

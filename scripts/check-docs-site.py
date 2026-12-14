@@ -29,7 +29,7 @@ DIST = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "docs", ".vitepr
 # 1. What may be published. Pages: the home page and top-level pages, and one
 #    level of the public sections. Anything deeper (e.g. a README under
 #    performance/results/) is not a page of this site.
-SECTIONS = ("guide", "sdks", "ecosystem", "operations", "performance")
+SECTIONS = ("guide", "sdks", "ecosystem", "operations", "performance", "sso")
 ALLOWED = [
     re.compile(r"^[a-z0-9-]+\.html$"),
     re.compile(r"^(%s)/[a-z0-9-]+\.html$" % "|".join(SECTIONS)),

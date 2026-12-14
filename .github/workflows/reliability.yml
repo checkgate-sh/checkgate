@@ -176,14 +176,16 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The shipped profile (Dockerfile: `release-server`, thin LTO), so the
+      # reliability numbers are the image's.
       - name: Build
-        run: cargo build --release -p server --bin server --example loadgen
+        run: cargo build --profile release-server -p server --bin server --example loadgen
       - name: Run load profiles
         run: |
           mkdir -p artifacts
           ulimit -n 65536 || true
-          target/release/examples/loadgen \
-            --server-bin target/release/server \
+          target/release-server/examples/loadgen \
+            --server-bin target/release-server/server \
             --database-url postgres://postgres:postgres@localhost:5432/postgres \
             --redis-url redis://localhost:6379 \
             --connections "${{ inputs.connections || '100,1000' }}" \

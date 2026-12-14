@@ -12,8 +12,12 @@
 
 mod analytics_retention;
 mod api;
+mod audit_events;
+mod audit_retention;
 mod auth;
+mod authz;
 mod client_ip;
+mod identity;
 mod ingest_quota;
 mod integrations;
 mod lifecycle;
@@ -23,6 +27,7 @@ mod notify;
 mod process_metrics;
 mod rate_limit;
 mod scheduler;
+mod sessions;
 mod setup;
 mod state;
 mod stream;
@@ -110,10 +115,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Invalid analytics retention setting");
         e
     })?;
+    let audit_retention_config =
+        audit_retention::AuditRetentionConfig::from_env().map_err(|e| {
+            error!(error = %e, "Invalid audit retention setting");
+            e
+        })?;
+    audit_retention::install(audit_retention_config);
     let ingest_quota_config = ingest_quota::IngestQuotaConfig::from_env().map_err(|e| {
         error!(error = %e, "Invalid ingest quota setting");
         e
     })?;
+    // ── Session key ───────────────────────────────────────────────────────────
+    //
+    // Checked before any dependency is touched. `cookie::Key::derive_from`
+    // panics on fewer than 32 bytes, so a short secret is refused here with a
+    // message instead (S-10). With server-side sessions the key protects only
+    // an opaque session id: rotating it signs everybody out once.
+
+    const DEV_SESSION_KEY: &str = "INSECURE_DEFAULT_DEV_KEY_CHANGE_IN_PRODUCTION_CHECKGATE";
+
+    let session_key = match std::env::var("SESSION_SECRET") {
+        Ok(ref s) if s.len() >= 32 => {
+            info!("SESSION_SECRET configured — session cookies are cryptographically secure");
+            Key::derive_from(s.as_bytes())
+        }
+        Ok(ref s) if !s.is_empty() => {
+            error!(
+                length = s.len(),
+                "SESSION_SECRET is too short: it must be at least 32 bytes. \
+                 Generate one with `openssl rand -base64 48`"
+            );
+            return Err("SESSION_SECRET must be at least 32 bytes".into());
+        }
+        _ => {
+            if cfg!(not(debug_assertions)) {
+                error!(
+                    "SESSION_SECRET is not set. \
+                     Refusing to start with the insecure dev key in a release build. \
+                     Set SESSION_SECRET to a cryptographically random string of ≥32 characters."
+                );
+                std::process::exit(1);
+            }
+            warn!(
+                "SESSION_SECRET not set — using insecure dev key; \
+                 set SESSION_SECRET to a random ≥32-char string in production"
+            );
+            Key::derive_from(DEV_SESSION_KEY.as_bytes())
+        }
+    };
+    let mut session_config = sessions::SessionConfig::from_env().map_err(|e| {
+        error!(error = %e, "Invalid session setting");
+        e
+    })?;
+    if !session_config.cookie_secure {
+        warn!(
+            "COOKIE_SECURE=false — the session cookie is sent over plain HTTP and named \
+             `cg_session` (browsers refuse `__Host-` cookies without Secure)"
+        );
+    }
+
+    // Single sign-on settings. All optional: without a configured provider
+    // the identity module builds no HTTP client and makes no request.
+    let identity_config = identity::config::IdentityConfig::from_env().map_err(|e| {
+        error!(error = %e, "Invalid single sign-on setting");
+        e
+    })?;
+    if !identity::jose::ensure_provider() {
+        error!("The ID token verifier could not be installed; refusing to start");
+        return Err("ID token verifier unavailable".into());
+    }
+    if identity_config.allow_insecure_http {
+        warn!(
+            "OIDC_ALLOW_INSECURE_HTTP=true — identity providers may be reached over plain HTTP; \
+             for local development and tests only"
+        );
+    }
+    if identity_config.sso_recovery {
+        warn!(
+            "CHECKGATE_SSO_RECOVERY=admin-password — workspace administrators may sign in with \
+             their password even if single sign-on is required. Every such sign-in is audited. \
+             Remove the variable once access is restored."
+        );
+    }
+    if identity_config.admin_bootstrap {
+        warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP=allow — the only enabled workspace administrator may add \
+             one more without a second administrator's approval, once: the bootstrap is consumed \
+             by its first use or as soon as two administrators exist. Every use is audited. \
+             Remove the variable once a second administrator exists."
+        );
+    }
+    let sso_recovery = identity_config.sso_recovery;
+    let admin_bootstrap = identity_config.admin_bootstrap;
+    info!(
+        public_url = identity_config.public_url.as_ref().map(|u| u.as_str()),
+        secret_key = identity_config.secret_key.is_some(),
+        allow_private_issuers = identity_config.allow_private,
+        extra_ca = identity_config.extra_ca_pem.is_some(),
+        https_proxy = identity_config.https_proxy.is_some(),
+        clock_skew_secs = identity_config.clock_skew.as_secs(),
+        sso_session_max_age_minutes = session_config.sso_max_age.as_secs() / 60,
+        "Single sign-on settings"
+    );
+
     // A peer that stops reading leaves the SSE stream unpolled (its socket is
     // full), so no application timer can fire for it; the kernel can. With
     // TCP_USER_TIMEOUT, a connection whose sent data stays unacknowledged —
@@ -145,12 +249,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(max_connections = max_conns, "Connecting to PostgreSQL");
 
+    // Checkgate's connections carry an application name (`checkgate`, unless
+    // DATABASE_URL names one): the audit export window counts only their
+    // open transactions (M8 review M3).
+    let mut connect_options: sqlx::postgres::PgConnectOptions = db_url.parse().map_err(|e| {
+        error!(error = %e, "DATABASE_URL is not a valid PostgreSQL URL");
+        e
+    })?;
+    if !db_url.contains("application_name") {
+        connect_options = connect_options.application_name("checkgate");
+    }
     let db = PgPoolOptions::new()
         .max_connections(max_conns)
         // Fail a request that cannot get a connection, rather than holding it
         // for sqlx's default 30 s while the pool is exhausted.
         .acquire_timeout(Duration::from_secs(10))
-        .connect(&db_url)
+        .connect_with(connect_options)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to connect to PostgreSQL");
@@ -165,6 +279,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     info!("Migrations complete — schema ready");
+    if sso_recovery {
+        identity::policy::record_recovery_override(&db).await;
+    }
+    // M8: the one-time bootstrap marker (migration 042) and the operator's
+    // re-arm. Runs whether or not CHECKGATE_ADMIN_BOOTSTRAP is set, so the
+    // marker is consumed as soon as two administrators exist.
+    let rearm = std::env::var("CHECKGATE_ADMIN_BOOTSTRAP_REARM")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let rearm = match rearm {
+        Some(v) if v.len() > identity::admin_grants::REARM_MAX_LEN => {
+            error!(
+                max = identity::admin_grants::REARM_MAX_LEN,
+                "CHECKGATE_ADMIN_BOOTSTRAP_REARM is too long; ignored"
+            );
+            None
+        }
+        other => other,
+    };
+    match identity::admin_grants::startup_bootstrap(&db, rearm.as_deref()).await {
+        Ok(identity::admin_grants::BootstrapAtStartup::Rearmed) => warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM applied: the one-time administrator bootstrap is \
+             available again (audited). It takes effect with CHECKGATE_ADMIN_BOOTSTRAP=allow; \
+             remove both variables once a second administrator exists."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::RearmRefused) => warn!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM refused: two or more administrators are enabled, \
+             so one of them approves instead (audited). Remove the variable."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::RearmAlreadyApplied) => info!(
+            "CHECKGATE_ADMIN_BOOTSTRAP_REARM was already applied with this value; nothing \
+             changed. Remove the variable."
+        ),
+        Ok(identity::admin_grants::BootstrapAtStartup::Consumed) if admin_bootstrap => warn!(
+            "The one-time administrator bootstrap is consumed: remove CHECKGATE_ADMIN_BOOTSTRAP now. \
+             It no longer applies; another administrator approves each new administrator."
+        ),
+        Ok(_) => {}
+        Err(e) => error!(error = %e, "Could not read the administrator bootstrap marker"),
+    }
+
+    session_config.load_legacy_cutoff(&db).await.map_err(|e| {
+        error!(error = %e, "Failed to read the legacy session cutoff");
+        e
+    })?;
+    match session_config.legacy_until {
+        Some(until) if until > time::OffsetDateTime::now_utc() => info!(
+            accepted_until = %until,
+            "Sessions from v0.2.x (lg_session) are accepted, each as a revocable session, until this time"
+        ),
+        _ => info!("Sessions from v0.2.x (lg_session) are no longer accepted"),
+    }
 
     // ── First-run setup token ─────────────────────────────────────────────────
 
@@ -279,38 +446,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let sdk_keys = Arc::new(RwLock::new(sdk_keys_data));
 
-    // ── Session key ───────────────────────────────────────────────────────────
-
-    const DEV_SESSION_KEY: &str = "INSECURE_DEFAULT_DEV_KEY_CHANGE_IN_PRODUCTION_CHECKGATE";
-
-    let session_key = match std::env::var("SESSION_SECRET") {
-        Ok(ref s) if s.len() >= 32 => {
-            info!("SESSION_SECRET configured — session cookies are cryptographically secure");
-            Key::derive_from(s.as_bytes())
-        }
-        Ok(ref s) if !s.is_empty() => {
-            warn!(
-                "SESSION_SECRET is shorter than 32 chars; consider a longer secret for production"
-            );
-            Key::derive_from(s.as_bytes())
-        }
-        _ => {
-            if cfg!(not(debug_assertions)) {
-                error!(
-                    "SESSION_SECRET is not set. \
-                     Refusing to start with the insecure dev key in a release build. \
-                     Set SESSION_SECRET to a cryptographically random string of ≥32 characters."
-                );
-                std::process::exit(1);
-            }
-            warn!(
-                "SESSION_SECRET not set — using insecure dev key; \
-                 set SESSION_SECRET to a random ≥32-char string in production"
-            );
-            Key::derive_from(DEV_SESSION_KEY.as_bytes())
-        }
-    };
-
     // ── Client identity & rate limits ─────────────────────────────────────────
 
     let trusted_proxies = client_ip::TrustedProxies::from_env().map_err(|e| {
@@ -385,7 +520,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── App state ─────────────────────────────────────────────────────────────
 
-    let webhook_client = webhook_fire::delivery_client();
+    // Fail closed (#113): never fall back to a default client, which would
+    // have no destination filter, follow redirects and never time out.
+    let webhook_client = webhook_fire::delivery_client().map_err(|e| {
+        error!(error = %e, "Cannot build the webhook and integration HTTP client; refusing to start");
+        e
+    })?;
 
     let metrics = metrics::Metrics::new(max_conns);
     let lifecycle = Arc::new(lifecycle::Lifecycle::new(lifecycle_config));
@@ -403,8 +543,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         flag_tx,
         sdk_keys,
         session_key,
+        sessions: Arc::new(session_config),
         connected_clients: Arc::new(DashMap::new()),
         webhook_client,
+        identity: Arc::new(identity::Identity::new(identity_config, max_conns)),
         setup_token,
         sync: sync::SyncState::new(sync_config),
         metrics: Arc::clone(&metrics),
@@ -479,8 +621,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_failure(DefaultOnFailure::new().level(Level::ERROR));
 
     let public_dir = std::env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".to_string());
-    let serve_dashboard =
-        ServeDir::new(&public_dir).fallback(ServeFile::new(format!("{public_dir}/index.html")));
+    // The dashboard build writes `.br` / `.gz` copies of its text assets
+    // (M8): served when the browser accepts them, with no compression work
+    // per request.
+    let serve_dashboard = ServeDir::new(&public_dir)
+        .precompressed_br()
+        .precompressed_gzip()
+        .fallback(
+            ServeFile::new(format!("{public_dir}/index.html"))
+                .precompressed_br()
+                .precompressed_gzip(),
+        );
 
     // ── Routing ───────────────────────────────────────────────────────────────
     //
@@ -489,32 +640,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Protected write: additionally requires admin role.
     //
     // Layer execution order for a write request (outermost → innermost):
-    //   cors → client_ip → rate_limit → csrf → require_auth → require_editor/require_admin → handler
+    //   cors → client_ip → rate_limit → csrf → require_auth → require_project_write /
+    //   require_project_admin_write / require_admin → handler (permission check, crate::authz)
 
     let auth_routes = api::auth_router();
     let setup_routes = api::setup_router();
 
     // Spawn scheduled-change executor (checks every 60 s, multi-instance safe).
     let scheduler = tokio::spawn(scheduler::run(app_state.clone(), shutdown.clone()));
+    // Expired session cleanup (hourly, one instance at a time cluster-wide).
+    let session_cleanup = tokio::spawn(sessions::run_cleanup(db.clone(), shutdown.clone()));
+    // This instance's CHECKGATE_AUDIT_RETENTION_DAYS, for the others to
+    // compare (recorded now, refreshed hourly, removed at shutdown).
+    if let Err(e) = audit_retention::record_pin(&db, audit_retention_config).await {
+        warn!(error = %e, "Could not record this instance's audit retention setting");
+    }
+    let retention_pin = tokio::spawn(audit_retention::run_pin_heartbeat(
+        db.clone(),
+        audit_retention_config,
+        shutdown.clone(),
+    ));
     // Analytics retention (multi-instance safe: one pass at a time cluster-wide).
     let retention = tokio::spawn(analytics_retention::run(
         db.clone(),
         retention_config,
+        audit_retention_config,
         Arc::clone(&metrics),
         shutdown.clone(),
     ));
 
-    // Flag write routes: editors and admins can create/edit/delete flags.
+    // Project write routes (flags, change requests, segments, schedules,
+    // experiments): each handler checks the permission it needs.
     let editor_write_api = api::editor_write_router()
         .merge(api::segment_write_router())
         .merge(api::scheduled_write_router())
         .merge(api::experiment_write_router())
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
-            auth::require_editor,
+            auth::require_project_write,
         ));
 
-    // Admin-only write routes: environments, SDK keys, users, webhooks.
+    // Project administration (members, environments, SDK keys, projects):
+    // workspace admins and holders of the delegated project permissions.
+    let project_admin_write_api = api::project_admin_write_router().layer(
+        middleware::from_fn_with_state(app_state.clone(), auth::require_project_admin_write),
+    );
+
+    // Workspace-admin write routes: users, roles, single sign-on, webhooks.
     let admin_write_api = api::admin_write_router()
         .merge(api::webhook_write_router())
         .layer(middleware::from_fn_with_state(
@@ -529,6 +701,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_routes = api::read_router()
         .merge(api::self_service_router())
         .merge(editor_write_api)
+        .merge(project_admin_write_api)
         .merge(admin_write_api)
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT));
 
@@ -685,6 +858,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("reconciler", reconciler),
         ("scheduler", scheduler),
         ("analytics retention", retention),
+        ("session cleanup", session_cleanup),
+        ("audit retention setting", retention_pin),
     ] {
         // Each was cancelled above and stops at its next await point.
         if tokio::time::timeout(Duration::from_secs(2), task)

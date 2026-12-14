@@ -5,7 +5,7 @@ Feature flags for Python services. Flags are evaluated locally by
 code the server and the other Checkgate SDKs run, and kept current over
 Server-Sent Events with a polling fallback.
 
-Current version: **0.2.1**; the Python SDK was first released in 0.2.0
+Current version: **0.3.0**; the Python SDK was first released in 0.2.0
 ([changelog](https://github.com/checkgate-sh/checkgate/blob/main/CHANGELOG.md)).
 
 ## What it does
@@ -26,7 +26,7 @@ Current version: **0.2.1**; the Python SDK was first released in 0.2.0
 ## Installation
 
 ```bash
-pip install checkgate==0.2.1
+pip install checkgate==0.3.0
 ```
 
 Wheels are published for the platforms under "Platform compatibility" below;
@@ -36,12 +36,12 @@ and a Rust toolchain (with rustup, the version pinned in the repository's
 `rust-toolchain.toml` is installed automatically):
 
 ```bash
-git clone --branch v0.2.1 https://github.com/checkgate-sh/checkgate.git
+git clone --branch v0.3.0 https://github.com/checkgate-sh/checkgate.git
 cd checkgate
 python3 -m venv .venv
 .venv/bin/pip install "maturin>=1.9.4,<2"
 .venv/bin/maturin build --release --manifest-path sdks/python/Cargo.toml --out dist
-.venv/bin/pip install dist/checkgate-0.2.1-*.whl
+.venv/bin/pip install dist/checkgate-0.3.0-*.whl
 ```
 
 The last command installs into the clone's `.venv`; run the same

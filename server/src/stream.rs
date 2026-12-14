@@ -112,6 +112,12 @@ impl SseLimits {
         })
     }
 
+    /// How often a long-lived authenticated response re-checks its caller
+    /// (`SSE_SESSION_RECHECK_SECS`): streams, and audit exports.
+    pub(crate) fn session_recheck(&self) -> Duration {
+        self.session_recheck
+    }
+
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
@@ -204,11 +210,23 @@ fn random_connection_id() -> String {
 /// - **Member removal** publishes an [`EventKind::RevokeMember`] through Redis
 ///   (`api::projects::remove_member`); every instance closes that user's
 ///   streams covering the project, and no one else's.
+/// - **Credential changes** (a session or token revoked, the password
+///   changed, the account disabled or deleted) publish an
+///   [`EventKind::RecheckAccess`] for the user: every instance re-checks that
+///   user's streams at once, and closes those whose credential ended.
+/// - **Group changes** (M4: someone removed from a group, a group's project
+///   role changed or removed, a group deleted, a provider mapping removed, a
+///   sign-in that dropped external groups) publish one
+///   [`EventKind::RecheckAccess`] for up to 500 affected users: their streams
+///   are re-checked against effective grants (direct and group). An external
+///   membership that expires is caught by the periodic recheck.
 /// - **Backstop:** Redis Pub/Sub is at-most-once, so every
 ///   `SSE_SESSION_RECHECK_SECS` (default 30, jittered) the stream re-reads the
-///   user's role and memberships and closes if any project it covers is no
-///   longer readable, if its session or token has expired, or if its
-///   personal access token has been revoked. A lost signal
+///   user's role and effective grants (direct memberships and unexpired
+///   group grants) and closes if any project it covers is no longer readable, if the account is disabled, if its session was revoked
+///   or expired (absolute or idle), or if its personal access token has been
+///   revoked or expired, or (M5) the single sign-on policy now refuses it. A
+///   lost signal
 ///   therefore leaves access open for at most that interval. A database error
 ///   keeps the stream (it grants nothing new) and is retried next interval.
 ///
@@ -224,6 +242,13 @@ struct StreamScope {
     /// The personal access token the stream was opened with, if any: the
     /// recheck also closes the stream once the token is revoked.
     token_id: Option<i64>,
+    /// Opened by a service account (M5) with this token: `user_id` is the
+    /// service account's id, and the recheck reads the service account,
+    /// its grants and this token instead.
+    service_token_id: Option<i64>,
+    /// The dashboard session the stream was opened with, if any: the recheck
+    /// also closes the stream once the session ends.
+    session_id: Option<i64>,
 }
 
 impl StreamScope {
@@ -239,30 +264,60 @@ impl StreamScope {
             return Ok(false);
         }
         let projects: Vec<String> = self.projects.iter().cloned().collect();
+        if let Some(token_id) = self.service_token_id {
+            // A service account: enabled, its token live, and a readable
+            // grant in every project the stream covers.
+            let row: Option<(i64, bool)> = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_as(concat!(
+                    "SELECT (SELECT count(DISTINCT s.project_id) \
+                       FROM service_account_project_roles s JOIN roles r ON r.id = s.role_id \
+                      WHERE s.service_account_id = sa.id AND s.project_id::text = ANY($2) AND ",
+                    crate::authz::role_reads_project_sql!(),
+                    "), ",
+                    crate::auth::service_token_live_sql!("$3"),
+                    " FROM service_accounts sa WHERE sa.id = $1 AND sa.disabled_at IS NULL"
+                ))
+                .bind(self.user_id)
+                .bind(&projects)
+                .bind(token_id)
+                .fetch_optional(db),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+            return Ok(row.is_some_and(|(members, token_live)| {
+                token_live && usize::try_from(members).unwrap_or(0) >= self.projects.len()
+            }));
+        }
         let row: Option<(String, i64, bool)> = tokio::time::timeout(
             Duration::from_secs(2),
-            sqlx::query_as(
-                "SELECT u.role, (SELECT count(*) FROM project_members pm \
-                   WHERE pm.user_id = u.id AND pm.project_id::text = ANY($2)), \
-                 ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM personal_access_tokens t \
-                   WHERE t.id = $3 AND t.user_id = u.id)) \
-                 FROM users u WHERE u.id = $1",
-            )
+            sqlx::query_as(concat!(
+                "SELECT u.role, (SELECT count(DISTINCT g.project_id) FROM ",
+                crate::authz::effective_grants_sql!(),
+                " g JOIN roles r ON r.id = g.role_id \
+                   WHERE g.user_id = u.id AND g.project_id::text = ANY($2) AND ",
+                crate::authz::role_reads_project_sql!(),
+                "), ",
+                crate::auth::user_credential_live_sql!("$3", "$4"),
+                " FROM users u WHERE u.id = $1 AND u.disabled_at IS NULL"
+            ))
             .bind(self.user_id)
             .bind(&projects)
             .bind(self.token_id)
+            .bind(self.session_id)
             .fetch_optional(db),
         )
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
-        let Some((role, members, token_valid)) = row else {
-            return Ok(false); // the user was deleted
+        let Some((role, members, credential_valid)) = row else {
+            return Ok(false); // the user was deleted or disabled
         };
-        if !token_valid {
-            return Ok(false); // the personal access token was revoked
+        if !credential_valid {
+            return Ok(false); // the session or token ended
         }
-        if role == "admin" {
+        if crate::authz::WorkspaceRole::from_stored(&role) == crate::authz::WorkspaceRole::Admin {
             return Ok(true);
         }
         if self.admin {
@@ -346,12 +401,17 @@ pub async fn sse_handler(
     let env_ids: Vec<String> = if let Some(env_id) = &environment_id {
         vec![env_id.clone()]
     } else if let Some(claims) = &claims {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(concat!(
             "SELECT e.id::text, e.project_id::text FROM environments e WHERE $2 = 'admin' OR EXISTS( \
-             SELECT 1 FROM project_members pm WHERE pm.project_id = e.project_id AND pm.user_id = $1)",
-        ).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
+             SELECT 1 FROM ",
+            crate::authz::effective_grants_sql!(),
+            " g JOIN roles r ON r.id = g.role_id \
+             WHERE g.project_id = e.project_id AND g.user_id = $1 AND ",
+            crate::authz::role_reads_project_sql!(),
+            ")"
+        )).bind(claims.user_id).bind(&claims.role).fetch_all(&state.db).await
             .map_err(|_| internal())?;
-        let admin = claims.role == "admin";
+        let admin = crate::authz::is_workspace_admin(claims);
         if rows.is_empty() && !admin {
             metrics.reject(RejectReason::forbidden);
             return Err(forbidden());
@@ -362,6 +422,9 @@ pub async fn sse_handler(
             projects: rows.iter().map(|(_, project)| project.clone()).collect(),
             expires_at: token_expires_at,
             token_id: crate::auth::pat_id(&ctx),
+            service_token_id: crate::auth::token(&ctx)
+                .and_then(|(kind, id)| (kind == crate::auth::Principal::Service).then_some(id)),
+            session_id: crate::auth::session(&ctx).and_then(|c| c.session_id),
         });
         rows.into_iter().map(|(env, _)| env).collect()
     } else {
@@ -371,6 +434,21 @@ pub async fn sse_handler(
             .await
             .map_err(|_| internal())?
     };
+    // The middleware read the credential before `rx` existed, and this
+    // handler may then have waited up to SSE_BOOTSTRAP_QUEUE_TIMEOUT_SECS for
+    // a permit: a session or token revoked meanwhile published its
+    // RECHECK_ACCESS before this stream could hear it. Check once now; any
+    // later revocation reaches `rx` (review M8, B1).
+    if let Some(s) = &scope {
+        match s.still_authorized(&state.db).await {
+            Ok(true) => {}
+            Ok(false) => {
+                metrics.reject(RejectReason::forbidden);
+                return Err(forbidden());
+            }
+            Err(()) => return Err(internal()),
+        }
+    }
     let allowed_envs: HashSet<String> = env_ids.iter().cloned().collect();
     // Read bootstrap before opening the stream. A query failure must not signal an empty, ready store.
     let mut bootstrap = Vec::new();
@@ -556,6 +634,20 @@ pub async fn sse_handler(
                             info!(user_id = ?event.revocation.as_ref().map(|r| r.user_id), "Member removed — closing their stream");
                             Step::End(DisconnectReason::access_revoked)
                         }
+                        EventKind::RecheckAccess => match scope.as_ref() {
+                            Some(s) if event.recheck_user_ids.contains(&s.user_id) => {
+                                match s.still_authorized(&db).await {
+                                    Ok(false) => {
+                                        info!(user_id = s.user_id, "Credential ended — closing the stream");
+                                        Step::End(DisconnectReason::access_revoked)
+                                    }
+                                    // Still valid, or could not tell: the
+                                    // periodic recheck decides next.
+                                    Ok(true) | Err(()) => Step::Wait,
+                                }
+                            }
+                            _ => Step::Wait,
+                        },
                         EventKind::Upsert | EventKind::Delete
                             if event.env_id.as_ref().is_some_and(|e| allowed_envs.contains(e)) =>
                         {

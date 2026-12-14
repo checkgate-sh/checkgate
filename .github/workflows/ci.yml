@@ -223,6 +223,19 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
+      # The real v0.2.1 server, copied out of the published image (pinned by
+      # digest), for the upgrade -> rollback -> re-upgrade tests in
+      # identity_migration.rs (031), credential_migration.rs (032, 033),
+      # rbac_migration.rs (036) and service_accounts.rs (038).
+      - name: Fetch the v0.2.1 server for the rollback test
+        run: |
+          image=ghcr.io/checkgate-sh/checkgate:0.2.1@sha256:57c41aedcde288f2991395ee9d8a5396560f6b43ad857806195bee4874801c03
+          docker create --platform linux/amd64 --name checkgate-v021 "$image"
+          docker cp checkgate-v021:/usr/local/bin/checkgate-server "$RUNNER_TEMP/checkgate-v021"
+          docker rm checkgate-v021
+          echo "CHECKGATE_BASELINE_SERVER_BIN=$RUNNER_TEMP/checkgate-v021" >> "$GITHUB_ENV"
+          echo "CHECKGATE_REQUIRE_BASELINE=1" >> "$GITHUB_ENV"
+
       - name: Run server integration + SSE e2e tests
         run: |
           cargo test -p server --test integration -- --nocapture
@@ -237,6 +250,41 @@ jobs:
           cargo test -p server --test analytics_hardening -- --nocapture
           cargo test -p server --test propose_scope -- --nocapture
           cargo test -p server --test governance -- --nocapture
+          # v0.3.0 M1.0: identity by user id, migration 031, and the
+          # route-by-principal authorization matrix against v0.2.1.
+          cargo test -p server --test identity -- --nocapture
+          cargo test -p server --test identity_migration -- --nocapture
+          cargo test -p server --test authz_matrix -- --nocapture
+          # v0.3.0 M1a: revocable sessions, credential lifecycle, audit events,
+          # migrations 032/033 and the rollback script.
+          cargo test -p server --test credentials -- --nocapture
+          cargo test -p server --test credential_migration -- --nocapture
+          # v0.3.0 M1b: OpenID Connect against the in-repo mock provider
+          # (protocol checks, linking, replay, revocation, egress, secrets,
+          # admin API, and rollback with the v0.2.1 binary).
+          cargo test -p server --test oidc -- --nocapture
+          # v0.3.0 M2: presets (simulated Entra ID, Google, Okta), SSO
+          # enforcement, emergency access, token limits, invites, races on
+          # two instances, the callback deadline, legacy cookies.
+          cargo test -p server --test oidc_m2 -- --nocapture
+          # v0.3.0 M3: permissions, custom roles, protected environments,
+          # escalation rules, migration 036 and its rollback (with the v0.2.1
+          # binary). They skip without PostgreSQL/Redis, so the Rust job
+          # never ran them.
+          cargo test -p server --test rbac -- --nocapture
+          cargo test -p server --test rbac_migration -- --nocapture
+          # v0.3.0 M4: groups, provider group mapping, provisioning.
+          cargo test -p server --test groups -- --nocapture
+          cargo test -p server --test oidc_groups -- --nocapture
+          # v0.3.0 M5: service accounts, credential lifecycle, two-person
+          # administrator grants, migration 038 and its rollback (with the
+          # v0.2.1 binary).
+          cargo test -p server --test service_accounts -- --nocapture
+          cargo test -p server --test credential_lifecycle -- --nocapture
+          # v0.3.0 M6: audit coverage of every mutating route, atomic audit
+          # writes, audit visibility and privacy, search, export, retention,
+          # service-account incident response, administrator bootstrap.
+          cargo test -p server --test audit_log -- --nocapture
           cargo test -p server --test harness -- --nocapture
           # Added in 0.2.0; they skip without PostgreSQL/Redis, so the Rust job
           # never ran them.
@@ -389,6 +437,40 @@ jobs:
             DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_operator \
             integrations/kubernetes-operator/test/e2e/run-real-server.sh
 
+      # v0.3.0 M6: service-account tokens in the Terraform provider (its own
+      # Configure/Create/Read/Update/Delete in open, approval and protected
+      # environments) and the CLI (typegen within the project role). The
+      # operator run above and the MCP end-to-end test cover the others.
+      - name: Terraform provider and CLI with a service-account token
+        env:
+          PGPASSWORD: postgres
+          REDIS_URL: redis://localhost:6379/7
+        run: |
+          psql -h localhost -U postgres -c 'CREATE DATABASE checkgate_service_tokens'
+          SERVER_BIN="$PWD/target/debug/server" \
+            DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_service_tokens \
+            scripts/service-token-e2e.sh
+
+      # v0.3.0 M9: the real Terraform CLI (pinned) drives the provider built
+      # from this tree, installed from a filesystem mirror, with a
+      # service-account token: init, validate, plan, apply, refresh
+      # (apply -refresh-only), drift, destroy. The step above covers the
+      # provider's CRUD functions without Terraform.
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Terraform CLI acceptance (service-account token)
+        env:
+          PGPASSWORD: postgres
+          REDIS_URL: redis://localhost:6379/8
+        run: |
+          psql -h localhost -U postgres -c 'CREATE DATABASE checkgate_terraform_cli'
+          SERVER_BIN="$PWD/target/debug/server" \
+            DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_terraform_cli \
+            scripts/terraform-cli-e2e.sh
+
       # Every SDK's real client, transport and engine against a real server:
       # bootstrap, live updates, reconnect, half-open detection, poll
       # fallback, invalid and revoked keys, shutdown (sdks/conformance/live.mjs).
@@ -428,6 +510,116 @@ jobs:
   # and external PostgreSQL/Redis), restarts, persistence and refusal of
   # half-specified configuration.
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # OpenID Connect against a real provider: Keycloak 26.8.2 (pinned by digest
+  # in test/idp/keycloak/start.sh) over HTTPS from a private CA, so the
+  # private-CA path (OIDC_EXTRA_CA_FILE) runs too. Sign-in, linking, RFC 9207,
+  # PKCE S256, replay and live key rotation.
+  # ---------------------------------------------------------------------------
+  identity-providers:
+    name: Identity providers (Keycloak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: checkgate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7@sha256:4fa24486b8bcca8eec45ee0eb166edc674795e53a2b53d1a9ef263eecebaac85
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CHECKGATE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/checkgate_test
+      CHECKGATE_TEST_REDIS_URL: redis://localhost:6379
+      CHECKGATE_REQUIRE_INTEGRATION: "1"
+      CHECKGATE_REQUIRE_KEYCLOAK: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Start Keycloak
+        run: test/idp/keycloak/start.sh "$RUNNER_TEMP/keycloak" | sed 's/^export //' >> "$GITHUB_ENV"
+
+      - name: OpenID Connect against Keycloak
+        run: cargo test -p server --test oidc_keycloak -- --nocapture
+
+      - name: Keycloak log on failure
+        if: failure()
+        run: docker logs cg-keycloak 2>&1 | tail -200
+
+  idp-kanidm:
+    name: Identity providers (Kanidm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: checkgate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7@sha256:4fa24486b8bcca8eec45ee0eb166edc674795e53a2b53d1a9ef263eecebaac85
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CHECKGATE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/checkgate_test
+      CHECKGATE_TEST_REDIS_URL: redis://localhost:6379
+      CHECKGATE_REQUIRE_INTEGRATION: "1"
+      CHECKGATE_REQUIRE_KANIDM: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Kanidm 1.12.3 (pinned by digest) with docker compose: TLS with a
+      # private CA, per-client issuer, ES256, PKCE, consent, password + TOTP.
+      - name: Start Kanidm
+        run: test/idp/kanidm/start.sh "$RUNNER_TEMP/kanidm" | sed 's/^export //' >> "$GITHUB_ENV"
+
+      - name: OpenID Connect against Kanidm
+        run: cargo test -p server --test oidc_kanidm -- --nocapture
+
+      - name: Kanidm log on failure
+        if: failure()
+        run: docker logs cg-kanidm 2>&1 | tail -200
+
   docker-smoke:
     name: Docker image smoke tests
     runs-on: ubuntu-latest
@@ -450,6 +642,25 @@ jobs:
 
       - name: Smoke-test deployment modes
         run: scripts/docker-smoke.sh checkgate:smoke
+
+      # The README quickstart, end to end, on this image: start, setup and a
+      # flag (--seed), the Node.js example's SDK install, a first evaluation
+      # and a live change reaching it.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: README quickstart on this image
+        timeout-minutes: 10
+        env:
+          CHECKGATE_IMAGE: checkgate:smoke
+        run: quickstart/smoke.sh
+
+      # v0.3.0 M9: the released 0.2.1 image, then this image on the same
+      # database, the documented rollback to 0.2.1, and a re-upgrade.
+      - name: Upgrade, rollback and re-upgrade with release images
+        timeout-minutes: 15
+        run: scripts/docker-upgrade-smoke.sh checkgate:smoke
 
   # ---------------------------------------------------------------------------
   # Dashboard — TypeScript build check

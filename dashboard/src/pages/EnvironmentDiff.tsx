@@ -1,8 +1,27 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ArrowLeftRight, ArrowRight, GitCompare, RotateCcw } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Link } from 'react-router-dom'
+import { ArrowLeftRight, ArrowRight, CheckCircle2, GitCompare, RotateCcw } from 'lucide-react'
 import { api } from '../api'
 import type { Flag } from '../types'
 import { useEnvironment, type Environment } from '../context/EnvironmentContext'
+import { P, useCan } from '../permissions'
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  Loading,
+  Notice,
+  PageHeader,
+  SectionCard,
+  buttonClass,
+  labelClass,
+  selectClass,
+  useConfirm,
+  useToast,
+} from '../components/ui'
 
 // ---------------------------------------------------------------------------
 // Diffing — compares only the fields that affect evaluation. Tags, owner,
@@ -22,8 +41,20 @@ const EVAL_FIELDS = [
   'prerequisites',
 ] as const
 
-function diffFields(a: Flag, b: Flag): string[] {
-  const changed: string[] = []
+/** What each compared field means, in words. */
+export const FIELD_LABEL: Record<(typeof EVAL_FIELDS)[number], string> = {
+  is_enabled: 'On/off',
+  rollout_percentage: 'Rollout',
+  rules: 'Targeting rules',
+  flag_type: 'Flag type',
+  default_value: 'Default value',
+  disabled_value: 'Value when off',
+  variants: 'Split',
+  prerequisites: 'Prerequisites',
+}
+
+function diffFields(a: Flag, b: Flag): (typeof EVAL_FIELDS)[number][] {
+  const changed: (typeof EVAL_FIELDS)[number][] = []
   for (const k of EVAL_FIELDS) {
     if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) changed.push(k)
   }
@@ -33,11 +64,11 @@ function diffFields(a: Flag, b: Flag): string[] {
 interface DiffResult {
   onlyInA: Flag[]
   onlyInB: Flag[]
-  different: { a: Flag; b: Flag; fields: string[] }[]
+  different: { a: Flag; b: Flag; fields: (typeof EVAL_FIELDS)[number][] }[]
   identicalCount: number
 }
 
-function computeDiff(flagsA: Flag[], flagsB: Flag[]): DiffResult {
+export function computeDiff(flagsA: Flag[], flagsB: Flag[]): DiffResult {
   const mapB = new Map(flagsB.map(f => [f.key, f]))
   const seenInA = new Set(flagsA.map(f => f.key))
   const onlyInA: Flag[] = []
@@ -64,26 +95,36 @@ function computeDiff(flagsA: Flag[], flagsB: Flag[]): DiffResult {
 // ---------------------------------------------------------------------------
 
 function EnvSelect({
+  id,
+  label,
   environments,
   value,
   onChange,
   exclude,
 }: {
+  id: string
+  label: string
   environments: Environment[]
   value: string
   onChange: (id: string) => void
   exclude?: string
 }) {
   return (
-    <select
-      value={value}
-      onChange={e => onChange(e.target.value)}
-      className="bg-white border border-gray-100 rounded-xl px-4 py-2.5 text-sm text-gray-900 font-semibold focus:outline-none focus:ring-4 focus:ring-brand-500/10 focus:border-brand-500/30 shadow-premium transition-all"
-    >
-      {environments.filter(e => e.id !== exclude).map(e => (
-        <option key={e.id} value={e.id}>{e.name}</option>
-      ))}
-    </select>
+    <div className="min-w-[12rem]">
+      <label htmlFor={id} className={labelClass}>
+        {label}
+      </label>
+      <select id={id} value={value} onChange={e => onChange(e.target.value)} className={`${selectClass} mt-1.5`}>
+        {environments
+          .filter(e => e.id !== exclude)
+          .map(e => (
+            <option key={e.id} value={e.id}>
+              {e.name}
+              {e.protected ? ' (protected)' : ''}
+            </option>
+          ))}
+      </select>
+    </div>
   )
 }
 
@@ -93,49 +134,52 @@ function FlagRow({
   action,
 }: {
   flagKey: string
-  fields?: string[]
+  fields?: (typeof EVAL_FIELDS)[number][]
   action?: { label: string; onClick: () => void; pending: boolean }
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 px-4 py-3 bg-white border border-gray-100 rounded-xl">
+    <li className="flex flex-col gap-2 px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
-        <span className="font-mono text-sm text-gray-900 font-medium">{flagKey}</span>
+        <span className="font-mono text-sm font-medium text-gray-900">{flagKey}</span>
         {fields && fields.length > 0 && (
-          <div className="flex flex-wrap gap-1 mt-1.5">
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            <span className="text-xs text-gray-600">Differs in:</span>
             {fields.map(f => (
-              <span key={f} className="px-1.5 py-0.5 bg-amber-50 text-amber-700 rounded text-[9px] font-mono font-medium">
-                {f}
-              </span>
+              <Badge key={f} tone="warning">
+                {FIELD_LABEL[f]}
+              </Badge>
             ))}
           </div>
         )}
       </div>
       {action && (
-        <button
+        <Button
+          size="sm"
           onClick={action.onClick}
-          disabled={action.pending}
-          className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg transition-all"
+          loading={action.pending}
+          icon={<ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
         >
-          {action.pending ? 'Syncing…' : action.label}
-          {!action.pending && <ArrowRight className="w-3 h-3" />}
-        </button>
+          {action.pending ? 'Copying…' : action.label}
+        </Button>
       )}
-    </div>
+    </li>
   )
 }
 
-function Section({ title, count, children }: { title: string; count: number; children: React.ReactNode }) {
+function Section({ title, description, count, children }: { title: string; description: string; count: number; children: ReactNode }) {
   if (count === 0) return null
   return (
-    <div>
-      <p className="text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{title} ({count})</p>
-      <div className="space-y-2">{children}</div>
-    </div>
+    <SectionCard title={`${title} (${count})`} description={description} bodyClassName="">
+      <ul className="divide-y divide-gray-100">{children}</ul>
+    </SectionCard>
   )
 }
 
 export default function EnvironmentDiff() {
   const { environments, activeEnv } = useEnvironment()
+  const can = useCan()
+  const confirm = useConfirm()
+  const toast = useToast()
   const [envAId, setEnvAId] = useState('')
   const [envBId, setEnvBId] = useState('')
   const [flagsA, setFlagsA] = useState<Flag[]>([])
@@ -143,6 +187,7 @@ export default function EnvironmentDiff() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [syncingKey, setSyncingKey] = useState<string | null>(null)
+  const requestId = useRef(0)
 
   // Default to the active environment vs. the first other environment.
   useEffect(() => {
@@ -156,6 +201,7 @@ export default function EnvironmentDiff() {
 
   const load = useCallback(async () => {
     if (!envAId || !envBId || envAId === envBId) return
+    const id = ++requestId.current
     setLoading(true)
     setError(null)
     try {
@@ -163,24 +209,39 @@ export default function EnvironmentDiff() {
         api.listFlags(envAId, { includeArchived: true }),
         api.listFlags(envBId, { includeArchived: true }),
       ])
+      if (id !== requestId.current) return
       setFlagsA(a)
       setFlagsB(b)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load flags')
+      if (id === requestId.current) setError(e instanceof Error ? e.message : 'Could not load the flags.')
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
   }, [envAId, envBId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+  }, [load])
 
-  async function sync(key: string, fromEnvId: string, toEnvId: string) {
+  /** Copying writes to the target, so it needs flag write there (and the protected permission if it is protected). */
+  const canCopyTo = (env: Environment) => can(P.flagWrite) && (!env.protected || can(P.flagWriteProtected))
+
+  async function sync(key: string, from: Environment, to: Environment, overwrites: boolean) {
+    if (overwrites) {
+      const ok = await confirm({
+        title: `Copy ${key} to ${to.name}?`,
+        message: `The flag in ${to.name} is replaced with its configuration from ${from.name}.`,
+        confirmLabel: `Copy to ${to.name}`,
+      })
+      if (!ok) return
+    }
     setSyncingKey(key)
     try {
-      await api.promoteFlag(fromEnvId, key, toEnvId)
+      await api.promoteFlag(from.id, key, to.id)
+      toast.success(`Copied ${key} to ${to.name}.`)
       await load()
     } catch (e) {
-      alert(e instanceof Error ? e.message : 'Sync failed')
+      toast.error(e instanceof Error ? e.message : `Could not copy ${key} to ${to.name}.`)
     } finally {
       setSyncingKey(null)
     }
@@ -190,112 +251,137 @@ export default function EnvironmentDiff() {
   const envB = environments.find(e => e.id === envBId)
   const diff = envAId && envBId && envAId !== envBId ? computeDiff(flagsA, flagsB) : null
 
-  return (
-    <div className="w-full space-y-5">
-      <div className="premium-card shadow-premium-lg border-none">
-        <div className="flex items-start gap-5 px-6 py-5 border-b border-gray-50 bg-white">
-          <div className="w-10 h-10 rounded-xl bg-brand-50 flex items-center justify-center shrink-0">
-            <GitCompare className="w-5 h-5 text-brand-600" />
-          </div>
-          <div className="flex-1">
-            <h2 className="text-gray-900 font-display font-bold text-sm tracking-tight">Compare environments</h2>
-            <p className="text-gray-400 text-xs mt-0.5">
-              See what's different before promoting — tags, owner, and archival state aren't
-              compared since they don't affect evaluation.
-            </p>
-          </div>
-        </div>
+  const header = (
+    <PageHeader
+      icon={GitCompare}
+      title="Compare environments"
+      description="See which flags differ between two environments and copy a flag across. Tags, owner and archive state are not compared because they do not affect evaluation."
+      actions={
+        environments.length >= 2 && (
+          <Button onClick={() => void load()} icon={<RotateCcw className="h-4 w-4" aria-hidden="true" />}>
+            Refresh
+          </Button>
+        )
+      }
+    />
+  )
 
-        <div className="p-6 space-y-5">
-          <div className="flex items-center gap-3 flex-wrap">
-            <EnvSelect environments={environments} value={envAId} onChange={setEnvAId} />
-            <button
-              onClick={() => { setEnvAId(envBId); setEnvBId(envAId) }}
-              className="p-2 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors"
-              aria-label="Swap environments"
-              title="Swap"
-            >
-              <ArrowLeftRight className="w-4 h-4" />
-            </button>
-            <EnvSelect environments={environments} value={envBId} onChange={setEnvBId} exclude={envAId} />
-            <button
-              onClick={() => void load()}
-              className="ml-auto flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-800 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" /> Refresh
-            </button>
-          </div>
-
-          {error && (
-            <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-600 text-sm">{error}</div>
-          )}
-
-          {envAId === envBId ? (
-            <p className="text-center text-gray-400 text-sm py-6">Pick two different environments to compare.</p>
-          ) : loading ? (
-            <div className="flex items-center justify-center h-32 text-gray-400 text-sm">Loading…</div>
-          ) : diff && envA && envB ? (
-            diff.onlyInA.length === 0 && diff.onlyInB.length === 0 && diff.different.length === 0 ? (
-              <p className="text-center text-brand-600 text-sm py-6 font-medium">
-                {envA.name} and {envB.name} are in sync ({diff.identicalCount} flag{diff.identicalCount !== 1 ? 's' : ''}).
-              </p>
-            ) : (
-              <div className="space-y-6">
-                <Section title={`Only in ${envA.name}`} count={diff.onlyInA.length}>
-                  {diff.onlyInA.map(f => (
-                    <FlagRow
-                      key={f.key}
-                      flagKey={f.key}
-                      action={{
-                        label: `Copy to ${envB.name}`,
-                        onClick: () => void sync(f.key, envA.id, envB.id),
-                        pending: syncingKey === f.key,
-                      }}
-                    />
-                  ))}
-                </Section>
-
-                <Section title={`Only in ${envB.name}`} count={diff.onlyInB.length}>
-                  {diff.onlyInB.map(f => (
-                    <FlagRow
-                      key={f.key}
-                      flagKey={f.key}
-                      action={{
-                        label: `Copy to ${envA.name}`,
-                        onClick: () => void sync(f.key, envB.id, envA.id),
-                        pending: syncingKey === f.key,
-                      }}
-                    />
-                  ))}
-                </Section>
-
-                <Section title="Different" count={diff.different.length}>
-                  {diff.different.map(({ a, fields }) => (
-                    <FlagRow
-                      key={a.key}
-                      flagKey={a.key}
-                      fields={fields}
-                      action={{
-                        label: `${envA.name} → ${envB.name}`,
-                        onClick: () => void sync(a.key, envA.id, envB.id),
-                        pending: syncingKey === a.key,
-                      }}
-                    />
-                  ))}
-                </Section>
-
-                {diff.identicalCount > 0 && (
-                  <p className="text-xs text-gray-400">
-                    {diff.identicalCount} other flag{diff.identicalCount !== 1 ? 's' : ''} identical.
-                  </p>
-                )}
-              </div>
-            )
-          ) : (
-            <p className="text-center text-gray-400 text-sm py-6">Need at least two environments to compare.</p>
-          )}
-        </div>
+  if (environments.length < 2) {
+    return (
+      <div>
+        {header}
+        <Card>
+          <EmptyState
+            icon={GitCompare}
+            title="You need two environments to compare"
+            description="This project has only one environment. Add another (for example Staging) and you can compare and copy flags between them."
+            action={
+              <Link to="/environments" className={buttonClass('primary')}>
+                Go to Environments
+              </Link>
+            }
+          />
+        </Card>
       </div>
+    )
+  }
+
+  const readOnlyA = envA && !canCopyTo(envA)
+  const readOnlyB = envB && !canCopyTo(envB)
+  const copyAction = (key: string, from: Environment, to: Environment, overwrites: boolean) =>
+    canCopyTo(to)
+      ? {
+          label: `Copy to ${to.name}`,
+          onClick: () => void sync(key, from, to, overwrites),
+          pending: syncingKey === key,
+        }
+      : undefined
+
+  return (
+    <div className="space-y-5">
+      {header}
+
+      <Card className="p-5">
+        <div className="flex flex-wrap items-end gap-3">
+          <EnvSelect id="diff-env-a" label="Compare" environments={environments} value={envAId} onChange={setEnvAId} />
+          <IconButton
+            label="Swap the two environments"
+            icon={<ArrowLeftRight />}
+            onClick={() => {
+              setEnvAId(envBId)
+              setEnvBId(envAId)
+            }}
+            className="mb-0.5"
+          />
+          <EnvSelect id="diff-env-b" label="With" environments={environments} value={envBId} onChange={setEnvBId} exclude={envAId} />
+        </div>
+      </Card>
+
+      {(readOnlyA || readOnlyB) && envA && envB && (
+        <Notice tone="info">
+          {readOnlyA && readOnlyB
+            ? `You can compare these environments, but you do not have permission to change flags in ${envA.name} or ${envB.name}, so copying is not offered.`
+            : `You do not have permission to change flags in ${readOnlyA ? envA.name : envB.name}, so copying into it is not offered.`}
+        </Notice>
+      )}
+
+      <ErrorBanner message={error} onRetry={() => void load()} />
+
+      {envAId === envBId ? (
+        <Card>
+          <EmptyState title="Pick two different environments" description="Choose another environment in “With” to see what differs." />
+        </Card>
+      ) : loading ? (
+        <Loading label="Comparing flags…" />
+      ) : diff && envA && envB && !error ? (
+        diff.onlyInA.length === 0 && diff.onlyInB.length === 0 && diff.different.length === 0 ? (
+          <Card>
+            <EmptyState
+              icon={CheckCircle2}
+              title={`${envA.name} and ${envB.name} are in sync`}
+              description={`All ${diff.identicalCount} flag${diff.identicalCount !== 1 ? 's' : ''} evaluate the same way in both.`}
+            />
+          </Card>
+        ) : (
+          <div className="space-y-5">
+            <Section
+              title={`Only in ${envA.name}`}
+              description={`These flags do not exist in ${envB.name} yet.`}
+              count={diff.onlyInA.length}
+            >
+              {diff.onlyInA.map(f => (
+                <FlagRow key={f.key} flagKey={f.key} action={copyAction(f.key, envA, envB, false)} />
+              ))}
+            </Section>
+
+            <Section
+              title={`Only in ${envB.name}`}
+              description={`These flags do not exist in ${envA.name} yet.`}
+              count={diff.onlyInB.length}
+            >
+              {diff.onlyInB.map(f => (
+                <FlagRow key={f.key} flagKey={f.key} action={copyAction(f.key, envB, envA, false)} />
+              ))}
+            </Section>
+
+            <Section
+              title="Different"
+              description={`Copying replaces the flag in ${envB.name} with its configuration from ${envA.name}.`}
+              count={diff.different.length}
+            >
+              {diff.different.map(({ a, fields }) => (
+                <FlagRow key={a.key} flagKey={a.key} fields={fields} action={copyAction(a.key, envA, envB, true)} />
+              ))}
+            </Section>
+
+            {diff.identicalCount > 0 && (
+              <p className="text-sm text-gray-600">
+                {diff.identicalCount} other flag{diff.identicalCount !== 1 ? 's are' : ' is'} identical.
+              </p>
+            )}
+          </div>
+        )
+      ) : null}
     </div>
   )
 }

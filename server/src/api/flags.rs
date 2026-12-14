@@ -1,4 +1,7 @@
-use crate::auth::{AuthContext, get_session_claims};
+use crate::audit_events::{self as audit, FlagAction, FlagChange};
+use crate::auth::{Actor, AuthContext, SessionClaims, get_session_claims};
+use crate::authz::{self, EnvAccess, Permission};
+use crate::sessions::ClientInfo;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -70,16 +73,16 @@ pub struct EnvFlagPath {
 // Project access helper
 // ---------------------------------------------------------------------------
 
-/// Verifies the caller can access the project that owns `env_id`.
-/// Workspace admins always pass, an SDK key only for its bound environment,
-/// and everyone else must be a project member.
+/// Verifies the caller can read the project that owns `env_id`
+/// ([`Permission::ProjectRead`]). Workspace admins always pass, an SDK key
+/// only for its bound environment.
 pub(super) async fn check_env_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
     env_id: &str,
 ) -> Result<(), StatusCode> {
-    if let Some(claims) = get_session_claims(jar) {
-        crate::auth::check_env_role(db, &claims, env_id, false).await?;
+    if get_session_claims(jar).is_some() {
+        authz::env_access(db, jar, env_id, Permission::ProjectRead).await?;
     } else {
         check_sdk_key_env(jar, env_id)?;
     }
@@ -96,8 +99,9 @@ pub(super) fn check_sdk_key_env(jar: &AuthContext, env_id: &str) -> Result<(), S
 }
 
 /// Authorizes analytics ingest (impressions and goal events). SDK keys may
-/// report only for their own environment; users and PATs need write access to
-/// the environment, so a viewer or `read_only` token cannot skew experiments.
+/// report only for their own environment; users and PATs need
+/// [`Permission::AnalyticsIngest`] (and a writing token), so a viewer or
+/// `read_only` token cannot skew experiments.
 pub(super) async fn check_ingest_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
@@ -105,20 +109,56 @@ pub(super) async fn check_ingest_access(
 ) -> Result<(), StatusCode> {
     if get_session_claims(jar).is_some() {
         crate::auth::check_write_scope_ctx(jar)?;
-        return check_env_write_access(db, jar, env_id).await;
+        authz::env_access(db, jar, env_id, Permission::AnalyticsIngest).await?;
+        return Ok(());
     }
     check_sdk_key_env(jar, env_id)
 }
 
-pub(super) async fn check_env_write_access(
+/// The caller's access for a flag write in `env_id`: [`Permission::FlagWrite`],
+/// or [`Permission::FlagWriteProtected`] when the environment is protected.
+/// The protection is read again under the environment lock
+/// ([`lock_environment_state`]) before the write commits.
+pub(crate) async fn flag_write_access(
     db: &sqlx::PgPool,
     jar: &AuthContext,
     env_id: &str,
-) -> Result<(), StatusCode> {
-    if let Some(claims) = get_session_claims(jar) {
-        crate::auth::check_env_role(db, &claims, env_id, true).await?;
-    }
-    Ok(())
+) -> Result<EnvAccess, StatusCode> {
+    let access = authz::env_access(db, jar, env_id, Permission::ProjectRead).await?;
+    access.require_flag_write(access.protected)?;
+    Ok(access)
+}
+
+/// The environment's policy, read under a lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EnvLock {
+    pub require_approval: bool,
+    pub protected: bool,
+}
+
+/// [`lock_environment`], returning protection too: write handlers re-check
+/// [`EnvAccess::require_flag_write`] with it, so a protection change
+/// committed after the first check cannot let the write through (the
+/// policy update needs a row lock this shared lock excludes).
+pub(crate) async fn lock_environment_state(
+    tx: &mut sqlx::PgTransaction<'_>,
+    env_id: &str,
+) -> Result<EnvLock, StatusCode> {
+    let row: (bool, bool) = sqlx::query_as(
+        "SELECT require_approval, protected FROM environments WHERE id = $1::uuid FOR SHARE",
+    )
+    .bind(env_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Environment lock failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(EnvLock {
+        require_approval: row.0,
+        protected: row.1,
+    })
 }
 
 /// Serialize approval-policy changes with mutations of this environment.
@@ -151,9 +191,9 @@ pub(crate) async fn lock_environment(
 pub(crate) async fn lock_environment_for_segment_write(
     tx: &mut sqlx::PgTransaction<'_>,
     env_id: &str,
-) -> Result<bool, StatusCode> {
-    sqlx::query_scalar(
-        "SELECT require_approval FROM environments WHERE id = $1::uuid FOR NO KEY UPDATE",
+) -> Result<EnvLock, StatusCode> {
+    let row: (bool, bool) = sqlx::query_as(
+        "SELECT require_approval, protected FROM environments WHERE id = $1::uuid FOR NO KEY UPDATE",
     )
     .bind(env_id)
     .fetch_optional(&mut **tx)
@@ -162,7 +202,11 @@ pub(crate) async fn lock_environment_for_segment_write(
         error!(error = %e, "Environment lock failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?
-    .ok_or(StatusCode::NOT_FOUND)
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(EnvLock {
+        require_approval: row.0,
+        protected: row.1,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -386,17 +430,18 @@ async fn list_flags(
 /// (the same contract as a queued PATCH): nothing reaches `flags`, SDK
 /// snapshots or the stream until a different person approves it. A second
 /// pending creation of the same key is `409`.
-#[instrument(skip(state, jar, req), fields(flag_key = %req.flag.key))]
+#[instrument(skip(state, jar, client, req), fields(flag_key = %req.flag.key))]
 async fn create_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(env_id): Path<String>,
     Json(req): Json<CreateFlagRequest>,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
 
-    check_env_access(&state.db, &jar, &env_id).await?;
-    // A `propose` token never creates flags (`require_editor` already refuses
+    flag_write_access(&state.db, &jar, &env_id).await?;
+    // A `propose` token never creates flags (`require_project_write` already refuses
     // the route; this is defence in depth). A created flag is served to SDKs at
     // once, and even a disabled one changes what code that already reads the
     // key gets (`false` instead of its own default) — with no review. Creating
@@ -412,11 +457,19 @@ async fn create_flag(
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let protected = lock_environment(&mut tx, &env_id).await?;
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let env = lock_environment_state(&mut tx, &env_id).await?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
 
-    if protected && !is_inert(&req.flag) {
-        let requested_by = actor_email.ok_or(StatusCode::UNAUTHORIZED)?;
+    if env.require_approval && !is_inert(&req.flag) {
+        let requested_by = actor.ok_or(StatusCode::UNAUTHORIZED)?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM flags WHERE key = $1 AND environment_id = $2::uuid)",
         )
@@ -440,8 +493,17 @@ async fn create_flag(
             &env_id,
             &req.flag.key,
             &body,
-            &requested_by,
+            requested_by,
             super::change_requests::Action::Create,
+        )
+        .await?;
+        super::change_requests::audit_request(
+            &mut tx,
+            &audit::Actor::from_request(&jar),
+            &client,
+            audit::Action::ChangeRequestCreate,
+            (cr.id, &env_id),
+            json!({ "flag_key": cr.flag_key, "kind": cr.action, "requested_by": cr.requested_by }),
         )
         .await?;
         tx.commit()
@@ -456,7 +518,7 @@ async fn create_flag(
                 &env_id,
                 &req.flag.key,
                 cr.id,
-                Some(&requested_by),
+                Some(requested_by.email),
                 None,
             ),
         );
@@ -464,13 +526,27 @@ async fn create_flag(
         return Ok((StatusCode::ACCEPTED, Json(cr)).into_response());
     }
 
-    // An existing key is never overwritten in a protected environment (that
+    // An existing key is never overwritten in an approval-gated environment (that
     // would bypass approval).
-    let created = insert_flag_in_tx(&mut tx, &env_id, req, !protected).await?;
+    let created = insert_flag_in_tx(&mut tx, &env_id, req, !env.require_approval).await?;
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &env_id,
+            flag_key: &created.result.flag.key,
+            action: FlagAction::Create,
+            before: None,
+            after: Some(&created.data),
+            metadata: None,
+        },
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let created = emit_create(&state, &env_id, created, actor_email.as_deref(), None).await;
+    let created = emit_create(&state, &env_id, created, actor, None).await;
     info!(env_id = %env_id, "Flag created/replaced");
     Ok(Json(created).into_response())
 }
@@ -549,27 +625,32 @@ pub(crate) async fn create_from_request_in_tx(
     insert_flag_in_tx(tx, env_id, req, false).await
 }
 
-/// Side effects of a committed creation: audit, publish, webhook.
+/// Writes a flag change to both audit logs inside the change's transaction
+/// (M6): if either insert fails, the change rolls back.
+pub(crate) async fn audit_flag(
+    conn: &mut sqlx::PgConnection,
+    actor: &audit::Actor,
+    client: &ClientInfo,
+    change: FlagChange<'_>,
+) -> Result<(), StatusCode> {
+    audit::record_flag(conn, actor, client, change)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to write the flag audit records; change rolled back");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Side effects of a committed creation (its audit records were written in
+/// its transaction): publish, webhook.
 pub(crate) async fn emit_create(
     state: &AppState,
     env_id: &str,
     created: CreatedFlag,
-    actor_email: Option<&str>,
+    actor: Option<Actor<'_>>,
     metadata: Option<&serde_json::Value>,
 ) -> FlagWithMetadata {
     let key = created.result.flag.key.clone();
-    super::audit::log_audit_event(
-        &state.db,
-        env_id,
-        &key,
-        actor_email,
-        "CREATE",
-        None,
-        Some(&created.data),
-        metadata,
-    )
-    .await;
-
     publish_flag_change(
         state,
         env_id,
@@ -584,7 +665,7 @@ pub(crate) async fn emit_create(
         env_id,
         &key,
         Some(&created.data),
-        actor_email,
+        actor.map(|a| a.email),
         metadata,
     );
     crate::notify::notify(state.clone(), env_id.to_string(), wh_payload);
@@ -619,20 +700,29 @@ async fn get_flag(
     Ok(Json(flag))
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn delete_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<StatusCode, StatusCode> {
-    check_env_access(&state.db, &jar, &path.env_id).await?;
+    flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if lock_environment(&mut tx, &path.env_id).await? {
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -649,24 +739,28 @@ async fn delete_flag(
         StatusCode::INTERNAL_SERVER_ERROR
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let before_data: Option<serde_json::Value> = row.try_get("data").ok();
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &path.env_id,
+            flag_key: &path.key,
+            action: FlagAction::Delete,
+            before: before_data.as_ref(),
+            after: None,
+            metadata: None,
+        },
+    )
+    .await?;
 
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let before_data: Option<serde_json::Value> = row.try_get("data").ok();
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
-    super::audit::log_audit_event(
-        &state.db,
-        &path.env_id,
-        &path.key,
-        actor_email.as_deref(),
-        "DELETE",
-        before_data.as_ref(),
-        None,
-        None,
-    )
-    .await;
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
 
     // The deleted row's last revision: a later re-create always gets a higher
     // one, so SDKs ignore this delete if it arrives after that re-create.
@@ -681,7 +775,7 @@ async fn delete_flag(
         &path.env_id,
         &path.key,
         before_data.as_ref(),
-        actor_email.as_deref(),
+        actor.map(|a| a.email),
         None,
     );
     crate::notify::notify(state.clone(), path.env_id.clone(), wh_payload);
@@ -704,7 +798,7 @@ pub(super) async fn merge_and_validate(
     db: impl sqlx::PgExecutor<'_>,
     env_id: &str,
     key: &str,
-    mut patch: serde_json::Value,
+    patch: serde_json::Value,
 ) -> Result<
     (
         serde_json::Value,
@@ -715,6 +809,44 @@ pub(super) async fn merge_and_validate(
     ),
     StatusCode,
 > {
+    if !patch.is_object() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let before_val: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM flags WHERE key = $1 AND environment_id = $2::uuid")
+            .bind(key)
+            .bind(env_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "PostgreSQL read failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .ok_or_else(|| {
+                info!("Flag not found for PATCH");
+                StatusCode::NOT_FOUND
+            })?;
+    let (flag_val, flag, new_tags, new_owner_email) = merge_patch(&before_val, patch)?;
+    Ok((before_val, flag_val, flag, new_tags, new_owner_email))
+}
+
+/// What [`merge_patch`] produces: the merged data, the flag it parses to,
+/// and the `tags` / `owner_email` the patch set (outer `None`: unchanged).
+pub(crate) type MergedPatch = (
+    serde_json::Value,
+    Flag,
+    Option<Vec<String>>,
+    Option<Option<String>>,
+);
+
+/// The pure part of [`merge_and_validate`]: `patch` merged over the stored
+/// `before` data and validated, with `tags`/`owner_email` pulled out. No
+/// database access, so the write path runs it on the row it already holds
+/// (M8: one round trip fewer under the flag's row lock).
+pub(crate) fn merge_patch(
+    before_val: &serde_json::Value,
+    mut patch: serde_json::Value,
+) -> Result<MergedPatch, StatusCode> {
     if !patch.is_object() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -734,21 +866,6 @@ pub(super) async fn merge_and_validate(
             new_owner_email = Some(v.as_str().map(str::to_string));
         }
     }
-
-    let before_val: serde_json::Value =
-        sqlx::query_scalar("SELECT data FROM flags WHERE key = $1 AND environment_id = $2::uuid")
-            .bind(key)
-            .bind(env_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "PostgreSQL read failed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-            .ok_or_else(|| {
-                info!("Flag not found for PATCH");
-                StatusCode::NOT_FOUND
-            })?;
 
     let mut flag_val = before_val.clone();
     if let (serde_json::Value::Object(map), serde_json::Value::Object(patch_map)) =
@@ -776,7 +893,7 @@ pub(super) async fn merge_and_validate(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    Ok((before_val, flag_val, flag, new_tags, new_owner_email))
+    Ok((flag_val, flag, new_tags, new_owner_email))
 }
 
 /// Flag mutation and its before/after values, held until the enclosing transaction commits.
@@ -790,18 +907,21 @@ pub(crate) struct AppliedPatch {
 
 pub(crate) async fn apply_patch_in_tx(
     db_tx: &mut sqlx::PgTransaction<'_>,
+    _env_locked: &EnvLock,
     env_id: &str,
     key: &str,
     patch: serde_json::Value,
 ) -> Result<AppliedPatch, StatusCode> {
-    // Every patch path (direct, scheduled, change-request approval) serializes
-    // with segment writes here, before taking the flag's row lock.
-    lock_environment(db_tx, env_id).await?;
-
-    // Re-select FOR UPDATE inside the write transaction — `merge_and_validate`
-    // above may have run against a plain (non-locking) read for a dry-run.
+    // Every patch path (direct, scheduled, change-request approval) already
+    // holds the environment's shared lock (`_env_locked`, from
+    // `lock_environment_state`), so it serializes with segment writes before
+    // taking the flag's row lock (M8: not taken a second time).
+    //
+    // The row lock and the stored data in one statement (M8): writers of one
+    // flag queue on this lock, so every round trip after it lengthens the
+    // queue. The merge below is pure.
     let rec = sqlx::query(
-        "SELECT tags, owner_email, archived_at FROM flags \
+        "SELECT data, tags, owner_email, archived_at FROM flags \
          WHERE key = $1 AND environment_id = $2::uuid FOR UPDATE",
     )
     .bind(key)
@@ -814,8 +934,11 @@ pub(crate) async fn apply_patch_in_tx(
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
 
-    let (before_val, flag_val, flag, new_tags, new_owner_email) =
-        merge_and_validate(&mut **db_tx, env_id, key, patch).await?;
+    let before_val: serde_json::Value = rec.try_get("data").map_err(|e| {
+        error!(error = %e, "Stored flag data unreadable");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let (flag_val, flag, new_tags, new_owner_email) = merge_patch(&before_val, patch)?;
 
     // Only touch tags/owner_email if the patch provided them — otherwise keep
     // whatever is already stored (read above under the same row lock).
@@ -853,27 +976,44 @@ pub(crate) async fn apply_patch_in_tx(
     })
 }
 
-/// Emit side effects only after the flag and workflow status have committed.
+/// The audit records of an applied patch, written in its transaction.
+/// `metadata`: the change request or scheduled change that applied it.
+pub(crate) async fn audit_patch(
+    conn: &mut sqlx::PgConnection,
+    actor: &audit::Actor,
+    client: &ClientInfo,
+    env_id: &str,
+    key: &str,
+    applied: &AppliedPatch,
+    metadata: Option<&serde_json::Value>,
+) -> Result<(), StatusCode> {
+    audit_flag(
+        conn,
+        actor,
+        client,
+        FlagChange {
+            environment_id: env_id,
+            flag_key: key,
+            action: FlagAction::Update,
+            before: Some(&applied.before),
+            after: Some(&applied.data),
+            metadata,
+        },
+    )
+    .await
+}
+
+/// Emit side effects only after the flag and workflow status (and their
+/// audit records) have committed: publish, webhook.
 pub(crate) async fn emit_patch(
     state: &AppState,
     env_id: &str,
     key: &str,
     applied: AppliedPatch,
-    actor_email: Option<&str>,
+    actor: Option<Actor<'_>>,
     scheduled_change_id: Option<&str>,
 ) -> FlagWithMetadata {
     let metadata = scheduled_change_id.map(|id| json!({"scheduled_change_id": id}));
-    super::audit::log_audit_event(
-        &state.db,
-        env_id,
-        key,
-        actor_email,
-        "UPDATE",
-        Some(&applied.before),
-        Some(&applied.data),
-        metadata.as_ref(),
-    )
-    .await;
 
     publish_flag_change(
         state,
@@ -893,7 +1033,7 @@ pub(crate) async fn emit_patch(
         env_id,
         key,
         Some(&applied.data),
-        actor_email,
+        actor.map(|a| a.email),
         metadata.as_ref(),
     );
     crate::notify::notify(state.clone(), env_id.to_string(), wh_payload);
@@ -914,49 +1054,72 @@ pub(crate) async fn emit_patch(
 ///
 /// A `propose` token's patch is always queued this way, approval required or
 /// not: such a token never applies a change itself.
-#[instrument(skip(state, jar, patch), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client, patch), fields(flag_key = %path.key))]
 async fn patch_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
     Json(patch): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
 
-    check_env_access(&state.db, &jar, &path.env_id).await?;
+    // Queuing a change request needs the same permission as applying the
+    // change: an approver applies it, but the request is the caller's.
+    flag_write_access(&state.db, &jar, &path.env_id).await?;
 
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let require_approval = lock_environment(&mut tx, &path.env_id).await?;
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    authz::require_locked(
+        &mut tx,
+        &jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
+    let require_approval = env.require_approval;
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
     if !require_approval && !crate::auth::is_propose_token(&jar) {
-        let applied = apply_patch_in_tx(&mut tx, &path.env_id, &path.key, patch).await?;
+        let applied = apply_patch_in_tx(&mut tx, &env, &path.env_id, &path.key, patch).await?;
+        audit_patch(
+            &mut tx,
+            &audit::Actor::from_request(&jar),
+            &client,
+            &path.env_id,
+            &path.key,
+            &applied,
+            None,
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let updated = emit_patch(
-            &state,
-            &path.env_id,
-            &path.key,
-            applied,
-            actor_email.as_deref(),
-            None,
-        )
-        .await;
+        let updated = emit_patch(&state, &path.env_id, &path.key, applied, actor, None).await;
         return Ok(Json(updated).into_response());
     }
-    let requested_by = actor_email.ok_or(StatusCode::UNAUTHORIZED)?;
+    let requested_by = actor.ok_or(StatusCode::UNAUTHORIZED)?;
     merge_and_validate(&mut *tx, &path.env_id, &path.key, patch.clone()).await?;
     let cr = super::change_requests::create_change_request(
         &mut *tx,
         &path.env_id,
         &path.key,
         &patch,
-        &requested_by,
+        requested_by,
         super::change_requests::Action::Update,
+    )
+    .await?;
+    super::change_requests::audit_request(
+        &mut tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        audit::Action::ChangeRequestCreate,
+        (cr.id, &path.env_id),
+        json!({ "flag_key": cr.flag_key, "kind": cr.action, "requested_by": cr.requested_by }),
     )
     .await?;
     tx.commit()
@@ -973,7 +1136,7 @@ async fn patch_flag(
             &path.env_id,
             &path.key,
             cr.id,
-            Some(&requested_by),
+            Some(requested_by.email),
             None,
         ),
     );
@@ -987,10 +1150,11 @@ async fn patch_flag(
 /// Copies a flag's configuration from one environment to another (the target
 /// environment is specified in the JSON body as `target_env_id`).
 /// This is the "promote to production" flow.
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn promote_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<Flag>, StatusCode> {
@@ -1000,14 +1164,23 @@ async fn promote_flag(
         .and_then(|v| v.as_str())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?
         .to_string();
-    check_env_write_access(&state.db, &jar, &target_env_id).await?;
+    // The target may be in another project: its own permissions decide.
+    flag_write_access(&state.db, &jar, &target_env_id).await?;
 
     let mut db_tx = state.db.begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    if lock_environment(&mut db_tx, &target_env_id).await? {
+    let env = lock_environment_state(&mut db_tx, &target_env_id).await?;
+    authz::require_locked(
+        &mut db_tx,
+        &jar,
+        &target_env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
+    if env.require_approval {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -1045,24 +1218,29 @@ async fn promote_flag(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let promote_meta = serde_json::json!({"from_env_id": path.env_id, "to_env_id": target_env_id});
+    audit_flag(
+        &mut db_tx,
+        &audit::Actor::from_request(&jar),
+        &client,
+        FlagChange {
+            environment_id: &target_env_id,
+            flag_key: &path.key,
+            action: FlagAction::Promote,
+            before: None,
+            after: Some(&flag_val),
+            metadata: Some(&promote_meta),
+        },
+    )
+    .await?;
+
     db_tx.commit().await.map_err(|e| {
         error!(error = %e, "Transaction commit failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let actor_email = get_session_claims(&jar).map(|c| c.email);
-    let promote_meta = serde_json::json!({"from_env_id": path.env_id, "to_env_id": target_env_id});
-    super::audit::log_audit_event(
-        &state.db,
-        &target_env_id,
-        &path.key,
-        actor_email.as_deref(),
-        "PROMOTE",
-        None,
-        Some(&flag_val),
-        Some(&promote_meta),
-    )
-    .await;
+    let claims = get_session_claims(&jar);
+    let actor = claims.as_ref().map(SessionClaims::actor);
 
     publish_flag_change(&state, &target_env_id, &flag, revision, "promote_flag").await;
 
@@ -1071,7 +1249,7 @@ async fn promote_flag(
         &target_env_id,
         &path.key,
         Some(&flag_val),
-        actor_email.as_deref(),
+        actor.map(|a| a.email),
         Some(&promote_meta),
     );
     crate::notify::notify(state.clone(), target_env_id.clone(), wh_payload);
@@ -1096,11 +1274,28 @@ async fn promote_flag(
 async fn set_archived(
     state: &AppState,
     jar: &AuthContext,
+    client: &ClientInfo,
     path: &EnvFlagPath,
     archived: bool,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    check_env_access(&state.db, jar, &path.env_id).await?;
+    flag_write_access(&state.db, jar, &path.env_id).await?;
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Re-checked under the environment lock (M8, review C-A3), as every other
+    // flag write: a demotion or a protection change that commits first is
+    // seen here.
+    let env = lock_environment_state(&mut tx, &path.env_id).await?;
+    authz::require_locked(
+        &mut tx,
+        jar,
+        &path.env_id,
+        &[authz::flag_write_permission(env.protected)],
+    )
+    .await?;
     let row = sqlx::query(
         "UPDATE flags SET archived_at = CASE WHEN $3 THEN NOW() ELSE NULL END \
          WHERE key = $1 AND environment_id = $2::uuid \
@@ -1109,7 +1304,7 @@ async fn set_archived(
     .bind(&path.key)
     .bind(&path.env_id)
     .bind(archived)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         error!(error = %e, "PostgreSQL update failed");
@@ -1120,40 +1315,51 @@ async fn set_archived(
     let flag_with_metadata =
         row_to_flag_with_metadata(&row).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let actor_email = get_session_claims(jar).map(|c| c.email);
     let metadata = json!({ "archived": archived });
-    super::audit::log_audit_event(
-        &state.db,
-        &path.env_id,
-        &path.key,
-        actor_email.as_deref(),
-        if archived { "ARCHIVE" } else { "UNARCHIVE" },
-        None,
-        None,
-        Some(&metadata),
+    audit_flag(
+        &mut tx,
+        &audit::Actor::from_request(jar),
+        client,
+        FlagChange {
+            environment_id: &path.env_id,
+            flag_key: &path.key,
+            action: if archived {
+                FlagAction::Archive
+            } else {
+                FlagAction::Unarchive
+            },
+            before: None,
+            after: None,
+            metadata: Some(&metadata),
+        },
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!(env_id = %path.env_id, archived, "Flag archive state changed");
     Ok(Json(flag_with_metadata))
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn archive_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    set_archived(&state, &jar, &path, true).await
+    set_archived(&state, &jar, &client, &path, true).await
 }
 
-#[instrument(skip(state, jar), fields(flag_key = %path.key))]
+#[instrument(skip(state, jar, client), fields(flag_key = %path.key))]
 async fn unarchive_flag(
     State(state): State<AppState>,
     jar: AuthContext,
+    client: ClientInfo,
     Path(path): Path<EnvFlagPath>,
 ) -> Result<Json<FlagWithMetadata>, StatusCode> {
-    set_archived(&state, &jar, &path, false).await
+    set_archived(&state, &jar, &client, &path, false).await
 }
 
 // ---------------------------------------------------------------------------

@@ -10,24 +10,20 @@ evaluation. Checkgate layers governance on top of flags without slowing down the
 
 ## Roles & access control
 
-Three roles gate every action — `admin`, `editor`, and `viewer` — applied both at the workspace
-level and per project. See [Core Concepts → Users and Roles](/guide/concepts#users-and-roles) for
-the full matrix. In short: editors manage flags; only admins manage users, environments, SDK
-keys, and webhooks; viewers are read-only.
+Workspace administrators can do everything. Everyone else gets permissions per project through a **role**:
 
-## Audit log
+- **Viewer** reads.
+- **Editor** changes flags, segments and experiments and approves changes.
+- **Project admin** also manages members, environments and SDK keys.
+- **Custom roles** hold any set of project permissions.
 
-Every flag mutation is recorded — **who** changed **what**, **when**, and the **before/after**
-state. The **Audit Log** page is a searchable history covering create, update, delete, promote,
-archive, and unarchive actions, filterable by flag key. It's the first place to look during an
-incident ("what changed right before this broke?"). See the
-[API reference](/api-reference#audit-log).
+Environments can be **protected**, so that changing them takes an extra permission. Webhooks and chat alerts stay with workspace administrators. See [Roles and permissions](/guide/roles-and-permissions) for the full list and the rules that stop privilege escalation.
 
 ## Change requests (approvals)
 
 Each environment has a **`require_approval`** toggle. When it's on, a flag `PATCH` is **not**
-applied immediately — it's captured as a pending **change request** that a *different* editor or
-admin must review (self-approval is blocked). Since 0.2.0 the same goes for **creating** a flag
+applied immediately — it's captured as a pending **change request** that a *different* person
+with the `change.approve` permission must review (self-approval is blocked). Since 0.2.0 the same goes for **creating** a flag
 that would serve anything: an enabled flag, or a disabled one with its own off value, becomes a
 pending `create` request, and nothing reaches SDKs until it is approved.
 
@@ -86,21 +82,25 @@ and ownership are ignored). Each difference offers a one-click sync, complementi
 
 ## Personal access tokens
 
-For CI/CD, Terraform, and scripts, mint a **personal access token**. SDK keys are public and can
-only reach the SDK endpoints (stream, snapshot, reading flags, impressions and events):
+For CI/CD, Terraform and other automation, use a [service account](/guide/service-accounts) token;
+a **personal access token** acts as you, for your own scripts. SDK keys are public and can only
+reach the SDK endpoints (stream, snapshot, reading flags, impressions and events):
 
 - A token acts as its owning user (same role, same project memberships) and can be capped to
   **`read_only`**, or to **`propose`**: reads, plus proposing flag changes that someone else must
   approve — every edit becomes a pending change request, and the token can never create a flag
   or approve, reject or apply anything. Use it for AI agents
   ([MCP server](/ecosystem/mcp)).
-- Tokens are **SHA-256 hashed at rest**, support optional expiry, and are strictly self-service —
-  you can only list, create, and revoke your own.
+- Tokens are **SHA-256 hashed at rest** and support optional expiry. You create your own;
+  workspace administrators can also list and revoke anyone's tokens (**Users**), and disabling an
+  account stops all of its tokens.
+- Without [single sign-on enforcement](/sso/enforcement#personal-access-tokens), a token can be
+  created without an expiry. Set `expires_in_days` and rotate tokens instead.
 - A token cannot mint a more-privileged replacement for itself (`read_only` < `propose` <
   `read_write`).
 
-Manage tokens under **Settings → Personal access tokens** (the Settings entry is in the sidebar for
-admins; other users open `/settings` directly), or via the
+Manage your tokens under **My account → Personal access tokens** (open **My account** from your
+name at the bottom of the sidebar), or via the
 [Personal Access Tokens API](/api-reference#personal-access-tokens).
 
 ## See also

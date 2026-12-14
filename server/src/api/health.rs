@@ -94,14 +94,18 @@ async fn visible_environments(
     // Sessions and PATs (either scope — this is a read) carry a user; SDK keys
     // never reach these routes (`sdk_key_route_allowed`), but refuse them anyway.
     let claims = get_session_claims(ctx).ok_or(StatusCode::FORBIDDEN)?;
-    if claims.role == "admin" {
+    if crate::authz::is_workspace_admin(&claims) {
         return Ok((true, None));
     }
-    let envs: Vec<String> = sqlx::query_scalar(
-        "SELECT e.id::text FROM environments e \
-         JOIN project_members pm ON pm.project_id = e.project_id \
-         WHERE pm.user_id = $1",
-    )
+    let envs: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT e.id::text FROM environments e \
+         JOIN ",
+        crate::authz::effective_grants_sql!(),
+        " g ON g.project_id = e.project_id \
+         JOIN roles r ON r.id = g.role_id \
+         WHERE g.user_id = $1 AND ",
+        crate::authz::role_reads_project_sql!()
+    ))
     .bind(claims.user_id)
     .fetch_all(&state.db)
     .await

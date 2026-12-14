@@ -26,11 +26,15 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 WORKDIR /src
 COPY . .
+# The server measured is the one the image ships (`release-server`: thin LTO,
+# one codegen unit); the core throughput example keeps `release` so its
+# numbers stay comparable with earlier published results.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p server --bin server --example throughput \
+    cargo build --profile release-server --locked -p server --bin server \
+    && cargo build --release --locked -p server --example throughput \
     && mkdir -p /out \
-    && cp target/release/server target/release/examples/throughput /out/
+    && cp target/release-server/server target/release/examples/throughput /out/
 WORKDIR /src/sdks/nodejs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
