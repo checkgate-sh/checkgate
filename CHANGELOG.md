@@ -55,12 +55,13 @@ start: back up the database, and stop every 0.2.x server first.
 
 - Approvals, disabling accounts and scheduled changes are safe under
   concurrent use: a conflict answers `409` and can be retried.
-- Audit log exports stop as soon as the caller's access ends, on every server.
+- Audit log exports stop when the caller's access ends, on every server: at
+  once when the change is announced, otherwise within 30 seconds.
 
 ### Resource use
 
-- The dashboard's first download at sign-in is 214 KB instead of 870 KB
-  (compressed, cached assets; nothing is fetched before sign-in).
+- The dashboard's assets are compressed and cached, and the sign-in page no
+  longer downloads the code of the other pages.
 
 ### Known limitations
 

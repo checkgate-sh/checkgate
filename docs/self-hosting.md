@@ -230,7 +230,7 @@ The image is multi-architecture: `linux/amd64` and `linux/arm64`. Docker selects
 | `CHECKGATE_PUBLIC_URL` | _(unset)_ | The address people use to open Checkgate, e.g. `https://flags.example.com`. Required to turn on single sign-on: callback URLs are built from it, never from the request |
 | `CHECKGATE_SECRET_KEY` / `CHECKGATE_SECRET_KEY_FILE` | _(unset)_ | 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts identity-provider client secrets stored in the database. Same value on every server; must differ from `SESSION_SECRET`. If it is lost or changed, stored client secrets must be entered again (see [Rotating secrets](#rotating-secrets)) |
 | `CHECKGATE_OIDC_<SHORT_NAME>_CLIENT_SECRET` (or `…_FILE`) and `CHECKGATE_OIDC_<SHORT_NAME>_ISSUER` | _(unset)_ | A provider's client secret from the environment instead of the database, sent only to that issuer. `<SHORT_NAME>` is the provider's short name, upper-cased, with `-` as `_` |
-| `OIDC_ALLOW_PRIVATE_ISSUERS` | `true` | Whether identity providers may be on loopback or private networks. Link-local and cloud-metadata addresses are always refused |
+| `OIDC_ALLOW_PRIVATE_ISSUERS` | `true` | Whether identity providers may be on loopback or private networks. Link-local addresses (including `169.254.169.254`) and `fd00:ec2::254` are always refused; metadata addresses on private ranges (such as `100.100.100.200`) only when this is `false` |
 | `OIDC_EXTRA_CA_FILE` | _(unset)_ | PEM certificates to trust in addition to the public roots, for a provider behind a private CA (for example a self-hosted Kanidm) |
 | `OIDC_HTTPS_PROXY` | _(unset)_ | The only proxy identity-provider requests use. `HTTP(S)_PROXY` are ignored for them |
 | `OIDC_CLOCK_SKEW_SECS` | `0` | Tolerance (0–120 s) for the time claims of ID tokens. Raise only if a provider's clock drifts |
@@ -363,7 +363,9 @@ connects to them. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, where
 cloud metadata services answer), `fd00:ec2::254` and the unspecified address are
 always refused, including their IPv4-mapped, IPv4-compatible, 6to4 and NAT64
 (`64:ff9b::/96`) spellings. Loopback and private networks are allowed by default, because
-internal receivers are a supported use.
+internal receivers are a supported use; metadata services on private ranges (such as
+`100.100.100.200`) are then reachable too, so set `WEBHOOK_ALLOW_PRIVATE_TARGETS=false` where
+that matters.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

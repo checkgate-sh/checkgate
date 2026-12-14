@@ -127,8 +127,10 @@ providers. Otherwise:
   metadata and keys are used through an outage, but never more than 48 hours
   after the last successful fetch (see [below](#outages)).
 - Every request goes to an `https` address that passes the same destination
-  checks as webhooks. Link-local and cloud metadata addresses are always
-  refused. Private networks are allowed for private issuers unless
+  checks as webhooks. Link-local addresses (`169.254.0.0/16`, `fe80::/10`,
+  including the common cloud metadata address `169.254.169.254`) and AWS's
+  `fd00:ec2::254` are always refused; other providers' metadata addresses on
+  private ranges (such as `100.100.100.200`) only when private issuers are. Private networks are allowed for private issuers unless
   `OIDC_ALLOW_PRIVATE_ISSUERS=false`.
 - A **public** issuer's token, key and user-info endpoints must also be
   public. A discovery document cannot send Checkgate into your private

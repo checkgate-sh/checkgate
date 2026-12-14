@@ -86,4 +86,4 @@ The audit log is an ordinary PostgreSQL table. The dashboard and the API cannot 
 
 The address of a request is the one resolved through `TRUSTED_PROXIES` (see [Self-hosting](/self-hosting)); behind an untrusted proxy it is the proxy's.
 
-For what is recorded while the server is rolled back to 0.2.1, see [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#audit-log).
+For what is recorded while the server is rolled back to 0.2.1, see [Upgrading to 0.3.0](/operations/upgrading-to-0-3-0#rolling-back-to-0-2-1).

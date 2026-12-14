@@ -30,10 +30,11 @@ about fifteen minutes and one short maintenance window.
    cancel them. Approve or reject them now.
 2. **Check your administrators.** In 0.3.0, making someone a workspace administrator, giving
    emergency access or reactivating an administrator needs a **second administrator's
-   approval**, and an approver must have been an administrator for **24 hours**. Tenure starts
-   at the upgrade for administrators created on 0.2.x, so for the first day nobody can approve
-   such a change. If you will need a new administrator soon, create them on 0.2.x before you
-   upgrade. With only one administrator, see [Roles and administrators](#roles-and-administrators).
+   approval**, and the approver must have been an administrator for **24 hours before the
+   request was made**. Tenure starts at the upgrade for administrators created on 0.2.x, so a
+   request made during the first day after the upgrade can never be approved (it lapses after
+   seven days): make such requests after 24 hours. If you will need a new administrator soon,
+   create them on 0.2.x before you upgrade. With only one administrator, see [Roles and administrators](#roles-and-administrators).
 3. **Check `SESSION_SECRET`.** It must be at least 32 bytes. Generate a new one with
    `openssl rand -base64 48` if needed (changing it signs everybody out once).
 4. **Back up the database** with the PostgreSQL client tools of your server's major version:
@@ -108,8 +109,10 @@ The full list is in [Self-hosting](/self-hosting#environment-variables).
 - **Two-person administrator grants.** New administrators, emergency access and reactivating an
   administrator need the approval of a second administrator with 24 hours of tenure
   (**Access → Approvals**). Shortening audit retention needs one too.
-- **Only one administrator?** Start one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow`. The
-  administrator may then add a second one directly from a dashboard session, **once**; the
+- **Only one administrator?** Start one server with `CHECKGATE_ADMIN_BOOTSTRAP=allow` and make
+  the change through that server (behind a load balancer, other servers answer
+  `approver_required`), or set it on every server. The administrator may then add a second one
+  directly from a dashboard session, **once**; the
   bootstrap is used up by that change, by any approved grant, or as soon as two administrators
   are enabled. Remove the variable afterwards. If you are later back to one administrator, the
   operator can re-arm the bootstrap once with `CHECKGATE_ADMIN_BOOTSTRAP_REARM` (audited). See
@@ -127,8 +130,11 @@ syncing:
    labelled `checkgate.sh/operator-token=true`:
 
    ```bash
-   kubectl get featureflags -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.server.tokenSecretRef.name}{"\n"}{end}' \
-     | sort -u | while read ns name; do
+   kubectl get featureflags -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.server.tokenSecretRef.namespace}{" "}{.spec.server.tokenSecretRef.name}{"\n"}{end}' \
+     | while read ns secret_ns name; do
+         [ -n "$name" ] || { name="$secret_ns"; secret_ns="$ns"; }   # no tokenSecretRef.namespace
+         echo "$secret_ns $name"
+       done | sort -u | while read ns name; do
          kubectl label --overwrite secret -n "$ns" "$name" checkgate.sh/operator-token=true
        done
    ```
@@ -192,13 +198,15 @@ What the rollback keeps and changes, so that 0.2.1 never gives anyone more than 
 - **Disabled accounts** stay unable to sign in or use their tokens under 0.2.1.
 - **Roles.** Project admins from before the upgrade get their 0.2.1 `admin` label back (an
   editor's rights). Members with a custom role become viewers, or are removed from the project
-  if their role cannot read the audit log; they are listed in `rollback_parked_project_members`.
+  if their role lacks `project.read` or `audit.read` (a 0.2.1 viewer has both); they are listed
+  in `rollback_parked_project_members`.
 - **Groups.** 0.2.1 reads direct project memberships only. Every group's project role is moved
   to `rollback_parked_group_grants`, and memberships that came from an identity provider are
   deleted (they return at the next sign-in after a re-upgrade).
-- **Scheduled changes** that 0.3.0 was holding (approval required, the author may no longer
-  change flags there, or may only through a group) are moved to
-  `rollback_parked_scheduled_changes`, not applied.
+- **Scheduled changes** that 0.3.0 was holding because the author may no longer change flags
+  there (or only through a group), or because a change from before 0.3.0 has no recorded author
+  in a protected environment, are moved to `rollback_parked_scheduled_changes`, not applied.
+  Changes in environments that require approval stay: 0.2.1 holds them too.
 - **Service accounts.** Every service-account token is deleted and their project roles are moved
   to `rollback_parked_service_account_grants`. Switch automation back to personal access tokens
   before rolling back.
