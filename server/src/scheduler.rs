@@ -107,7 +107,7 @@ pub(crate) async fn execute_due(state: &AppState) {
                 return Err(axum::http::StatusCode::FORBIDDEN);
             }
             let applied =
-                crate::api::flags::apply_patch_in_tx(&mut tx, &env_id, &key, patch).await?;
+                crate::api::flags::apply_patch_in_tx(&mut tx, &env, &env_id, &key, patch).await?;
             // Audited in this transaction (M6): the server applied it, on
             // behalf of the change's author.
             crate::api::flags::audit_patch(
