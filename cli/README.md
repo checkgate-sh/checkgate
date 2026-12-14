@@ -33,13 +33,15 @@ checkgate typegen --lang <langs> [source options] [output options]
 
 ### Pick a source
 
-From a running server, authenticated with a personal access token (or SDK key):
+From a running server, authenticated with a service-account token, a personal access token or the environment's SDK key:
 
 ```bash
+# The token comes from the environment (e.g. a CI secret), never the command line:
+# arguments are visible to other users in the process list and stay in shell history.
+export CHECKGATE_TOKEN=...   # a service-account token (cgs_…), a personal access token or the SDK key
 checkgate typegen --lang ts \
   --url http://localhost:3000 \
   --env <environment-id> \
-  --token <personal-access-token> \
   --out src/flags.ts
 ```
 
@@ -65,7 +67,7 @@ option wins over its environment variable. The CLI reads `GET /api/environments/
 | `--input` | `-i` | Read flags from a local JSON file instead of the API. |
 | `--url` | `-u` | Server base URL (`CHECKGATE_URL`). |
 | `--env` | `-e` | Environment id to read (`CHECKGATE_ENV`). |
-| `--token` | `-t` | Personal access token / SDK key (`CHECKGATE_TOKEN`). |
+| `--token` | `-t` | Access token / SDK key. Prefer `CHECKGATE_TOKEN`: a command-line token is visible in the process list and shell history. |
 | `--timeout` | | Per-request timeout in seconds, default 30 (`CHECKGATE_TIMEOUT`). |
 | `--out` | `-o` | Write to a file (single language); omit to print to stdout. |
 | `--out-dir` | | Write `flags.<ext>` per language (required for multiple languages). |
@@ -188,7 +190,7 @@ cannot share stdout.
 | `source.type` | `file` (`location` is the `--input` path) or `server` (`location` is the URL without credentials or query) |
 | `files[].status` | `written`, `unchanged` (identical file left untouched), `up_to_date`, `out_of_date`, `missing` |
 | `findings[].id` | `typegen.out_of_date`, `typegen.missing`, `flags.invalid_default` (also has `flag`) |
-| `error.code` | `usage`, `invalid_input`, `auth`, `not_found`, `network`, `timeout`, `server`, `bad_response`, `io`, `internal`; `error.hint` suggests a fix when there is one |
+| `error.code` | `usage`, `invalid_input`, `auth`, `not_found`, `network`, `timeout`, `server`, `redirect`, `bad_response`, `io`, `internal`; `error.hint` suggests a fix when there is one |
 | `duration_ms` | Wall time. The only field that differs between identical runs |
 
 Tokens never appear in the report, in errors, or in generated files.

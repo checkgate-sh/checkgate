@@ -79,6 +79,8 @@ type FeatureFlagReconciler struct {
 	AllowUnlabelledSecrets bool
 	// AllowedServers, when not empty, lists the only Checkgate servers
 	// (scheme://host[:port], see ParseAllowedServers) a token is sent to.
+	// Empty means any server: main only allows that with the explicit
+	// --allow-any-server-url opt-out (see ResolveAllowedServers).
 	AllowedServers []string
 	// APIReader, when set, tells a token Secret the label-filtered cache
 	// cannot see apart from a missing one, by reading only its metadata (so
@@ -151,6 +153,32 @@ func ParseAllowedServers(list string) ([]string, error) {
 		out = append(out, serverOrigin(u))
 	}
 	return out, nil
+}
+
+// ResolveAllowedServers turns the operator's --allowed-server-urls and
+// --allow-any-server-url flags into the reconciler's AllowedServers.
+//
+// The allow-list is required (v0.3.0): without it, whoever may create a
+// FeatureFlag in a namespace can point it at a server of their choosing and
+// receive that namespace's labelled token Secrets. allowAny is the explicit
+// compatibility opt-out (the 0.2.x behaviour, any server); it returns an
+// empty list, which the reconciler reads as "any server". Giving both is
+// refused, so a forgotten opt-out cannot silently widen a configured list.
+func ResolveAllowedServers(list string, allowAny bool) ([]string, error) {
+	servers, err := ParseAllowedServers(list)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case allowAny && len(servers) > 0:
+		return nil, errors.New("--allowed-server-urls and --allow-any-server-url are mutually exclusive: keep the allow-list and drop --allow-any-server-url")
+	case allowAny:
+		return nil, nil
+	case len(servers) == 0:
+		return nil, errors.New("--allowed-server-urls is required: list the Checkgate server(s) this operator may send tokens to " +
+			"(scheme://host[:port], comma-separated), or start with --allow-any-server-url to keep the 0.2.x behaviour (any server)")
+	}
+	return servers, nil
 }
 
 // serverOrigin is u's scheme://host[:port], case-folded, without the

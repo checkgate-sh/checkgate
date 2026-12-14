@@ -64,11 +64,12 @@ a tool result, and a `CHECKGATE_URL` containing `user:password@` is refused at s
 ## 1. Create a `propose` token
 
 In the dashboard: **Settings → Access Tokens → Generate new token**, scope **Propose (agents)**,
-with an expiry. Or with the API, from a logged-in session or a `read_write` token:
+with an expiry. Or with the API, from a logged-in session or a `read_write` token (here in
+`CHECKGATE_ADMIN_TOKEN`; keep tokens in environment variables, not on the command line):
 
 ```bash
 curl -X POST https://flags.example.com/api/tokens \
-  -H "Authorization: Bearer pat_your_read_write_token" \
+  -H "Authorization: Bearer $CHECKGATE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name": "Claude", "scope": "propose", "expires_in_days": 30}'
 ```
@@ -106,7 +107,7 @@ only, so prefer 22). To run it from a checkout instead, use `node` with
 ```bash
 claude mcp add --transport stdio checkgate \
   --env CHECKGATE_URL=https://flags.example.com \
-  --env CHECKGATE_TOKEN=pat_your_propose_token \
+  --env CHECKGATE_TOKEN="$CHECKGATE_TOKEN" \
   --env CHECKGATE_MCP_WRITE=1 \
   -- npx -y @checkgate/mcp-server@0.3.0
 ```

@@ -30,14 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   contain secrets.
 - Many hardening fixes, including webhooks (#113) and a JSON library
   advisory (#127).
-- Kubernetes operator: it uses only token Secrets you label, and an object
-  that cannot write a flag can no longer block it (#111, #112).
+- Kubernetes operator: it uses only token Secrets you label, sends them only
+  to the servers you list, and an object that cannot write a flag can no
+  longer block it (#111, #112).
+- The CLI no longer follows redirects with your token.
 
 ### Upgrading from 0.2.x
 
 - **Kubernetes operator: label your token Secrets** with
   `checkgate.sh/operator-token=true` before upgrading (see the operator
   README).
+- **Kubernetes operator: list your Checkgate servers** with
+  `--allowed-server-urls`. The operator does not start without it;
+  `--allow-any-server-url` keeps the old behaviour for now.
 - Project "admin" members become "editor", with the same rights as before.
   Assign the new Project admin role where you want it.
 - `SESSION_SECRET` must be at least 32 bytes.

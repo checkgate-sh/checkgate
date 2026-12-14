@@ -451,6 +451,26 @@ jobs:
             DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_service_tokens \
             scripts/service-token-e2e.sh
 
+      # v0.3.0 M9: the real Terraform CLI (pinned) drives the provider built
+      # from this tree, installed from a filesystem mirror, with a
+      # service-account token: init, validate, plan, apply, refresh
+      # (apply -refresh-only), drift, destroy. The step above covers the
+      # provider's CRUD functions without Terraform.
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Terraform CLI acceptance (service-account token)
+        env:
+          PGPASSWORD: postgres
+          REDIS_URL: redis://localhost:6379/8
+        run: |
+          psql -h localhost -U postgres -c 'CREATE DATABASE checkgate_terraform_cli'
+          SERVER_BIN="$PWD/target/debug/server" \
+            DATABASE_URL=postgres://postgres:postgres@localhost:5432/checkgate_terraform_cli \
+            scripts/terraform-cli-e2e.sh
+
       # Every SDK's real client, transport and engine against a real server:
       # bootstrap, live updates, reconnect, half-open detection, poll
       # fallback, invalid and revoked keys, shutdown (sdks/conformance/live.mjs).
