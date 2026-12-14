@@ -13,7 +13,7 @@ description = "Benchmarks of checkgate-core. Not published."
 [dev-dependencies]
 checkgate-core = { version = "0.2.1", path = "../core" }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "rayon"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 
 [[bench]]
 name = "evaluation"
