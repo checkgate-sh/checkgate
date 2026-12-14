@@ -318,9 +318,10 @@ fn extend<const N: usize>(value: &mut serde_json::Value, fields: [(&str, serde_j
 
 /// Incident response for a person (M8, review F1–F5), in the caller's
 /// transaction: their pending change requests are rejected and their
-/// scheduled changes deleted (each audited), and what they left in flight as
+/// scheduled changes deleted (each audited), what they left in flight as
 /// an administrator (grant, retention and recovery requests; unused invites)
-/// is closed. Returns the counts for the disable or delete event.
+/// is closed, and so is what was pending for the account itself (grants,
+/// recovery requests and unused invites to it; M9 review X1). Returns the counts for the disable or delete event.
 async fn withdraw_person(
     tx: &mut sqlx::PgTransaction<'_>,
     (ctx, claims, client): (&AuthContext, &crate::auth::SessionClaims, &ClientInfo),
@@ -340,12 +341,19 @@ async fn withdraw_person(
     let admin = crate::identity::admin_grants::withdraw_admin_work(tx, id)
         .await
         .map_err(lock_error("Failed to close the account's pending requests"))?;
+    let for_account = crate::identity::admin_grants::withdraw_work_for_account(tx, id)
+        .await
+        .map_err(lock_error("Failed to close the requests for the account"))?;
     Ok(json!({
         "change_requests_withdrawn": requests,
         "scheduled_changes_cancelled": schedules,
         "admin_grant_requests_cancelled": admin.admin_grant_requests_cancelled,
         "sso_recovery_requests_cancelled": admin.sso_recovery_requests_cancelled,
         "sso_invites_deleted": admin.sso_invites_deleted,
+        "requests_for_account_cancelled": for_account
+            .admin_grant_requests_cancelled
+            .saturating_add(for_account.sso_recovery_requests_cancelled),
+        "invites_for_account_deleted": for_account.sso_invites_deleted,
     }))
 }
 

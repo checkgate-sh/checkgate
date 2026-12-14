@@ -448,6 +448,63 @@ pub(crate) async fn withdraw_admin_work(
     })
 }
 
+/// What was pending *for* an account (rather than by it), closed when the
+/// account is disabled or deleted (v0.3.0 M9, review X1): administrator
+/// grants that would promote it or give it emergency access, recovery
+/// requests for its sign-in, and unused link invites to it. Otherwise
+/// re-enabling the account would bring them back: an invite issued before
+/// the disable would link an outside identity to it again. A `reactivate`
+/// request is kept: it exists only while the account is disabled, and the
+/// reactivation path files it right after calling this. Rows another
+/// transaction holds are skipped, as in [`withdraw_admin_work`]; the
+/// reactivation path calls this again before re-enabling (the backstop).
+pub(crate) async fn withdraw_work_for_account(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+) -> Result<AccountWorkWithdrawn, sqlx::Error> {
+    let grants = sqlx::query(
+        "UPDATE admin_grant_requests SET outcome = 'cancelled', decided_at = NOW() \
+         WHERE id IN (SELECT id FROM admin_grant_requests \
+                       WHERE user_id = $1 AND kind <> 'reactivate' AND outcome IS NULL \
+                       FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let recoveries = sqlx::query(
+        "UPDATE sso_recovery_requests SET outcome = 'cancelled', decided_at = NOW() \
+         WHERE id IN (SELECT id FROM sso_recovery_requests \
+                       WHERE user_id = $1 AND outcome IS NULL FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let invites = sqlx::query(
+        "DELETE FROM sso_link_invites \
+         WHERE token_hash IN (SELECT token_hash FROM sso_link_invites \
+                               WHERE user_id = $1 AND used_at IS NULL FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(AccountWorkWithdrawn {
+        admin_grant_requests_cancelled: grants,
+        sso_recovery_requests_cancelled: recoveries,
+        sso_invites_deleted: invites,
+    })
+}
+
+/// Counts from [`withdraw_work_for_account`], for the disable or delete event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct AccountWorkWithdrawn {
+    pub admin_grant_requests_cancelled: u64,
+    pub sso_recovery_requests_cancelled: u64,
+    pub sso_invites_deleted: u64,
+}
+
 /// Why the one-time bootstrap was consumed (`admin_bootstrap.consumed_reason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConsumedBy {
