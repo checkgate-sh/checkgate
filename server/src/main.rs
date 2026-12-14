@@ -621,8 +621,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_failure(DefaultOnFailure::new().level(Level::ERROR));
 
     let public_dir = std::env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".to_string());
-    let serve_dashboard =
-        ServeDir::new(&public_dir).fallback(ServeFile::new(format!("{public_dir}/index.html")));
+    // The dashboard build writes `.br` / `.gz` copies of its text assets
+    // (M8): served when the browser accepts them, with no compression work
+    // per request.
+    let serve_dashboard = ServeDir::new(&public_dir)
+        .precompressed_br()
+        .precompressed_gzip()
+        .fallback(
+            ServeFile::new(format!("{public_dir}/index.html"))
+                .precompressed_br()
+                .precompressed_gzip(),
+        );
 
     // ── Routing ───────────────────────────────────────────────────────────────
     //

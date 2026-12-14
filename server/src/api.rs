@@ -43,8 +43,26 @@ use tracing::warn;
 /// - `Permissions-Policy` — opts out of browser features the app doesn't use.
 pub async fn security_headers(req: Request<Body>, next: Next) -> Response {
     let dashboard = is_dashboard_path(req.uri().path());
+    let hashed_asset = req.uri().path().starts_with("/assets/");
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
+    // Dashboard caching (M8): files under /assets/ carry a content hash in
+    // their name, so they never change: cached for a year. Everything else
+    // (index.html, the SPA fallback, licenses, icons) is revalidated, so a
+    // new release is picked up at once. A missing asset answered with the
+    // index.html fallback is not marked immutable.
+    if dashboard && !headers.contains_key(header::CACHE_CONTROL) {
+        let html = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"));
+        let value = if hashed_asset && !html {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
     headers.insert(
         header::HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("DENY"),
